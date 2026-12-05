@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import logging
 import sys
+from collections.abc import MutableMapping
 from typing import Any
 
 import structlog
@@ -12,7 +13,11 @@ from pydantic import SecretStr
 SENSITIVE_KEY_TOKENS = ("secret", "password", "token", "api_key", "authorization", "credential")
 
 
-def _redact_secrets(_: Any, __: str, event_dict: dict[str, Any]) -> dict[str, Any]:
+def _redact_secrets(
+    _: Any,
+    __: str,
+    event_dict: MutableMapping[str, Any],
+) -> MutableMapping[str, Any]:
     """Ensure SecretStr objects and sensitive keys are never emitted raw in logs."""
     for key, value in list(event_dict.items()):
         if isinstance(value, SecretStr) or any(tok in key.lower() for tok in SENSITIVE_KEY_TOKENS):

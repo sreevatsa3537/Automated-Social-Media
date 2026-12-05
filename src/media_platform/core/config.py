@@ -84,4 +84,4 @@ def safe_resolve_path(base_dir: Path, relative_target: str | Path) -> Path:
 @lru_cache(maxsize=1)
 def get_settings() -> PlatformSettings:
     """Return cached PlatformSettings singleton."""
-    return PlatformSettings()  # type: ignore[call-arg]
+    return PlatformSettings()
