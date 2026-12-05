@@ -1,0 +1,78 @@
+[build-system]
+requires = ["hatchling>=1.25.0"]
+build-backend = "hatchling.build"
+
+[project]
+name = "media-platform"
+version = "0.1.0"
+description = "Autonomous AI Media Production Platform — 5-plane modular monolith"
+readme = "README.md"
+requires-python = ">=3.12,<3.14"
+dependencies = [
+    "alembic>=1.13.3,<2.0.0",
+    "boto3>=1.35.0,<2.0.0",
+    "httpx>=0.27.2,<1.0.0",
+    "psycopg[binary]>=3.2.3,<4.0.0",
+    "pydantic>=2.9.2,<3.0.0",
+    "pydantic-settings>=2.6.0,<3.0.0",
+    "pyyaml>=6.0.2,<7.0.0",
+    "sqlalchemy>=2.0.36,<3.0.0",
+    "structlog>=24.4.0,<26.0.0",
+    "tenacity>=9.0.0,<10.0.0",
+]
+
+[dependency-groups]
+dev = [
+    "boto3-stubs[s3]>=1.35.0",
+    "mypy>=1.13.0",
+    "pytest>=8.3.3",
+    "pytest-asyncio>=0.24.0",
+    "ruff>=0.7.4",
+    "types-pyyaml>=6.0.12",
+]
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/media_platform"]
+
+[tool.ruff]
+target-version = "py312"
+line-length = 110
+src = ["src", "tests", "scripts"]
+
+[tool.ruff.lint]
+select = [
+    "E",    # pycodestyle errors
+    "F",    # pyflakes
+    "I",    # isort
+    "UP",   # pyupgrade
+    "B",    # flake8-bugbear
+    "SIM",  # flake8-simplify
+    "S",    # flake8-bandit (enforces zero shell=True / S602 / S605)
+    "PTH",  # flake8-use-pathlib (prevents hardcoded OS path separators)
+    "RUF",  # ruff-specific rules
+]
+ignore = [
+    "S603", # subprocess call with list args is allowed; shell=True (S602) stays banned
+    "S607", # starting a process with partial executable path (e.g., "ffmpeg", "git")
+]
+
+[tool.ruff.lint.per-file-ignores]
+"tests/**" = ["S101"]
+
+[tool.mypy]
+python_version = "3.12"
+strict = true
+warn_unused_configs = true
+disallow_untyped_defs = true
+plugins = ["pydantic.mypy"]
+mypy_path = "src"
+packages = ["media_platform"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+asyncio_mode = "auto"
+addopts = "-q --strict-markers"
+markers = [
+    "integration: tests requiring Docker PostgreSQL, MinIO, or local FFmpeg",
+    "security: cryptographic lock, path traversal, and isolation tests",
+]
