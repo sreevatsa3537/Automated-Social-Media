@@ -1,0 +1,53 @@
+# Python & virtual environments
+__pycache__/
+*.py[cod]
+*$py.class
+.venv/
+venv/
+ENV/
+dist/
+build/
+*.egg-info/
+
+# Tooling caches
+.mypy_cache/
+.pytest_cache/
+.ruff_cache/
+.coverage
+htmlcov/
+
+# Secrets & local machine state (NEVER commit to Git)
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+client_secret*.json
+token*.json
+
+# Local scratch, model caches & generated media artifacts (use S3/MinIO, never Git)
+.cache/
+scratch/
+output/
+tmp/
+*.mp4
+*.mov
+*.mkv
+*.wav
+*.mp3
+*.flac
+*.ass
+*.srt
+*.sqlite
+*.sqlite3
+*.db
+
+# Audit machine-specific output (keep docs/audit/ folder, ignore volatile dumps if desired)
+docs/audit/02_hardware_capabilities.json
+
+# OS & Editor artifacts
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
+*.swp
