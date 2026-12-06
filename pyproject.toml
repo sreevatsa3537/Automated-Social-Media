@@ -67,10 +67,12 @@ disallow_untyped_defs = true
 plugins = ["pydantic.mypy"]
 mypy_path = "src"
 packages = ["media_platform"]
+exclude = ["^src/media_platform/db/migrations/"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 asyncio_mode = "auto"
+asyncio_default_fixture_loop_scope = "function"
 addopts = "-q --strict-markers"
 markers = [
     "integration: tests requiring Docker PostgreSQL, MinIO, or local FFmpeg",
