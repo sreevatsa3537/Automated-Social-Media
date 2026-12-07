@@ -1,4 +1,4 @@
-"""Alembic environment configuration wired to PlatformSettings and SQLAlchemy 2.0 metadata."""
+"""Alembic environment configuration wired to DatabaseSettings and SQLAlchemy 2.0 metadata."""
 
 from __future__ import annotations
 
@@ -7,7 +7,7 @@ from logging.config import fileConfig
 from alembic import context
 from sqlalchemy import engine_from_config, pool
 
-from media_platform.core.config import get_settings
+from media_platform.core.config import DatabaseSettings
 from media_platform.db.models import Base
 
 config = context.config
@@ -19,7 +19,7 @@ target_metadata = Base.metadata
 
 
 def _get_database_url() -> str:
-    return get_settings().database_url.get_secret_value()
+    return DatabaseSettings().database_url.get_secret_value()
 
 
 def run_migrations_offline() -> None:

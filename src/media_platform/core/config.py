@@ -32,8 +32,8 @@ _WINDOWS_RESERVED_STEMS = frozenset(
 )
 
 
-class PlatformSettings(BaseSettings):
-    """Centralized, type-safe configuration loaded from environment variables or .env."""
+class DatabaseSettings(BaseSettings):
+    """Minimal database-only settings so Alembic migrations run without S3 credentials."""
 
     model_config = SettingsConfigDict(
         env_file=".env",
@@ -41,6 +41,27 @@ class PlatformSettings(BaseSettings):
         extra="ignore",
         case_sensitive=False,
     )
+
+    database_url: SecretStr = Field(
+        ...,
+        description="SQLAlchemy PostgreSQL connection string (postgresql+psycopg://...).",
+    )
+
+    @field_validator("database_url")
+    @classmethod
+    def _reject_sqlite(cls, value: SecretStr) -> SecretStr:
+        raw = value.get_secret_value().strip().lower()
+        if raw.startswith("sqlite"):
+            msg = "SQLite is forbidden by ADR-002. Configure a PostgreSQL 16 DATABASE_URL."
+            raise ValueError(msg)
+        if not raw.startswith("postgresql"):
+            msg = "DATABASE_URL must use a postgresql:// or postgresql+psycopg:// scheme."
+            raise ValueError(msg)
+        return value
+
+
+class PlatformSettings(DatabaseSettings):
+    """Centralized, type-safe configuration loaded from environment variables or .env."""
 
     # Runtime
     app_env: Literal["development", "staging", "production"] = "development"
@@ -55,17 +76,11 @@ class PlatformSettings(BaseSettings):
     daily_budget_usd: Decimal = Field(default=Decimal("0.00"), ge=Decimal("0.00"))
     per_job_max_cost_usd: Decimal = Field(default=Decimal("0.00"), ge=Decimal("0.00"))
 
-    # Data Plane - PostgreSQL 16
-    database_url: SecretStr = Field(
-        ...,
-        description="SQLAlchemy PostgreSQL connection string (postgresql+psycopg://...).",
-    )
-
     # Object Storage Backend ('s3' for MinIO/R2/S3, 'local' for single-laptop dev without Docker)
     storage_backend: Literal["s3", "local"] = "s3"
     local_storage_dir: Path = Field(default=Path("./.cache/local_objects"))
 
-    # Data Plane - S3-Compatible Storage (MinIO locally, R2/S3 in cloud)
+    # S3-Compatible Storage (MinIO locally, R2/S3 in cloud)
     s3_endpoint_url: str = Field(default="http://127.0.0.1:9000")
     s3_region: str = Field(default="us-east-1")
     s3_bucket: str = Field(default="media-artifacts")
@@ -84,18 +99,6 @@ class PlatformSettings(BaseSettings):
     openai_compat_base_url: str | None = Field(default=None)
     openai_compat_api_key: SecretStr | None = Field(default=None)
 
-    @field_validator("database_url")
-    @classmethod
-    def _reject_sqlite(cls, value: SecretStr) -> SecretStr:
-        raw = value.get_secret_value().strip().lower()
-        if raw.startswith("sqlite"):
-            msg = "SQLite is forbidden by ADR-002. Configure a PostgreSQL 16 DATABASE_URL."
-            raise ValueError(msg)
-        if not raw.startswith("postgresql"):
-            msg = "DATABASE_URL must use a postgresql:// or postgresql+psycopg:// scheme."
-            raise ValueError(msg)
-        return value
-
     @model_validator(mode="after")
     def _validate_storage_and_env_security(self) -> PlatformSettings:
         if self.storage_backend == "s3" and (
@@ -110,6 +113,16 @@ class PlatformSettings(BaseSettings):
         if self.app_env in {"staging", "production"}:
             if self.storage_backend == "local":
                 msg = "STORAGE_BACKEND=local is forbidden in staging/production; configure S3/R2."
+                raise ValueError(msg)
+
+            if (
+                self.approval_signing_key is None
+                or len(self.approval_signing_key.get_secret_value().strip()) < 32
+            ):
+                msg = (
+                    "APPROVAL_SIGNING_KEY (>= 32 chars) is required in "
+                    f"APP_ENV={self.app_env}."
+                )
                 raise ValueError(msg)
 
             secrets_to_check: list[tuple[str, SecretStr | None]] = [
@@ -158,4 +171,4 @@ def safe_resolve_path(base_dir: Path, relative_target: str | Path) -> Path:
 @lru_cache(maxsize=1)
 def get_settings() -> PlatformSettings:
     """Return cached PlatformSettings singleton."""
-    return PlatformSettings()  # type: ignore[call-arg]
+    return PlatformSettings()

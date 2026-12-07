@@ -20,11 +20,13 @@ _EXT_RE = re.compile(r"^[a-z0-9]{1,16}$")
 
 
 def validate_object_key(object_key: str) -> str:
-    """Validate an object key, rejecting traversal, backslashes, empty segments, and control chars."""
+    """Validate an object key, rejecting traversal, dot segments, backslashes, and control chars."""
+    segments = object_key.split("/") if object_key else []
     if (
         not object_key
         or "\\" in object_key
-        or ".." in object_key.split("/")
+        or ".." in segments
+        or "." in segments
         or "//" in object_key
         or object_key.endswith("/")
         or not _OBJECT_KEY_RE.match(object_key)
