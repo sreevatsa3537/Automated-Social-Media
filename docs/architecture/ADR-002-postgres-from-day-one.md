@@ -1,15 +1,18 @@
-# ADR-002: PostgreSQL 16 + MinIO from Day One (Reject SQLite)
+# ADR-002: PostgreSQL 16 from Day One with Pluggable Object Storage (Reject SQLite)
 
-- **Status:** Accepted
-- **Date:** 2026-12-06
+- **Status:** Accepted (Revised 2026-12-07)
+- **Date:** 2026-12-06 (Revised 2026-12-07 after Phase 0/1 adversarial audit & Windows Home WSL2 friction)
 
 ## Context
-The original blueprint proposed SQLite for local development and PostgreSQL for central production, alongside local filesystem storage for early artifacts.
+The original blueprint proposed SQLite for local development and PostgreSQL for production. Meanwhile, local Windows Home machines can encounter WSL2/Docker Desktop installation friction while native Python + FFmpeg (`h264_qsv`) run cleanly.
 
 ## Decision
-Run **PostgreSQL 16** and **MinIO (S3-compatible)** via `docker/docker-compose.infra.yml` starting in Phase 1, while executing Python workers natively on Windows 11 / Linux to preserve direct GPU/QSV hardware access.
+1. **PostgreSQL 16 is mandatory from Day 1 (SQLite is permanently forbidden):** Enforced via `DatabaseSettings` validation. All job leases, `FOR UPDATE SKIP LOCKED` claims, composite workspace foreign keys, and two-phase budget reservations rely on PostgreSQL 16 ACID semantics and server `NOW()`.
+2. **Flexible Local Dev Host Topology, Strict CI Parity:**
+   - Local development supports **either** `docker/docker-compose.infra.yml` (localhost-bound `127.0.0.1` PostgreSQL 16 + MinIO) **or** native PostgreSQL 16 + `LocalObjectStorageAdapter` (`STORAGE_BACKEND=local`, strictly forbidden in `staging`/`production`).
+   - **GitHub Actions CI** strictly enforces Docker Compose PostgreSQL 16 + MinIO parity on every PR.
+3. **Native Python Execution:** Run Python workers natively on Windows/Linux hosts to preserve direct Intel Arc `h264_qsv` / GPU hardware access without container GPU passthrough complexity.
 
 ## Rationale
-- SQLite lacks `SELECT ... FOR UPDATE SKIP LOCKED` needed for concurrent crash-safe job leases and exhibits JSONB / UUID dialect drift compared to PostgreSQL.
-- Writing artifacts through `ObjectStoragePort` against local MinIO means moving to multi-laptop or cloud S3/R2 in Phase 10 is a single `.env` URL change.
-- Native Python execution avoids WSL2 GPU passthrough complexity on the Intel Core Ultra 9 285H laptop.
+- Eliminates SQLite dialect/locking drift without letting Docker Desktop WSL2 installer hangs block solo development.
+- Writing all media through `ObjectStoragePort` ensures switching from local dev storage to MinIO, S3, or Cloudflare R2 is purely a configuration change.
