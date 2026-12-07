@@ -17,17 +17,19 @@ from media_platform.ports.storage import (
 )
 
 
-def _long_path_str(path: Path) -> str:
-    """Prefix Windows paths with \\\\?\\ when near MAX_PATH to avoid WinError 3/206."""
-    resolved = str(path.resolve())
-    if os.name == "nt" and not resolved.startswith("\\\\?\\") and len(resolved) >= 220:
-        return f"\\\\?\\{resolved}"
+def _long_path(path: Path) -> Path:
+    """Return a Path prefixed with \\\\?\\ on Windows when near MAX_PATH to avoid WinError 3/206."""
+    resolved = path.resolve()
+    raw = str(resolved)
+    if os.name == "nt" and not raw.startswith("\\\\?\\") and len(raw) >= 220:
+        return Path(f"\\\\?\\{raw}")
     return resolved
 
 
 def _stream_copy_bytes(src: Path, dst: Path) -> None:
     """Stream raw file bytes in chunks without metadata Win32 CopyFile2 path issues."""
-    with src.open("rb") as in_fh, open(_long_path_str(dst), "wb") as out_fh:
+    dst_long = _long_path(dst)
+    with src.open("rb") as in_fh, dst_long.open("wb") as out_fh:
         shutil.copyfileobj(in_fh, out_fh, length=1024 * 1024)
         out_fh.flush()
         os.fsync(out_fh.fileno())
@@ -74,7 +76,7 @@ class LocalObjectStorageAdapter:
 
             if immutable:
                 try:
-                    os.link(_long_path_str(tmp_path), _long_path_str(dest))
+                    os.link(str(_long_path(tmp_path)), str(_long_path(dest)))
                 except FileExistsError as exc:
                     existing_hash = compute_sha256(dest)
                     if existing_hash != sha256_hash:
@@ -84,7 +86,7 @@ class LocalObjectStorageAdapter:
                             context={"expected": sha256_hash, "actual": existing_hash},
                         ) from exc
             else:
-                os.replace(_long_path_str(tmp_path), _long_path_str(dest))
+                _long_path(tmp_path).replace(_long_path(dest))
         finally:
             tmp_path.unlink(missing_ok=True)
 
@@ -121,7 +123,7 @@ class LocalObjectStorageAdapter:
                         msg,
                         context={"expected": expected_sha256.lower(), "actual": actual_hash},
                     )
-            os.replace(_long_path_str(tmp_path), _long_path_str(destination_path))
+            _long_path(tmp_path).replace(_long_path(destination_path))
         finally:
             tmp_path.unlink(missing_ok=True)
 
