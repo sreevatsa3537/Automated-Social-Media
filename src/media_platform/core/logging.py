@@ -1,8 +1,9 @@
-"""Structured logging configuration using structlog with contextvars and secret redaction."""
+"""Structured logging configuration using structlog with recursive secret redaction."""
 
 from __future__ import annotations
 
 import logging
+import re
 import sys
 from collections.abc import MutableMapping
 from typing import Any
@@ -10,7 +11,73 @@ from typing import Any
 import structlog
 from pydantic import SecretStr
 
-SENSITIVE_KEY_TOKENS = ("secret", "password", "token", "api_key", "authorization", "credential")
+SENSITIVE_KEY_TOKENS = (
+    "secret",
+    "password",
+    "passwd",
+    "token",
+    "api_key",
+    "apikey",
+    "authorization",
+    "credential",
+    "private_key",
+    "signing_key",
+)
+
+NON_SENSITIVE_KEYS = frozenset(
+    {
+        "fencing_token",
+        "submitted_token",
+        "current_token",
+        "input_tokens",
+        "output_tokens",
+        "total_tokens",
+        "prompt_tokens",
+        "completion_tokens",
+        "max_tokens",
+    }
+)
+
+_URL_CREDENTIALS_RE = re.compile(r"([a-zA-Z][a-zA-Z0-9+.-]*://[^:/@\s]+:)([^@\s]+)(@)")
+_BEARER_RE = re.compile(r"(?i)(Bearer\s+)([A-Za-z0-9._~+/=-]+)")
+_QUERY_SECRET_RE = re.compile(
+    r"(?i)((?:X-Amz-Signature|X-Amz-Security-Token|X-Amz-Credential|api_key|key)=)([^&\s'\"]+)"
+)
+_KNOWN_API_KEY_RE = re.compile(r"\b(?:sk-[A-Za-z0-9_-]{12,}|AIza[A-Za-z0-9_-]{20,})\b")
+
+REDACTED = "***REDACTED***"
+
+
+def redact_text(text: str) -> str:
+    """Scrub URL passwords, Bearer tokens, presigned signatures, and common API keys from text."""
+    scrubbed = _URL_CREDENTIALS_RE.sub(rf"\1{REDACTED}\3", text)
+    scrubbed = _BEARER_RE.sub(rf"\1{REDACTED}", scrubbed)
+    scrubbed = _QUERY_SECRET_RE.sub(rf"\1{REDACTED}", scrubbed)
+    return _KNOWN_API_KEY_RE.sub(REDACTED, scrubbed)
+
+
+def _is_sensitive_key(key: str) -> bool:
+    lowered = key.lower()
+    if lowered in NON_SENSITIVE_KEYS:
+        return False
+    return any(tok in lowered for tok in SENSITIVE_KEY_TOKENS)
+
+
+def _redact_value(value: Any) -> Any:
+    if isinstance(value, SecretStr):
+        return REDACTED
+    if isinstance(value, str):
+        return redact_text(value)
+    if isinstance(value, dict):
+        return {
+            k: REDACTED if isinstance(k, str) and _is_sensitive_key(k) else _redact_value(v)
+            for k, v in value.items()
+        }
+    if isinstance(value, list):
+        return [_redact_value(item) for item in value]
+    if isinstance(value, tuple):
+        return tuple(_redact_value(item) for item in value)
+    return value
 
 
 def _redact_secrets(
@@ -18,10 +85,12 @@ def _redact_secrets(
     __: str,
     event_dict: MutableMapping[str, Any],
 ) -> MutableMapping[str, Any]:
-    """Ensure SecretStr objects and sensitive keys are never emitted raw in logs."""
+    """Recursively redact SecretStr objects, sensitive keys, URL passwords, and tracebacks."""
     for key, value in list(event_dict.items()):
-        if isinstance(value, SecretStr) or any(tok in key.lower() for tok in SENSITIVE_KEY_TOKENS):
-            event_dict[key] = "***REDACTED***"
+        if _is_sensitive_key(key):
+            event_dict[key] = REDACTED
+        else:
+            event_dict[key] = _redact_value(value)
     return event_dict
 
 
@@ -30,13 +99,14 @@ def configure_logging(*, log_level: str = "INFO", log_format: str = "console") -
     level = getattr(logging, log_level.upper(), logging.INFO)
     logging.basicConfig(format="%(message)s", stream=sys.stdout, level=level, force=True)
 
+    # IMPORTANT: _redact_secrets runs AFTER format_exc_info so exception tracebacks are scrubbed too.
     shared_processors: list[structlog.types.Processor] = [
         structlog.contextvars.merge_contextvars,
         structlog.stdlib.add_log_level,
         structlog.processors.TimeStamper(fmt="iso", utc=True),
-        _redact_secrets,
         structlog.processors.StackInfoRenderer(),
         structlog.processors.format_exc_info,
+        _redact_secrets,
     ]
 
     renderer: structlog.types.Processor = (
