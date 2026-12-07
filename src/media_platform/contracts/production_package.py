@@ -7,10 +7,12 @@ Must NEVER import from production/, adapters/, or db/.
 from __future__ import annotations
 
 import hashlib
+import json
+import unicodedata
 import uuid
 from typing import Literal
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 
 class SceneDirective(BaseModel):
@@ -38,7 +40,7 @@ class AudioMixDirective(BaseModel):
 
 
 class PublishMetadata(BaseModel):
-    """Platform-ready metadata locked into the human approval bundle."""
+    """Platform-ready metadata locked into the human approval bundle (Unicode NFC normalized)."""
 
     model_config = ConfigDict(frozen=True, extra="forbid")
 
@@ -46,6 +48,16 @@ class PublishMetadata(BaseModel):
     description: str = Field(default="", max_length=5000)
     tags: tuple[str, ...] = Field(default_factory=tuple, max_length=25)
     contains_synthetic_media: bool = Field(default=True)
+
+    @field_validator("title", "description", mode="before")
+    @classmethod
+    def _normalize_text(cls, value: str) -> str:
+        return unicodedata.normalize("NFC", value) if isinstance(value, str) else value
+
+    @field_validator("tags", mode="before")
+    @classmethod
+    def _normalize_tags(cls, value: tuple[str, ...] | list[str]) -> tuple[str, ...]:
+        return tuple(unicodedata.normalize("NFC", str(tag)) for tag in value)
 
 
 class ProductionPackageV1(BaseModel):
@@ -64,6 +76,11 @@ class ProductionPackageV1(BaseModel):
     publish_metadata: PublishMetadata
 
     def canonical_sha256(self) -> str:
-        """Compute deterministic SHA-256 over canonical serialized JSON."""
-        raw = self.model_dump_json(by_alias=True).encode("utf-8")
+        """Compute deterministic SHA-256 over key-sorted canonical JSON."""
+        raw = json.dumps(
+            self.model_dump(mode="json", by_alias=True),
+            sort_keys=True,
+            separators=(",", ":"),
+            ensure_ascii=True,
+        ).encode("utf-8")
         return hashlib.sha256(raw).hexdigest()

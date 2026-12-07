@@ -1,6 +1,7 @@
 """Core configuration, structured logging, and domain exception hierarchy."""
 
 from media_platform.core.config import (
+    MIN_SIGNING_KEY_LENGTH,
     DatabaseSettings,
     PlatformSettings,
     get_settings,
@@ -17,6 +18,7 @@ from media_platform.core.errors import (
 from media_platform.core.logging import configure_logging, get_logger, redact_text
 
 __all__ = [
+    "MIN_SIGNING_KEY_LENGTH",
     "BudgetEnforcementError",
     "DatabaseSettings",
     "PlatformError",
