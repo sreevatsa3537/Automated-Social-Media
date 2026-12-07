@@ -17,10 +17,20 @@ from media_platform.ports.storage import (
 )
 
 
-def _fsync_file(path: Path) -> None:
-    with path.open("r+b") as fh:
-        fh.flush()
-        os.fsync(fh.fileno())
+def _long_path_str(path: Path) -> str:
+    """Prefix Windows paths with \\\\?\\ when near MAX_PATH to avoid WinError 3/206."""
+    resolved = str(path.resolve())
+    if os.name == "nt" and not resolved.startswith("\\\\?\\") and len(resolved) >= 220:
+        return f"\\\\?\\{resolved}"
+    return resolved
+
+
+def _stream_copy_bytes(src: Path, dst: Path) -> None:
+    """Stream raw file bytes in chunks without metadata Win32 CopyFile2 path issues."""
+    with src.open("rb") as in_fh, open(_long_path_str(dst), "wb") as out_fh:
+        shutil.copyfileobj(in_fh, out_fh, length=1024 * 1024)
+        out_fh.flush()
+        os.fsync(out_fh.fileno())
 
 
 class LocalObjectStorageAdapter:
@@ -55,17 +65,16 @@ class LocalObjectStorageAdapter:
         byte_size = local_path.stat().st_size
 
         dest.parent.mkdir(parents=True, exist_ok=True)
-        tmp_path = dest.with_name(f".{dest.name}.{uuid.uuid4().hex}.tmp")
+        tmp_path = dest.with_name(f".{dest.name}.{uuid.uuid4().hex[:12]}.tmp")
         try:
-            shutil.copy2(local_path, tmp_path)
+            _stream_copy_bytes(local_path, tmp_path)
             if compute_sha256(tmp_path) != sha256_hash:
                 msg = f"Local upload copy integrity check failed for '{key}'."
                 raise SecurityViolationError(msg)
-            _fsync_file(tmp_path)
 
             if immutable:
                 try:
-                    os.link(tmp_path, dest)
+                    os.link(_long_path_str(tmp_path), _long_path_str(dest))
                 except FileExistsError as exc:
                     existing_hash = compute_sha256(dest)
                     if existing_hash != sha256_hash:
@@ -75,7 +84,7 @@ class LocalObjectStorageAdapter:
                             context={"expected": sha256_hash, "actual": existing_hash},
                         ) from exc
             else:
-                tmp_path.replace(dest)
+                os.replace(_long_path_str(tmp_path), _long_path_str(dest))
         finally:
             tmp_path.unlink(missing_ok=True)
 
@@ -101,9 +110,9 @@ class LocalObjectStorageAdapter:
             raise FileNotFoundError(msg)
 
         destination_path.parent.mkdir(parents=True, exist_ok=True)
-        tmp_path = destination_path.with_name(f".{destination_path.name}.{uuid.uuid4().hex}.tmp")
+        tmp_path = destination_path.with_name(f".{destination_path.name}.{uuid.uuid4().hex[:12]}.tmp")
         try:
-            shutil.copy2(src, tmp_path)
+            _stream_copy_bytes(src, tmp_path)
             if expected_sha256 is not None:
                 actual_hash = compute_sha256(tmp_path)
                 if actual_hash != expected_sha256.lower():
@@ -112,8 +121,7 @@ class LocalObjectStorageAdapter:
                         msg,
                         context={"expected": expected_sha256.lower(), "actual": actual_hash},
                     )
-            _fsync_file(tmp_path)
-            tmp_path.replace(destination_path)
+            os.replace(_long_path_str(tmp_path), _long_path_str(destination_path))
         finally:
             tmp_path.unlink(missing_ok=True)
 
