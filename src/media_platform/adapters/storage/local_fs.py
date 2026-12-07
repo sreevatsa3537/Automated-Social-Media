@@ -66,14 +66,14 @@ class LocalObjectStorageAdapter:
             if immutable:
                 try:
                     os.link(tmp_path, dest)
-                except FileExistsError:
+                except FileExistsError as exc:
                     existing_hash = compute_sha256(dest)
                     if existing_hash != sha256_hash:
                         msg = f"Immutable object integrity mismatch for existing local key '{key}'."
                         raise SecurityViolationError(
                             msg,
                             context={"expected": sha256_hash, "actual": existing_hash},
-                        )
+                        ) from exc
             else:
                 tmp_path.replace(dest)
         finally:

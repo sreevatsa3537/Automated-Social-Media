@@ -216,7 +216,9 @@ def upgrade() -> None:
         sa.Column("cancelled_at", sa.DateTime(timezone=True), nullable=True),
         sa.Column("created_at", sa.DateTime(timezone=True), nullable=False, server_default=sa.func.now()),
         sa.Column("completed_at", sa.DateTime(timezone=True), nullable=True),
-        sa.UniqueConstraint("workspace_id", "job_type", "idempotency_key", name="uq_jobs_ws_type_idempotency"),
+        sa.UniqueConstraint(
+            "workspace_id", "job_type", "idempotency_key", name="uq_jobs_ws_type_idempotency"
+        ),
         sa.ForeignKeyConstraint(
             ["workspace_id", "production_run_id"],
             ["production_runs.workspace_id", "production_runs.id"],

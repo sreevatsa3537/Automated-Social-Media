@@ -109,7 +109,7 @@ class _FakeS3Client:
         self.objects: dict[str, tuple[bytes, dict[str, str], str]] = {}
         self.put_calls: list[dict[str, Any]] = []
 
-    def head_bucket(self, *, Bucket: str) -> dict[str, Any]:  # noqa: N803
+    def head_bucket(self, *, Bucket: str) -> dict[str, Any]:
         return {"Bucket": Bucket}
 
     def put_object(self, **kwargs: Any) -> dict[str, Any]:
@@ -130,7 +130,7 @@ class _FakeS3Client:
         self.objects[key] = (body, dict(kwargs.get("Metadata", {})), b64)
         return {"ChecksumSHA256": b64}
 
-    def head_object(self, *, Bucket: str, Key: str, **_: Any) -> dict[str, Any]:  # noqa: N803
+    def head_object(self, *, Bucket: str, Key: str, **_: Any) -> dict[str, Any]:
         if Key not in self.objects:
             raise ClientError(
                 {
@@ -146,11 +146,13 @@ class _FakeS3Client:
         body, _, _ = self.objects[key]
         Path(filename).write_bytes(body)
 
-    def delete_object(self, *, Bucket: str, Key: str) -> dict[str, Any]:  # noqa: N803
+    def delete_object(self, *, Bucket: str, Key: str) -> dict[str, Any]:
         self.objects.pop(Key, None)
         return {}
 
-    def generate_presigned_url(self, method: str, *, Params: dict[str, str], ExpiresIn: int) -> str:  # noqa: N803
+    def generate_presigned_url(
+        self, method: str, *, Params: dict[str, str], ExpiresIn: int
+    ) -> str:
         return f"http://127.0.0.1:9000/{Params['Bucket']}/{Params['Key']}?expires={ExpiresIn}"
 
 

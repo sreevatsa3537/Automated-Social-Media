@@ -53,7 +53,7 @@ def _canonical_json_hash(data: Any) -> str:
     return hashlib.sha256(raw).hexdigest()
 
 
-def build_claim_next_job_query(worker_capabilities: Sequence[str]) -> Select[tuple[Job]]:
+def build_claim_next_job_query(worker_capabilities: Sequence[str]) -> Select[Any]:
     """Build atomic PostgreSQL FOR UPDATE SKIP LOCKED query enforcing backoff and capabilities."""
     normalized_caps = sorted(set(worker_capabilities))
     return (
@@ -207,7 +207,7 @@ class PostgresJobQueue:
             effective_caps = sorted(registered_caps.intersection(worker_capabilities))
 
         stmt = build_claim_next_job_query(effective_caps)
-        claimed_job = session.scalar(stmt)
+        claimed_job: Job | None = session.scalar(stmt)
         if claimed_job is None:
             return None
 

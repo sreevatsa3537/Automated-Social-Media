@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import base64
+import contextlib
 import hashlib
 import os
 import uuid
@@ -197,9 +198,10 @@ class S3MinioStorageAdapter:
             except ClientError as exc:
                 code, status = _client_error_status(exc)
                 if immutable and (status == 412 or code in {"PreconditionFailed", "412"}):
-                    self._client.abort_multipart_upload(
-                        Bucket=self._bucket, Key=key, UploadId=upload_id
-                    )
+                    with contextlib.suppress(Exception):
+                        self._client.abort_multipart_upload(
+                            Bucket=self._bucket, Key=key, UploadId=upload_id
+                        )
                     self._verify_existing_object(
                         key,
                         expected_sha256_hex=sha256_hex,
@@ -210,10 +212,8 @@ class S3MinioStorageAdapter:
                     return
                 raise
         except Exception:
-            try:
+            with contextlib.suppress(Exception):
                 self._client.abort_multipart_upload(Bucket=self._bucket, Key=key, UploadId=upload_id)
-            except Exception:  # noqa: S110
-                pass
             raise
 
     def upload_file_verified(
