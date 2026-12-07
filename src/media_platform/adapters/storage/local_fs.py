@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 import shutil
 import uuid
 from pathlib import Path
@@ -14,6 +15,12 @@ from media_platform.ports.storage import (
     ArtifactRef,
     validate_object_key,
 )
+
+
+def _fsync_file(path: Path) -> None:
+    with path.open("r+b") as fh:
+        fh.flush()
+        os.fsync(fh.fileno())
 
 
 class LocalObjectStorageAdapter:
@@ -47,26 +54,30 @@ class LocalObjectStorageAdapter:
         sha256_hash = compute_sha256(local_path)
         byte_size = local_path.stat().st_size
 
-        if immutable and dest.exists():
-            existing_hash = compute_sha256(dest)
-            if existing_hash != sha256_hash:
-                msg = f"Immutable object integrity mismatch for existing local key '{key}'."
-                raise SecurityViolationError(
-                    msg,
-                    context={"expected": sha256_hash, "actual": existing_hash},
-                )
-        else:
-            dest.parent.mkdir(parents=True, exist_ok=True)
-            tmp_path = dest.with_name(f".{dest.name}.{uuid.uuid4().hex}.tmp")
-            try:
-                shutil.copy2(local_path, tmp_path)
-                if compute_sha256(tmp_path) != sha256_hash:
-                    msg = f"Local upload copy integrity check failed for '{key}'."
-                    raise SecurityViolationError(msg)
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        tmp_path = dest.with_name(f".{dest.name}.{uuid.uuid4().hex}.tmp")
+        try:
+            shutil.copy2(local_path, tmp_path)
+            if compute_sha256(tmp_path) != sha256_hash:
+                msg = f"Local upload copy integrity check failed for '{key}'."
+                raise SecurityViolationError(msg)
+            _fsync_file(tmp_path)
+
+            if immutable:
+                try:
+                    os.link(tmp_path, dest)
+                except FileExistsError:
+                    existing_hash = compute_sha256(dest)
+                    if existing_hash != sha256_hash:
+                        msg = f"Immutable object integrity mismatch for existing local key '{key}'."
+                        raise SecurityViolationError(
+                            msg,
+                            context={"expected": sha256_hash, "actual": existing_hash},
+                        )
+            else:
                 tmp_path.replace(dest)
-            except Exception:
-                tmp_path.unlink(missing_ok=True)
-                raise
+        finally:
+            tmp_path.unlink(missing_ok=True)
 
         return ArtifactRef(
             bucket=self._bucket,
@@ -101,10 +112,10 @@ class LocalObjectStorageAdapter:
                         msg,
                         context={"expected": expected_sha256.lower(), "actual": actual_hash},
                     )
+            _fsync_file(tmp_path)
             tmp_path.replace(destination_path)
-        except Exception:
+        finally:
             tmp_path.unlink(missing_ok=True)
-            raise
 
         return destination_path
 

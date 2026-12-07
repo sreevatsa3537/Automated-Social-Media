@@ -38,7 +38,7 @@ NON_SENSITIVE_KEYS = frozenset(
     }
 )
 
-_URL_CREDENTIALS_RE = re.compile(r"([a-zA-Z][a-zA-Z0-9+.-]*://[^:/@\s]+:)([^@\s]+)(@)")
+_URL_CREDENTIALS_RE = re.compile(r"([a-zA-Z][a-zA-Z0-9+.-]*://[^:/@\s]+:)([^@/\s]+)(@)")
 _BEARER_RE = re.compile(r"(?i)(Bearer\s+)([A-Za-z0-9._~+/=-]+)")
 _QUERY_SECRET_RE = re.compile(
     r"(?i)((?:X-Amz-Signature|X-Amz-Security-Token|X-Amz-Credential|api_key|key)=)([^&\s'\"]+)"

@@ -24,6 +24,8 @@ from sqlalchemy.orm import Session
 from media_platform.core.errors import SecurityViolationError
 from media_platform.db.models.core import ApprovalDecision, ApprovalRecord, AuditEvent
 
+MIN_HMAC_KEY_LENGTH = 32
+
 
 class PublishBundle(BaseModel):
     """Canonical payload locked into a human approval before any public upload."""
@@ -52,6 +54,17 @@ def compute_publish_bundle_sha256(bundle: PublishBundle) -> str:
     return hashlib.sha256(canonical).hexdigest()
 
 
+def _validate_signing_key(signing_key: str) -> str:
+    cleaned = signing_key.strip()
+    if len(cleaned) < MIN_HMAC_KEY_LENGTH or signing_key != cleaned:
+        msg = (
+            f"Control Plane approval_signing_key must be at least {MIN_HMAC_KEY_LENGTH} "
+            "non-whitespace characters."
+        )
+        raise SecurityViolationError(msg)
+    return cleaned
+
+
 def _canonical_signature_input(
     *,
     workspace_id: uuid.UUID,
@@ -63,6 +76,9 @@ def _canonical_signature_input(
     reviewer_id: str,
     signed_at: datetime,
 ) -> bytes:
+    if signed_at.tzinfo is None:
+        msg = "signed_at must be timezone-aware."
+        raise ValueError(msg)
     signed_utc = signed_at.astimezone(UTC).replace(microsecond=0).isoformat()
     payload = {
         "workspace_id": str(workspace_id),
@@ -90,9 +106,7 @@ def sign_approval_record(
     signed_at: datetime,
 ) -> str:
     """Generate a Control-Plane HMAC-SHA256 signature proving record authenticity."""
-    if len(signing_key.strip()) < 16:
-        msg = "Control Plane approval_signing_key must be at least 16 characters."
-        raise SecurityViolationError(msg)
+    key = _validate_signing_key(signing_key)
     message = _canonical_signature_input(
         workspace_id=workspace_id,
         production_run_id=production_run_id,
@@ -103,7 +117,7 @@ def sign_approval_record(
         reviewer_id=reviewer_id,
         signed_at=signed_at,
     )
-    return hmac.new(signing_key.encode("utf-8"), message, hashlib.sha256).hexdigest()
+    return hmac.new(key.encode("utf-8"), message, hashlib.sha256).hexdigest()
 
 
 def verify_approval_signature(
@@ -133,24 +147,18 @@ class ApprovalService:
         self,
         *,
         signing_key: str,
-        authorized_reviewers: Collection[str] | None = None,
+        authorized_reviewers: Collection[str],
     ) -> None:
-        if len(signing_key.strip()) < 16:
-            msg = "Control Plane approval_signing_key must be at least 16 characters."
+        self._signing_key = _validate_signing_key(signing_key)
+        cleaned_reviewers = frozenset(r.strip() for r in authorized_reviewers if r.strip())
+        if not cleaned_reviewers:
+            msg = "ApprovalService requires at least one authorized reviewer (fail-closed)."
             raise SecurityViolationError(msg)
-        self._signing_key = signing_key
-        self._authorized_reviewers = (
-            frozenset(r.strip() for r in authorized_reviewers if r.strip())
-            if authorized_reviewers is not None
-            else None
-        )
+        self._authorized_reviewers = cleaned_reviewers
 
     def _assert_reviewer_authorized(self, reviewer_id: str) -> str:
         cleaned = reviewer_id.strip()
-        if not cleaned:
-            msg = "Reviewer ID must be non-empty."
-            raise SecurityViolationError(msg)
-        if self._authorized_reviewers is not None and cleaned not in self._authorized_reviewers:
+        if not cleaned or cleaned not in self._authorized_reviewers:
             msg = f"Reviewer '{cleaned}' is not authorized to approve publications."
             raise SecurityViolationError(msg, context={"reviewer_id": cleaned})
         return cleaned

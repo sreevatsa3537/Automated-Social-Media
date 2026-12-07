@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import hashlib
+import json
 import uuid
 from collections.abc import Sequence
 from datetime import datetime, timedelta
@@ -46,6 +48,11 @@ def _validate_lease_seconds(lease_seconds: int) -> None:
         raise ValueError(msg)
 
 
+def _canonical_json_hash(data: Any) -> str:
+    raw = json.dumps(data, sort_keys=True, separators=(",", ":"), ensure_ascii=True).encode("utf-8")
+    return hashlib.sha256(raw).hexdigest()
+
+
 def build_claim_next_job_query(worker_capabilities: Sequence[str]) -> Select[tuple[Job]]:
     """Build atomic PostgreSQL FOR UPDATE SKIP LOCKED query enforcing backoff and capabilities."""
     normalized_caps = sorted(set(worker_capabilities))
@@ -84,6 +91,7 @@ class PostgresJobQueue:
     ) -> uuid.UUID:
         """Atomically enqueue a job scoped to (workspace_id, job_type, idempotency_key)."""
         job_id = uuid.uuid4()
+        normalized_caps = sorted(set(required_capabilities))
         insert_stmt = (
             pg_insert(Job)
             .values(
@@ -92,7 +100,7 @@ class PostgresJobQueue:
                 production_run_id=production_run_id,
                 job_type=job_type,
                 idempotency_key=idempotency_key,
-                required_capabilities=sorted(set(required_capabilities)),
+                required_capabilities=normalized_caps,
                 payload=payload,
                 status=JobStatus.PENDING.value,
                 priority=priority,
@@ -116,7 +124,7 @@ class PostgresJobQueue:
         )
         if existing is None:
             msg = "Concurrent idempotent enqueue conflict could not be resolved."
-            raise RuntimeError(msg)
+            raise ValidationGateError(msg, context={"idempotency_key": idempotency_key})
 
         if existing.production_run_id != production_run_id:
             msg = (
@@ -130,6 +138,18 @@ class PostgresJobQueue:
                     "existing_run_id": str(existing.production_run_id),
                     "requested_run_id": str(production_run_id),
                 },
+            )
+
+        if _canonical_json_hash(existing.payload) != _canonical_json_hash(payload) or sorted(
+            set(existing.required_capabilities)
+        ) != normalized_caps:
+            msg = (
+                f"Idempotency key '{idempotency_key}' for job_type '{job_type}' was already "
+                f"enqueued with different payload or required_capabilities."
+            )
+            raise ValidationGateError(
+                msg,
+                context={"workspace_id": str(workspace_id), "idempotency_key": idempotency_key},
             )
         return existing.id
 
@@ -187,29 +207,29 @@ class PostgresJobQueue:
             effective_caps = sorted(registered_caps.intersection(worker_capabilities))
 
         stmt = build_claim_next_job_query(effective_caps)
-        job = session.scalar(stmt)
-        if job is None:
+        claimed_job = session.scalar(stmt)
+        if claimed_job is None:
             return None
 
         db_now = _get_db_now(session)
         lease_until = db_now + timedelta(seconds=lease_seconds)
 
-        job.status = JobStatus.LEASED.value
-        job.leased_by_worker_id = worker_id
-        job.lease_expires_at = lease_until
-        job.fencing_token += 1
-        job.attempt_count += 1
+        claimed_job.status = JobStatus.LEASED.value
+        claimed_job.leased_by_worker_id = worker_id
+        claimed_job.lease_expires_at = lease_until
+        claimed_job.fencing_token += 1
+        claimed_job.attempt_count += 1
         worker.last_heartbeat_at = db_now
         session.flush()
 
         return LeasedJob(
-            job_id=job.id,
-            workspace_id=job.workspace_id,
-            production_run_id=job.production_run_id,
-            job_type=job.job_type,
-            payload=dict(job.payload),
-            fencing_token=job.fencing_token,
-            attempt_count=job.attempt_count,
+            job_id=claimed_job.id,
+            workspace_id=claimed_job.workspace_id,
+            production_run_id=claimed_job.production_run_id,
+            job_type=claimed_job.job_type,
+            payload=dict(claimed_job.payload),
+            fencing_token=claimed_job.fencing_token,
+            attempt_count=claimed_job.attempt_count,
             lease_expires_at=lease_until,
         )
 
@@ -335,6 +355,18 @@ class PostgresJobQueue:
                 checkpoint_state=checkpoint_state,
             )
 
+    def _persist_cancellation_committed(self, job_id: uuid.UUID) -> None:
+        """Persist CANCELLED transition in a separate transaction so a caller rollback cannot undo it."""
+        with session_scope(self._session_factory) as cancel_session:
+            target = cancel_session.scalar(select(Job).where(Job.id == job_id).with_for_update())
+            if target is not None and target.status != JobStatus.SUCCEEDED.value:
+                now = _get_db_now(cancel_session)
+                target.status = JobStatus.CANCELLED.value
+                target.lease_expires_at = None
+                target.completed_at = now
+                if target.cancelled_at is None:
+                    target.cancelled_at = now
+
     def complete_job_in_session(
         self,
         session: Session,
@@ -363,9 +395,7 @@ class PostgresJobQueue:
             fencing_token=fencing_token,
         )
         if job.cancelled_at is not None:
-            job.status = JobStatus.CANCELLED.value
-            job.lease_expires_at = None
-            job.completed_at = db_now
+            self._persist_cancellation_committed(job_id)
             msg = f"Cannot complete job {job_id}: job was cancelled by operator."
             raise SecurityViolationError(msg, context={"job_id": str(job_id)})
 
@@ -417,7 +447,10 @@ class PostgresJobQueue:
             return JobStatus.CANCELLED
 
         if retryable and job.attempt_count < job.max_attempts:
-            delay_sec = min(MAX_BACKOFF_SECONDS, max(0, base_backoff_seconds) * (2 ** (job.attempt_count - 1)))
+            delay_sec = min(
+                MAX_BACKOFF_SECONDS,
+                max(0, base_backoff_seconds) * (2 ** (job.attempt_count - 1)),
+            )
             job.status = JobStatus.PENDING.value
             job.available_at = db_now + timedelta(seconds=delay_sec)
             session.flush()
