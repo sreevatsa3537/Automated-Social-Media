@@ -1,0 +1,96 @@
+# Copy this file to `.github/workflows/ci.yml` from a local Git checkout with `workflow` scope.
+name: CI
+
+on:
+  push:
+    branches: ["main"]
+  pull_request:
+    branches: ["main"]
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  lint-type-unit-security:
+    name: Lint, Type Check, Unit & Security Tests
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install uv and Python 3.12
+        uses: astral-sh/setup-uv@v5
+        with:
+          python-version: "3.12"
+          enable-cache: true
+
+      - name: Sync dependencies
+        run: |
+          if [ -f uv.lock ]; then
+            uv sync --frozen --dev
+          else
+            uv sync --dev
+          fi
+
+      - name: Ruff lint & Bandit security rules
+        run: uv run ruff check src tests scripts
+
+      - name: Mypy strict type checking
+        run: uv run mypy src
+
+      - name: Unit & security tests
+        run: uv run pytest tests/unit tests/security
+
+  integration-postgres-minio:
+    name: Integration Tests (PostgreSQL 16 + MinIO + Alembic)
+    runs-on: ubuntu-latest
+    env:
+      DATABASE_URL: postgresql+psycopg://media_user:change_me_local_dev_only@127.0.0.1:5432/media_platform
+      TEST_DATABASE_URL: postgresql+psycopg://media_user:change_me_local_dev_only@127.0.0.1:5432/media_platform
+      S3_ENDPOINT_URL: http://127.0.0.1:9000
+      S3_REGION: us-east-1
+      S3_BUCKET: media-artifacts
+      S3_ACCESS_KEY_ID: minioadmin
+      S3_SECRET_ACCESS_KEY: minioadmin_change_me
+      APPROVAL_SIGNING_KEY: ci-test-signing-key-minimum-32-chars-ok
+      RUN_INTEGRATION_TESTS: "1"
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install uv and Python 3.12
+        uses: astral-sh/setup-uv@v5
+        with:
+          python-version: "3.12"
+          enable-cache: true
+
+      - name: Sync dependencies
+        run: |
+          if [ -f uv.lock ]; then
+            uv sync --frozen --dev
+          else
+            uv sync --dev
+          fi
+
+      - name: Start Docker Compose Data Plane (PostgreSQL 16 + MinIO)
+        run: |
+          docker compose --env-file .env.example -f docker/docker-compose.infra.yml up -d --wait
+          docker compose --env-file .env.example -f docker/docker-compose.infra.yml ps
+
+      - name: Verify Alembic upgrade -> downgrade -> re-upgrade cycle
+        run: |
+          uv run alembic upgrade head
+          uv run alembic downgrade base
+          uv run alembic upgrade head
+
+      - name: Run PostgreSQL & MinIO integration tests
+        run: uv run pytest tests/integration
+
+      - name: Dump compose logs on failure
+        if: failure()
+        run: docker compose --env-file .env.example -f docker/docker-compose.infra.yml logs
+
+      - name: Teardown Docker Compose Data Plane
+        if: always()
+        run: docker compose --env-file .env.example -f docker/docker-compose.infra.yml down -v

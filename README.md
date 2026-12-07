@@ -1,115 +1,81 @@
-# Automated Social Media — Autonomous AI Media Platform
+# Automated Social Media - Autonomous AI Media Platform
 
-A proprietary **Python 3.12 modular monolith** for operating original serialized short-form media pipelines (YouTube Shorts & Instagram Reels), engineered across five decoupled planes so it runs cleanly on a single Windows 11 laptop today and scales cleanly to multi-engine production, multi-laptop execution, and eventual multi-tenant SaaS.
-
----
-
-## Current Project Status
-
-| Phase | Scope | Status |
-| :--- | :--- | :--- |
-| **Phase 0** | Discovery, host hardware audit (`h264_qsv` verified), `CLAUDE.md`, ADRs, Mermaid diagrams, Component Matrix & Risk Register | **Complete** |
-| **Phase 1** | Packaging (`uv`), strict config/logging/errors, Docker Compose Data Plane (`Postgres 16 + MinIO`), S3 adapter, SQLAlchemy 2.0 models, Alembic migration 001, `SKIP LOCKED` job queue | **Complete (Code Pushed — Install Docker Desktop locally to run DB integration tests)** |
-| **Phase 2** | `LLMProviderPort`, `BudgetPolicyEnforcer`, structured output repair loop, model benchmark harness | Next |
-| **Phase 3** | Fiction Engine — Relational Story Bible, character epistemic states, 10-episode thriller arc & continuity validator | Planned |
-| **Phase 4** | Deterministic Media Pipeline (`Kokoro-82M` / `Piper`, `faster-whisper`, `.ass` subtitles, `-14 LUFS` mix, `FFmpeg`, `ffprobe` QA) | Planned |
-| **Phase 5–6** | FastAPI + HTMX Human Approval Console (`SHA-256` hash lock) + Official YouTube/Instagram Publishers & Analytics | Planned |
-| **Phase 7–13** | 3–5 Shorts/day stabilization → Retention loop → Trend Engine → Multi-laptop fleet → KIOSK hardening → SaaS → Cloud HA | Gate-Controlled |
+A proprietary **Python 3.12 modular monolith** for operating original serialized short-form media pipelines (YouTube Shorts & Instagram Reels), structured into **five strict architectural planes** so it runs cleanly on a single laptop today and scales to multi-engine production, multi-laptop execution, and eventual multi-tenant SaaS.
 
 ---
 
-## Verified Development Host Baseline
+## Project Implementation Status
 
-Audited via `python scripts/verify_host_env.py`:
-- **OS & Hardware:** Windows 11 · Intel Core Ultra 9 285H · Integrated Intel Arc GPU · 31.5 GiB RAM · 568+ GiB free disk
-- **Python Environment:** Python `3.12.10` in local `.venv`, managed via `uv`
-- **Media Acceleration:** `FFmpeg` + `ffprobe` with all 7 required filters (`zoompan`, `xfade`, `sidechaincompress`, `loudnorm`, `ass`, `blackdetect`, `silencedetect`) and **live `h264_qsv` hardware encoding verified**
-- **Local Backing Services:** Docker Desktop running **PostgreSQL 16** + **MinIO (S3-compatible)** via `docker/docker-compose.infra.yml`
+| Phase | Scope | Code Status | Verification Status |
+| :--- | :--- | :--- | :--- |
+| **Phase 0** | Architecture ADRs (001-003), component matrix, risk register, Mermaid diagrams, `CLAUDE.md`, host audit script | **Implemented** | Reconciled & AST-boundary checked |
+| **Phase 1** | Packaging (`uv`), fail-fast config & recursive log redaction, cached DB pools, composite-FK SQLAlchemy 2.0 models, Alembic migration `001`, DB-clock `SKIP LOCKED` queue with Unit-of-Work & fencing tokens, HMAC approval service, S3/MinIO + local storage adapters, v1 `ProductionPackage`/`AssetManifest` contracts | **Implemented (Hardened)** | Unit + security suites written; activate CI workflow (`docs/ci/github-actions-ci.yml`) and run `pytest tests/integration` against Postgres 16 + MinIO |
+| **Phase 2** | `BudgetPolicyEnforcer` (two-phase DB reservations), `LLMProviderPort` with schema-repair loop & dev cache, model adapters & benchmark CLI | **Planned** | - |
+| **Phase 3** | Fiction Engine - relational Story Bible, character epistemic state tracking, 10-episode thriller planner & continuity validator | **Planned** | - |
+| **Phase 4** | Deterministic Media Pipeline (`Kokoro-82M`/`Piper`, `faster-whisper`, `.ass` subtitles, `-14 LUFS` mix, `FFmpeg`, `ffprobe` QA + `AssetManifestV1`) | **Planned** | - |
+| **Phase 5-6** | FastAPI + HTMX Human Approval Console (HMAC + bundle lock) + Official YouTube/Instagram Publishers & Analytics | **Planned** | - |
+| **Phase 7-13** | 3-5 Shorts/day stabilization -> Retention loop -> Trend Engine -> Control Plane Worker HTTP API -> Multi-tenant SaaS (RLS) -> Cloud HA | **Gate-Controlled** | - |
 
 ---
 
-## Five-Plane Architecture
+## Five-Plane Architecture (Canonical)
 
-1. **Control Plane (`src/media_platform/control/`, `web/`):** KIOSK policy supervision, hard budget enforcement (`ALLOW_PAID_INFERENCE=false` default), job leases with monotonic fencing tokens, worker registry, and cryptographic (`SHA-256`) human approval locks.
-2. **Content Plane (`src/media_platform/engines/`):** Pluggable `FictionEngine` (relational Story Bible + character knowledge states) and future `TrendEngine`, emitting only an engine-agnostic `ProductionPackage` contract.
-3. **Production Plane (`src/media_platform/production/`):** Shared deterministic pipeline (ScenePlanner, `Kokoro`/`Piper` TTS, `faster-whisper` word alignment, mobile-safe `.ass` subtitles, two-pass `-14 LUFS` sidechain audio mix, `FFmpeg` 2.5D renderer, `ffprobe` QA gate).
-4. **Data Plane (`src/media_platform/db/`, `adapters/storage/`):** PostgreSQL 16 (system of record + transactional job queue) and S3-compatible MinIO/R2 (content-addressed artifacts). Git never stores media, secrets, or local DBs.
-5. **External Integration Plane (`src/media_platform/ports/`, `adapters/`):** Protocol interfaces decoupling LLM, TTS, Visual, Storage, and YouTube/Instagram adapters from business logic.
+1. **Control Plane (`src/media_platform/control/`, `web/`):** KIOSK policy supervision, budget enforcement, DB-clock job leases & monotonic fencing tokens, worker registry, and HMAC-signed Publish Bundle human approvals.
+2. **Content Plane (`src/media_platform/engines/`, `contracts/`):** Pluggable `FictionEngine` and future `TrendEngine`, emitting only the versioned, engine-agnostic `ProductionPackageV1` contract.
+3. **Production Plane (`src/media_platform/production/`):** Shared deterministic media pipeline producing verified MP4 outputs and `AssetManifestV1` lineage records.
+4. **Data Plane (`src/media_platform/db/`):** PostgreSQL 16 system of record with composite `(workspace_id, id)` foreign keys, `CHECK` constraints, partial indexes, and Alembic migrations.
+5. **External Integration Plane (`src/media_platform/ports/`, `adapters/`):** Typed Python `Protocol` interfaces and concrete adapters for object storage (`S3MinioStorageAdapter`, `LocalObjectStorageAdapter`), LLMs, TTS, visuals, and publishing APIs.
+
+*Note: Worker processes (`worker/`) are a deployment execution runtime executing Control and Production logic - not a 6th architectural plane. Plane boundaries are enforced automatically by `tests/unit/test_architecture_boundaries.py`.*
 
 See [`docs/architecture/system_diagrams.md`](docs/architecture/system_diagrams.md), [`docs/architecture/component_matrix.md`](docs/architecture/component_matrix.md), [`docs/architecture/risk_register.md`](docs/architecture/risk_register.md), and `docs/architecture/ADR-*.md` for full design records.
 
 ---
 
-## Gate-Driven Execution Workflow
-
-```mermaid
-flowchart TD
-    classDef active fill:#dcfce7,stroke:#15803d,stroke-width:2px,color:#0f172a
-    classDef gate fill:#fef9c3,stroke:#a16207,stroke-width:2px,color:#0f172a
-    classDef stage2 fill:#e0f2fe,stroke:#0369a1,stroke-width:1.5px,color:#0f172a
-    classDef stage3 fill:#e0e7ff,stroke:#4338ca,stroke-width:1.5px,color:#0f172a
-    classDef stage4 fill:#f3e8ff,stroke:#7e22ce,stroke-width:1.5px,color:#0f172a
-
-    subgraph STAGE1["STAGE 1: Single-Laptop MVP (Phases 0–6)"]
-        S1_INFRA[("Postgres 16 + MinIO<br/>(Native Win11 Python .venv)")]:::active
-        S1_CORE["Phases 1–2: Config, Budget Guard,<br/>LLM Port, Postgres SKIP LOCKED Queue"]:::active
-        S1_FICTION["Phase 3: Story Bible & Continuity Engine"]:::active
-        S1_MEDIA["Phase 4: Kokoro/Whisper/.ass/-14 LUFS/FFmpeg + QA"]:::active
-        S1_HTMX["Phase 5–6: HTMX SHA-256 Approval + YT/IG Publishers"]:::active
-        S1_INFRA --> S1_CORE --> S1_FICTION --> S1_MEDIA --> S1_HTMX
-    end
-
-    G1{"GATE 1: 14d @ 3-5/day<br/>Approval >= 70%"}:::gate
-    S2["STAGE 2 (Phases 7–8): Daily Ops KPIs & Retention Feedback Loop"]:::stage2
-    G2{"GATE 2: Traction Proven &<br/>Render > 90 min/day"}:::gate
-    S3["STAGE 3 (Phases 9–10): Trend Engine + Multi-Laptop Fleet"]:::stage3
-    G3{"GATE 3: 3+ Paying Pilots"}:::gate
-    S4["STAGE 4 (Phases 11–13): KIOSK Hardening, SaaS RLS & Scale"]:::stage4
-
-    S1_HTMX ==> G1
-    G1 -.->|Revise hooks/pipeline| S1_FICTION
-    G1 ==>|Passed| S2
-    S2 ==> G2
-    G2 -.->|Stay on 1 laptop| S2
-    G2 ==>|Passed| S3
-    S3 ==> G3
-    G3 -.->|Internal channels only| S3
-    G3 ==>|Passed| S4
-```
-
----
-
-## Quickstart (Windows 11 PowerShell — Existing `.venv`)
+## Quickstart (Windows PowerShell)
 
 ```powershell
-# 1. Pull latest branch updates
-git pull origin feat/phase0-phase1-foundation
+# 1. Pull latest main branch
+git checkout main
+git pull origin main
 
-# 2. Run non-destructive Phase 0 host & FFmpeg QSV audit
+# 2. Run non-destructive host environment & FFmpeg hardware audit
+#    (Add --allow-no-docker if using native PostgreSQL 16 + STORAGE_BACKEND=local)
 python scripts/verify_host_env.py
 
-# 3. Sync dependencies into your active .venv without creating a duplicate venv
+# 3. Sync dependencies into your active .venv (pass --active if already activated)
 uv sync --active
 
-# 4. Run quality gates (zero network or Docker required)
+# 4. Run static analysis, strict typing, architecture boundary, unit & security suites
 uv run --active ruff check src tests scripts
 uv run --active mypy src
-uv run --active pytest tests/unit
+uv run --active pytest tests/unit tests/security
 
-# 5. Once Docker Desktop is installed and running: start Postgres 16 + MinIO & apply migrations
+# 5. Start Docker Compose Data Plane (127.0.0.1 Postgres 16 + MinIO), migrate & verify
 .\scripts\bootstrap.ps1
-uv run --active alembic upgrade head
 
-# 6. Run live PostgreSQL concurrency & lease-fencing integration tests
+# 6. Run live PostgreSQL 16 + MinIO integration tests (dedicated TEST_DATABASE_URL recommended)
 $env:RUN_INTEGRATION_TESTS="1"
+$env:TEST_DATABASE_URL="postgresql+psycopg://media_user:change_me_local_dev_only@127.0.0.1:5432/media_platform"
 uv run --active pytest tests/integration
 ```
 
-## Quickstart (Linux Bash)
+## Quickstart (Linux / macOS)
 
 ```bash
 python3 scripts/verify_host_env.py
-./scripts/bootstrap.sh
-uv run alembic upgrade head
-uv run pytest tests/unit
+bash scripts/bootstrap.sh
+RUN_INTEGRATION_TESTS=1 uv run pytest tests/integration
+```
+
+## Activating GitHub Actions CI & Lockfile
+
+```powershell
+# Generate reproducible dependency lockfile and activate CI workflow from your local Git CLI
+uv lock
+New-Item -ItemType Directory -Force -Path ".github/workflows" | Out-Null
+Copy-Item "docs/ci/github-actions-ci.yml" ".github/workflows/ci.yml"
+git add uv.lock .github/workflows/ci.yml
+git commit -m "chore(ci): add uv.lock and activate GitHub Actions CI workflow"
+git push
 ```

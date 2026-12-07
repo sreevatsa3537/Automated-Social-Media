@@ -1,18 +1,22 @@
 """Phase 0 non-destructive host environment and hardware capability audit.
 
 Uses only the Python standard library so it can run before `uv sync`.
-Writes a structured capability report to `docs/audit/02_hardware_capabilities.json`.
+Writes a structured capability report to `<repo_root>/docs/audit/02_hardware_capabilities.json`.
+Pass `--allow-no-docker` when developing with native PostgreSQL 16 + LocalObjectStorageAdapter.
 """
 
 from __future__ import annotations
 
+import argparse
 import ctypes
 import json
 import os
 import platform
+import re
 import shutil
 import subprocess
 import sys
+from collections.abc import Sequence
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
@@ -38,6 +42,9 @@ CANDIDATE_VIDEO_ENCODERS = (
     "h264_nvenc",
     "h264_amf",
 )
+
+_ENCODER_LINE_RE = re.compile(r"^\s*[VAS\.]{6}\s+(\S+)\b")
+_FILTER_LINE_RE = re.compile(r"^\s*[T\.][S\.][C\.]\s+(\S+)\s+\S+->\S+\b")
 
 
 def run_cmd(args: list[str], timeout: int = 15) -> tuple[int, str, str]:
@@ -105,9 +112,21 @@ def get_memory_gb() -> dict[str, float | None]:
 
 
 def parse_ffmpeg_capabilities(encoders_output: str, filters_output: str) -> dict[str, dict[str, bool]]:
-    """Parse ffmpeg -encoders and -filters output for required capabilities."""
-    encoders = {enc: f" {enc} " in encoders_output for enc in CANDIDATE_VIDEO_ENCODERS}
-    filters = {flt: f" {flt} " in filters_output for flt in REQUIRED_FFMPEG_FILTERS}
+    """Parse `ffmpeg -encoders` and `-filters` line-by-line via strict column regexes."""
+    found_encoders: set[str] = set()
+    for line in encoders_output.splitlines():
+        match = _ENCODER_LINE_RE.match(line)
+        if match:
+            found_encoders.add(match.group(1))
+
+    found_filters: set[str] = set()
+    for line in filters_output.splitlines():
+        match = _FILTER_LINE_RE.match(line)
+        if match:
+            found_filters.add(match.group(1))
+
+    encoders = {enc: enc in found_encoders for enc in CANDIDATE_VIDEO_ENCODERS}
+    filters = {flt: flt in found_filters for flt in REQUIRED_FFMPEG_FILTERS}
     return {"encoders": encoders, "filters": filters}
 
 
@@ -210,8 +229,16 @@ def check_git_state(repo_root: Path) -> dict[str, Any]:
     }
 
 
-def main() -> int:
-    repo_root = Path.cwd().resolve()
+def main(argv: Sequence[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description="Non-destructive Phase 0 host environment audit.")
+    parser.add_argument(
+        "--allow-no-docker",
+        action="store_true",
+        help="Downgrade missing/stopped Docker daemon to WARN (for native PostgreSQL 16 dev).",
+    )
+    args = parser.parse_args(list(argv) if argv is not None else None)
+
+    repo_root = Path(__file__).resolve().parents[1]
     py_ver = (sys.version_info.major, sys.version_info.minor)
     disk = shutil.disk_usage(repo_root)
     free_disk_gib = round(disk.free / (1024**3), 2)
@@ -304,13 +331,20 @@ def main() -> int:
 
     if docker_info["installed"] and docker_info["daemon_running"]:
         log_check("PASS", "Docker & Compose", f"{docker_info['version']} | {docker_info['compose_version']}")
-    elif docker_info["installed"]:
-        err_msg = docker_info.get("daemon_error")
-        log_check("WARN", "Docker Daemon", f"CLI installed, but daemon stopped ({err_msg})")
-        warnings.append("Start Docker Desktop before Phase 1 (Postgres + MinIO).")
     else:
-        log_check("FAIL", "Docker", "Not found on PATH")
-        failures.append("Install Docker Desktop: winget install Docker.DockerDesktop")
+        detail = (
+            f"CLI installed, daemon stopped ({docker_info.get('daemon_error')})"
+            if docker_info["installed"]
+            else "Not found on PATH"
+        )
+        if args.allow_no_docker:
+            log_check("WARN", "Docker Daemon", f"{detail} (--allow-no-docker enabled)")
+            warnings.append("Docker unavailable; use native PostgreSQL 16 + STORAGE_BACKEND=local.")
+        else:
+            log_check("FAIL", "Docker Daemon", detail)
+            failures.append(
+                "Start Docker Desktop (or re-run with --allow-no-docker for native PostgreSQL 16 dev)."
+            )
 
     if media_info["ffmpeg"]["installed"] and media_info["ffprobe"]["installed"]:
         missing_filters = [f for f, ok in media_info["filters"].items() if not ok]
