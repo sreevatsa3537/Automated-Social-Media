@@ -1,0 +1,171 @@
+"""PostgreSQL 16 integration tests for atomic concurrent two-phase BudgetPolicyEnforcer."""
+
+from __future__ import annotations
+
+import os
+import uuid
+from concurrent.futures import ThreadPoolExecutor
+from decimal import Decimal
+
+import pytest
+from sqlalchemy import select
+from sqlalchemy.orm import Session, sessionmaker
+
+from media_platform.control.budget import BudgetPolicyEnforcer
+from media_platform.core.errors import BudgetEnforcementError
+from media_platform.db.models.core import (
+    Channel,
+    ModelUsageLedger,
+    ProductionRun,
+    UsageLedgerStatus,
+    Workspace,
+)
+from media_platform.db.session import session_scope
+from media_platform.ports.llm import LLMUsage, ModelProfile
+
+pytestmark = [
+    pytest.mark.integration,
+    pytest.mark.skipif(
+        os.environ.get("RUN_INTEGRATION_TESTS") != "1",
+        reason="Set RUN_INTEGRATION_TESTS=1 with PostgreSQL 16 running to execute.",
+    ),
+]
+
+PAID_TEST_PROFILE = ModelProfile(
+    profile_name="paid_test",
+    provider="gemini",
+    model_name="gemini-2.5-flash",
+    is_paid_tier=True,
+    input_cost_per_1m_usd=Decimal("10.000000"),
+    output_cost_per_1m_usd=Decimal("40.000000"),
+    max_output_tokens=10000,  # $0.40 worst-case per call
+)
+
+
+def test_postgres_concurrent_budget_reservations_enforce_workspace_and_run_caps(
+    pg_session_factory: sessionmaker[Session],
+) -> None:
+    ws_id = uuid.uuid4()
+    ch_id = uuid.uuid4()
+    run_id = uuid.uuid4()
+
+    with session_scope(pg_session_factory) as session:
+        session.add(
+            Workspace(
+                id=ws_id,
+                slug=f"budget-ws-{ws_id.hex[:8]}",
+                name="Budget Test WS",
+                daily_budget_usd=Decimal("1.000000"),
+                per_job_max_cost_usd=Decimal("1.000000"),
+            )
+        )
+        session.add(Channel(id=ch_id, workspace_id=ws_id, slug="ch", name="Ch"))
+        session.add(
+            ProductionRun(id=run_id, workspace_id=ws_id, channel_id=ch_id, engine_type="FICTION")
+        )
+
+    enforcer = BudgetPolicyEnforcer(
+        session_factory=pg_session_factory,
+        allow_paid_inference=True,
+        env_daily_budget_usd=Decimal("1.000000"),
+        env_per_job_max_cost_usd=Decimal("1.000000"),
+    )
+
+    # 6 concurrent workers each attempt a $0.40 reservation against a $1.00 cap -> strictly 2 succeed
+    def _reserve_once(idx: int) -> uuid.UUID | None:
+        try:
+            res = enforcer.reserve(
+                workspace_id=ws_id,
+                production_run_id=run_id,
+                profile=PAID_TEST_PROFILE,
+                prompt_hash=f"{idx:064x}",
+                estimated_input_tokens=0,
+                max_output_tokens=10000,
+            )
+        except BudgetEnforcementError:
+            return None
+        return res.reservation_id
+
+    with ThreadPoolExecutor(max_workers=6) as pool:
+        results = list(pool.map(_reserve_once, range(6)))
+
+    granted = [r for r in results if r is not None]
+    assert len(granted) == 2
+
+    # Settle first reservation to actual $0.05 and mark second as TIMEOUT_UNRECONCILED ($0.40 locked)
+    with session_scope(pg_session_factory) as session:
+        rows = list(session.scalars(select(ModelUsageLedger).where(ModelUsageLedger.workspace_id == ws_id)))
+        assert len(rows) == 2
+        assert all(r.status == UsageLedgerStatus.RESERVED.value for r in rows)
+
+    first_res = enforcer.reserve(
+        workspace_id=ws_id,
+        production_run_id=run_id,
+        profile=ModelProfile(
+            profile_name="free_mock",
+            provider="mock",
+            model_name="m1",
+            is_paid_tier=False,
+        ),
+        prompt_hash="f" * 64,
+        estimated_input_tokens=10,
+    )
+    assert first_res.reserved_cost_usd == Decimal("0.000000")
+
+    # Settle one paid reservation to $0.05 -> unlocks $0.35 -> ProductionRun.total_cost_usd increments
+    from media_platform.ports.llm import BudgetReservation
+
+    enforcer.settle_success(
+        BudgetReservation(
+            reservation_id=granted[0],
+            workspace_id=ws_id,
+            production_run_id=run_id,
+            provider="gemini",
+            model_name="gemini-2.5-flash",
+            is_paid_tier=True,
+            prompt_hash="0" * 64,
+            reserved_cost_usd=Decimal("0.400000"),
+        ),
+        usage=LLMUsage(input_tokens=1000, output_tokens=1000, latency_ms=250),
+        profile=PAID_TEST_PROFILE,
+    )
+    enforcer.settle_timeout_unreconciled(
+        BudgetReservation(
+            reservation_id=granted[1],
+            workspace_id=ws_id,
+            production_run_id=run_id,
+            provider="gemini",
+            model_name="gemini-2.5-flash",
+            is_paid_tier=True,
+            prompt_hash="1" * 64,
+            reserved_cost_usd=Decimal("0.400000"),
+        ),
+        latency_ms=30000,
+    )
+
+    with session_scope(pg_session_factory) as session:
+        run = session.get(ProductionRun, run_id)
+        assert run is not None
+        assert run.total_cost_usd == Decimal("0.050000")
+
+    # Committed spend is now $0.05 + $0.40 (timeout locked) = $0.45 -> one more $0.40 call succeeds ($0.85),
+    # and a subsequent $0.40 call fails ($1.25 > $1.00)
+    res_third = enforcer.reserve(
+        workspace_id=ws_id,
+        production_run_id=run_id,
+        profile=PAID_TEST_PROFILE,
+        prompt_hash="c" * 64,
+        estimated_input_tokens=0,
+        max_output_tokens=10000,
+    )
+    assert res_third.reserved_cost_usd == Decimal("0.400000")
+
+    with pytest.raises(BudgetEnforcementError, match="Daily budget cap exceeded"):
+        enforcer.reserve(
+            workspace_id=ws_id,
+            production_run_id=run_id,
+            profile=PAID_TEST_PROFILE,
+            prompt_hash="d" * 64,
+            estimated_input_tokens=0,
+            max_output_tokens=10000,
+        )
