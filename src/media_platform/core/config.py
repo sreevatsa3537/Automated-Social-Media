@@ -2,15 +2,18 @@
 
 from __future__ import annotations
 
+import json
 from decimal import Decimal
 from functools import lru_cache
 from pathlib import Path
-from typing import Literal
+from typing import Annotated, Any, Literal
 
 from pydantic import Field, SecretStr, field_validator, model_validator
-from pydantic_settings import BaseSettings, SettingsConfigDict
+from pydantic_settings import BaseSettings, NoDecode, SettingsConfigDict
 
 from media_platform.core.errors import SecurityViolationError
+
+MIN_SIGNING_KEY_LENGTH = 32
 
 _PLACEHOLDER_SECRET_MARKERS = (
     "change_me",
@@ -87,8 +90,9 @@ class PlatformSettings(DatabaseSettings):
     s3_access_key_id: SecretStr | None = Field(default=None)
     s3_secret_access_key: SecretStr | None = Field(default=None)
 
-    # Control Plane Signing Key (Control Plane ONLY - never provisioned to remote workers)
+    # Control Plane Approval Security (Control Plane ONLY - never provisioned to remote workers)
     approval_signing_key: SecretStr | None = Field(default=None)
+    authorized_reviewers: Annotated[list[str], NoDecode] = Field(default_factory=list)
 
     # Local filesystem scratch & model cache
     scratch_dir: Path = Field(default=Path("./scratch"))
@@ -98,6 +102,27 @@ class PlatformSettings(DatabaseSettings):
     gemini_api_key: SecretStr | None = Field(default=None)
     openai_compat_base_url: str | None = Field(default=None)
     openai_compat_api_key: SecretStr | None = Field(default=None)
+
+    @field_validator("authorized_reviewers", mode="before")
+    @classmethod
+    def _parse_authorized_reviewers(cls, value: Any) -> list[str]:
+        if value is None:
+            return []
+        if isinstance(value, str):
+            stripped = value.strip()
+            if not stripped:
+                return []
+            if stripped.startswith("["):
+                parsed = json.loads(stripped)
+                if not isinstance(parsed, list):
+                    msg = "AUTHORIZED_REVIEWERS JSON value must be a list of reviewer IDs."
+                    raise ValueError(msg)
+                return [str(item).strip() for item in parsed if str(item).strip()]
+            return [item.strip() for item in stripped.split(",") if item.strip()]
+        if isinstance(value, (list, tuple, set, frozenset)):
+            return [str(item).strip() for item in value if str(item).strip()]
+        msg = "AUTHORIZED_REVIEWERS must be a comma-separated string or list of reviewer IDs."
+        raise ValueError(msg)
 
     @model_validator(mode="after")
     def _validate_storage_and_env_security(self) -> PlatformSettings:
@@ -115,14 +140,20 @@ class PlatformSettings(DatabaseSettings):
                 msg = "STORAGE_BACKEND=local is forbidden in staging/production; configure S3/R2."
                 raise ValueError(msg)
 
-            if (
-                self.approval_signing_key is None
-                or len(self.approval_signing_key.get_secret_value().strip()) < 32
-            ):
+            raw_key = (
+                self.approval_signing_key.get_secret_value()
+                if self.approval_signing_key is not None
+                else ""
+            )
+            if len(raw_key) < MIN_SIGNING_KEY_LENGTH or raw_key != raw_key.strip():
                 msg = (
-                    "APPROVAL_SIGNING_KEY (>= 32 chars) is required in "
-                    f"APP_ENV={self.app_env}."
+                    f"APPROVAL_SIGNING_KEY (>= {MIN_SIGNING_KEY_LENGTH} chars, no edge whitespace) "
+                    f"is required in APP_ENV={self.app_env}."
                 )
+                raise ValueError(msg)
+
+            if not self.authorized_reviewers:
+                msg = f"AUTHORIZED_REVIEWERS must contain at least one reviewer in APP_ENV={self.app_env}."
                 raise ValueError(msg)
 
             secrets_to_check: list[tuple[str, SecretStr | None]] = [
@@ -143,10 +174,14 @@ class PlatformSettings(DatabaseSettings):
 
 
 def safe_resolve_path(base_dir: Path, relative_target: str | Path) -> Path:
-    """Resolve a strictly relative path inside `base_dir`, blocking traversal, symlinks, and device names."""
+    """Resolve a relative path inside `base_dir`, blocking traversal, symlinks, ADS, and device names."""
     raw = str(relative_target)
     if not raw or "\x00" in raw or any(ord(ch) < 32 for ch in raw):
         msg = "Invalid path target: empty, null byte, or control characters detected."
+        raise SecurityViolationError(msg, context={"base_dir": str(base_dir)})
+
+    if ":" in raw:
+        msg = f"Path traversal blocked: colon/drive-relative or NTFS stream target '{raw}' is forbidden."
         raise SecurityViolationError(msg, context={"base_dir": str(base_dir)})
 
     target_path = Path(raw)

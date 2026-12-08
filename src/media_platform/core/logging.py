@@ -41,15 +41,18 @@ NON_SENSITIVE_KEYS = frozenset(
 _URL_CREDENTIALS_RE = re.compile(r"([a-zA-Z][a-zA-Z0-9+.-]*://[^:/@\s]+:)([^@\s]+)(@)")
 _BEARER_RE = re.compile(r"(?i)(Bearer\s+)([A-Za-z0-9._~+/=-]+)")
 _QUERY_SECRET_RE = re.compile(
-    r"(?i)((?:X-Amz-Signature|X-Amz-Security-Token|X-Amz-Credential|api_key|key)=)([^&\s'\"]+)"
+    r"(?i)((?:X-Amz-Signature|X-Amz-Security-Token|X-Amz-Credential|"
+    r"access_token|refresh_token|client_secret|api_key|token|sig|key)=)([^&\s'\"]+)"
 )
-_KNOWN_API_KEY_RE = re.compile(r"\b(?:sk-[A-Za-z0-9_-]{12,}|AIza[A-Za-z0-9_-]{20,})\b")
+_KNOWN_API_KEY_RE = re.compile(
+    r"\b(?:sk-[A-Za-z0-9_-]{12,}|AIza[A-Za-z0-9_-]{20,}|ya29\.[A-Za-z0-9._-]{16,})\b"
+)
 
 REDACTED = "***REDACTED***"
 
 
 def redact_text(text: str) -> str:
-    """Scrub URL passwords, Bearer tokens, presigned signatures, and common API keys from text."""
+    """Scrub URL passwords, Bearer tokens, presigned signatures, and common API/OAuth tokens."""
     scrubbed = _URL_CREDENTIALS_RE.sub(rf"\1{REDACTED}\3", text)
     scrubbed = _BEARER_RE.sub(rf"\1{REDACTED}", scrubbed)
     scrubbed = _QUERY_SECRET_RE.sub(rf"\1{REDACTED}", scrubbed)
@@ -63,11 +66,20 @@ def _is_sensitive_key(key: str) -> bool:
     return any(tok in lowered for tok in SENSITIVE_KEY_TOKENS)
 
 
+def _redact_exception(exc: BaseException) -> str:
+    summary = f"{type(exc).__name__}: {redact_text(str(exc))}"
+    if exc.__cause__ is not None:
+        summary = f"{summary} (caused by {_redact_exception(exc.__cause__)})"
+    return summary
+
+
 def _redact_value(value: Any) -> Any:
     if isinstance(value, SecretStr):
         return REDACTED
     if isinstance(value, str):
         return redact_text(value)
+    if isinstance(value, BaseException):
+        return _redact_exception(value)
     if isinstance(value, dict):
         return {
             k: REDACTED if isinstance(k, str) and _is_sensitive_key(k) else _redact_value(v)
@@ -77,7 +89,9 @@ def _redact_value(value: Any) -> Any:
         return [_redact_value(item) for item in value]
     if isinstance(value, tuple):
         return tuple(_redact_value(item) for item in value)
-    return value
+    if isinstance(value, (int, float, bool)) or value is None:
+        return value
+    return redact_text(str(value))
 
 
 def _redact_secrets(
@@ -85,7 +99,7 @@ def _redact_secrets(
     __: str,
     event_dict: MutableMapping[str, Any],
 ) -> MutableMapping[str, Any]:
-    """Recursively redact SecretStr objects, sensitive keys, URL passwords, and tracebacks."""
+    """Recursively redact SecretStr, sensitive keys, URL passwords, objects, and tracebacks."""
     for key, value in list(event_dict.items()):
         if _is_sensitive_key(key):
             event_dict[key] = REDACTED

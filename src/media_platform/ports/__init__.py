@@ -7,6 +7,7 @@ from media_platform.ports.storage import (
     ObjectStoragePort,
     build_content_addressed_key,
     validate_object_key,
+    validate_sha256_hex,
 )
 
 __all__ = [
@@ -18,4 +19,5 @@ __all__ = [
     "TaskQueuePort",
     "build_content_addressed_key",
     "validate_object_key",
+    "validate_sha256_hex",
 ]

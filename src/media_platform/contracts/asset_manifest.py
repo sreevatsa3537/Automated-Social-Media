@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+import json
 import uuid
 from typing import Literal
 
@@ -56,6 +57,11 @@ class AssetManifestV1(BaseModel):
     qa_report_sha256: str = Field(min_length=64, max_length=64)
 
     def canonical_sha256(self) -> str:
-        """Compute deterministic SHA-256 of the entire reproducibility manifest."""
-        raw = self.model_dump_json(by_alias=True).encode("utf-8")
+        """Compute deterministic SHA-256 over key-sorted canonical JSON."""
+        raw = json.dumps(
+            self.model_dump(mode="json", by_alias=True),
+            sort_keys=True,
+            separators=(",", ":"),
+            ensure_ascii=True,
+        ).encode("utf-8")
         return hashlib.sha256(raw).hexdigest()

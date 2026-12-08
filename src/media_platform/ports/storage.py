@@ -19,6 +19,15 @@ _SHA256_HEX_RE = re.compile(r"^[0-9a-f]{64}$")
 _EXT_RE = re.compile(r"^[a-z0-9]{1,16}$")
 
 
+def validate_sha256_hex(digest: str) -> str:
+    """Validate and normalize a 64-character lowercase SHA-256 hex digest."""
+    normalized = digest.strip().lower()
+    if not _SHA256_HEX_RE.match(normalized):
+        msg = "Invalid SHA-256 hex digest: expected exactly 64 hexadecimal characters."
+        raise SecurityViolationError(msg)
+    return normalized
+
+
 def validate_object_key(object_key: str) -> str:
     """Validate an object key, rejecting traversal, dot segments, backslashes, and control chars."""
     segments = object_key.split("/") if object_key else []
@@ -45,14 +54,11 @@ def build_content_addressed_key(
 ) -> str:
     """Build a workspace-scoped, immutable content-addressed object key."""
     norm_type = artifact_type.strip().lower()
-    norm_hash = sha256_hash.strip().lower()
+    norm_hash = validate_sha256_hex(sha256_hash)
     norm_ext = extension.strip().lstrip(".").lower()
 
     if not _ARTIFACT_TYPE_RE.match(norm_type):
         msg = f"Invalid artifact_type for object key: '{artifact_type}'"
-        raise SecurityViolationError(msg)
-    if not _SHA256_HEX_RE.match(norm_hash):
-        msg = "Invalid SHA-256 hex digest for content-addressed object key."
         raise SecurityViolationError(msg)
     if not _EXT_RE.match(norm_ext):
         msg = f"Invalid file extension for object key: '{extension}'"
@@ -90,7 +96,7 @@ class ObjectStoragePort(Protocol):
         content_type: str = "application/octet-stream",
         immutable: bool = True,
     ) -> ArtifactRef:
-        """Compute local SHA-256, upload with integrity verification, and return verified ArtifactRef."""
+        """Compute local SHA-256, upload with create-only integrity checks, and return ArtifactRef."""
         ...
 
     def download_file_verified(
@@ -98,9 +104,17 @@ class ObjectStoragePort(Protocol):
         object_key: str,
         destination_path: Path,
         *,
-        expected_sha256: str | None = None,
+        expected_sha256: str,
     ) -> Path:
-        """Atomically download object to destination_path; raise SecurityViolationError on hash mismatch."""
+        """Atomically download object and verify required SHA-256 before promoting destination_path."""
+        ...
+
+    def download_file_unverified(
+        self,
+        object_key: str,
+        destination_path: Path,
+    ) -> Path:
+        """Explicitly download object atomically without hash verification (for non-verified tooling)."""
         ...
 
     def exists(self, object_key: str) -> bool:

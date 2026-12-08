@@ -1,12 +1,15 @@
-"""S3 / MinIO implementation of ObjectStoragePort with server-side SHA-256 and atomic downloads."""
+"""S3 / MinIO ObjectStoragePort with server-side SHA-256, create-only multipart, and atomic downloads."""
 
 from __future__ import annotations
 
 import base64
 import hashlib
+import hmac
+import os
 import uuid
+from collections.abc import Collection
 from pathlib import Path
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 import boto3
 from botocore.config import Config as BotoConfig
@@ -17,13 +20,15 @@ from media_platform.ports.storage import (
     MAX_PRESIGNED_URL_TTL_SECONDS,
     ArtifactRef,
     validate_object_key,
+    validate_sha256_hex,
 )
 
 if TYPE_CHECKING:
     from mypy_boto3_s3.client import S3Client
 
 CHUNK_SIZE = 1024 * 1024  # 1 MiB streaming hash chunks
-SINGLE_PUT_MAX_BYTES = 64 * 1024 * 1024  # 64 MiB single-request checksummed PUT threshold
+SINGLE_PUT_MAX_BYTES = 256 * 1024 * 1024  # 256 MiB atomic single-PUT threshold
+MULTIPART_PART_SIZE = 64 * 1024 * 1024  # 64 MiB deterministic part size for >256 MiB files
 
 
 def compute_sha256(file_path: Path) -> str:
@@ -42,6 +47,12 @@ def _compute_sha256_pair(file_path: Path) -> tuple[str, str]:
     return raw.hex(), base64.b64encode(raw).decode("ascii")
 
 
+def _fsync_file(file_path: Path) -> None:
+    """Flush file data to storage prior to atomic rename."""
+    with file_path.open("rb") as fh:
+        os.fsync(fh.fileno())
+
+
 def _client_error_status(exc: ClientError) -> tuple[str, int]:
     err = exc.response.get("Error", {})
     meta = exc.response.get("ResponseMetadata", {})
@@ -51,7 +62,7 @@ def _client_error_status(exc: ClientError) -> tuple[str, int]:
 
 
 class S3MinioStorageAdapter:
-    """Content-verified S3/MinIO adapter obeying ObjectStoragePort."""
+    """Content-verified, create-only S3/MinIO adapter obeying ObjectStoragePort."""
 
     def __init__(
         self,
@@ -62,8 +73,12 @@ class S3MinioStorageAdapter:
         access_key_id: str,
         secret_access_key: str,
         client: S3Client | None = None,
+        single_put_max_bytes: int = SINGLE_PUT_MAX_BYTES,
+        multipart_part_size: int = MULTIPART_PART_SIZE,
     ) -> None:
         self._bucket = bucket
+        self._single_put_max_bytes = single_put_max_bytes
+        self._multipart_part_size = multipart_part_size
         self._client: S3Client = client or boto3.client(
             "s3",
             endpoint_url=endpoint_url,
@@ -92,17 +107,23 @@ class S3MinioStorageAdapter:
         self,
         object_key: str,
         *,
-        expected_sha256_hex: str,
-        expected_sha256_b64: str,
+        expected_checksums_b64: Collection[str],
         expected_byte_size: int,
     ) -> None:
+        """Strictly verify server-computed ChecksumSHA256 and ContentLength (never trust metadata alone)."""
         head = self._client.head_object(Bucket=self._bucket, Key=object_key, ChecksumMode="ENABLED")
         actual_size = int(head.get("ContentLength", -1))
-        meta_sha = str(head.get("Metadata", {}).get("sha256", "")).lower()
-        server_b64 = str(head.get("ChecksumSHA256", ""))
+        server_b64 = str(head.get("ChecksumSHA256", "")).strip()
+
+        if not server_b64:
+            msg = f"Existing immutable object '{object_key}' lacks server-verified ChecksumSHA256."
+            raise SecurityViolationError(
+                msg,
+                context={"object_key": object_key, "actual_size": actual_size},
+            )
 
         size_ok = actual_size == expected_byte_size
-        hash_ok = (server_b64 == expected_sha256_b64) or (meta_sha == expected_sha256_hex)
+        hash_ok = any(hmac.compare_digest(server_b64, expected) for expected in expected_checksums_b64)
         if not (size_ok and hash_ok):
             msg = f"Immutable object integrity mismatch for existing key '{object_key}'."
             raise SecurityViolationError(
@@ -111,10 +132,96 @@ class S3MinioStorageAdapter:
                     "object_key": object_key,
                     "expected_size": expected_byte_size,
                     "actual_size": actual_size,
-                    "expected_sha256": expected_sha256_hex,
-                    "actual_meta_sha256": meta_sha,
                 },
             )
+
+    def _abort_multipart_best_effort(self, key: str, upload_id: str) -> None:
+        try:
+            self._client.abort_multipart_upload(Bucket=self._bucket, Key=key, UploadId=upload_id)
+        except Exception:  # noqa: S110
+            pass
+
+    def _upload_multipart_verified(
+        self,
+        local_path: Path,
+        key: str,
+        *,
+        content_type: str,
+        sha256_hex: str,
+        sha256_b64: str,
+        byte_size: int,
+        immutable: bool,
+    ) -> None:
+        """Create-only multipart upload with per-part SHA-256 and CompleteMultipartUpload IfNoneMatch."""
+        created = self._client.create_multipart_upload(
+            Bucket=self._bucket,
+            Key=key,
+            ContentType=content_type,
+            Metadata={"sha256": sha256_hex},
+            ChecksumAlgorithm="SHA256",
+        )
+        upload_id = str(created["UploadId"])
+        completed_parts: list[dict[str, Any]] = []
+        part_raw_digests: list[bytes] = []
+
+        try:
+            part_number = 1
+            with local_path.open("rb") as fh:
+                while chunk := fh.read(self._multipart_part_size):
+                    part_raw = hashlib.sha256(chunk).digest()
+                    part_b64 = base64.b64encode(part_raw).decode("ascii")
+                    part_resp = self._client.upload_part(
+                        Bucket=self._bucket,
+                        Key=key,
+                        UploadId=upload_id,
+                        PartNumber=part_number,
+                        Body=chunk,
+                        ChecksumAlgorithm="SHA256",
+                        ChecksumSHA256=part_b64,
+                    )
+                    completed_parts.append(
+                        {
+                            "ETag": str(part_resp["ETag"]),
+                            "PartNumber": part_number,
+                            "ChecksumSHA256": part_b64,
+                        }
+                    )
+                    part_raw_digests.append(part_raw)
+                    part_number += 1
+
+            composite_raw = hashlib.sha256(b"".join(part_raw_digests)).digest()
+            composite_b64 = f"{base64.b64encode(composite_raw).decode('ascii')}-{len(part_raw_digests)}"
+
+            complete_kwargs: dict[str, Any] = {
+                "Bucket": self._bucket,
+                "Key": key,
+                "UploadId": upload_id,
+                "MultipartUpload": {"Parts": completed_parts},
+            }
+            if immutable:
+                complete_kwargs["IfNoneMatch"] = "*"
+
+            self._client.complete_multipart_upload(**complete_kwargs)
+        except ClientError as exc:
+            self._abort_multipart_best_effort(key, upload_id)
+            code, status = _client_error_status(exc)
+            if immutable and (status == 412 or code in {"PreconditionFailed", "412"}):
+                expected = {sha256_b64}
+                if part_raw_digests:
+                    composite_raw = hashlib.sha256(b"".join(part_raw_digests)).digest()
+                    expected.add(
+                        f"{base64.b64encode(composite_raw).decode('ascii')}-{len(part_raw_digests)}"
+                    )
+                self._verify_existing_object(
+                    key,
+                    expected_checksums_b64=expected,
+                    expected_byte_size=byte_size,
+                )
+            else:
+                raise
+        except Exception:
+            self._abort_multipart_best_effort(key, upload_id)
+            raise
 
     def upload_file_verified(
         self,
@@ -132,66 +239,41 @@ class S3MinioStorageAdapter:
         sha256_hex, sha256_b64 = _compute_sha256_pair(local_path)
         byte_size = local_path.stat().st_size
 
-        if byte_size <= SINGLE_PUT_MAX_BYTES:
+        if byte_size <= self._single_put_max_bytes:
             try:
                 with local_path.open("rb") as fh:
+                    put_kwargs: dict[str, Any] = {
+                        "Bucket": self._bucket,
+                        "Key": key,
+                        "Body": fh,
+                        "ContentType": content_type,
+                        "Metadata": {"sha256": sha256_hex},
+                        "ChecksumAlgorithm": "SHA256",
+                        "ChecksumSHA256": sha256_b64,
+                    }
                     if immutable:
-                        self._client.put_object(
-                            Bucket=self._bucket,
-                            Key=key,
-                            Body=fh,
-                            ContentType=content_type,
-                            Metadata={"sha256": sha256_hex},
-                            ChecksumAlgorithm="SHA256",
-                            ChecksumSHA256=sha256_b64,
-                            IfNoneMatch="*",
-                        )
-                    else:
-                        self._client.put_object(
-                            Bucket=self._bucket,
-                            Key=key,
-                            Body=fh,
-                            ContentType=content_type,
-                            Metadata={"sha256": sha256_hex},
-                            ChecksumAlgorithm="SHA256",
-                            ChecksumSHA256=sha256_b64,
-                        )
+                        put_kwargs["IfNoneMatch"] = "*"
+                    self._client.put_object(**put_kwargs)
             except ClientError as exc:
                 code, status = _client_error_status(exc)
                 if immutable and (status == 412 or code in {"PreconditionFailed", "412"}):
                     self._verify_existing_object(
                         key,
-                        expected_sha256_hex=sha256_hex,
-                        expected_sha256_b64=sha256_b64,
+                        expected_checksums_b64={sha256_b64},
                         expected_byte_size=byte_size,
                     )
                 else:
                     raise
         else:
-            if immutable and self.exists(key):
-                self._verify_existing_object(
-                    key,
-                    expected_sha256_hex=sha256_hex,
-                    expected_sha256_b64=sha256_b64,
-                    expected_byte_size=byte_size,
-                )
-            else:
-                self._client.upload_file(
-                    Filename=str(local_path),
-                    Bucket=self._bucket,
-                    Key=key,
-                    ExtraArgs={
-                        "ContentType": content_type,
-                        "Metadata": {"sha256": sha256_hex},
-                        "ChecksumAlgorithm": "SHA256",
-                    },
-                )
-                self._verify_existing_object(
-                    key,
-                    expected_sha256_hex=sha256_hex,
-                    expected_sha256_b64=sha256_b64,
-                    expected_byte_size=byte_size,
-                )
+            self._upload_multipart_verified(
+                local_path,
+                key,
+                content_type=content_type,
+                sha256_hex=sha256_hex,
+                sha256_b64=sha256_b64,
+                byte_size=byte_size,
+                immutable=immutable,
+            )
 
         return ArtifactRef(
             bucket=self._bucket,
@@ -202,33 +284,51 @@ class S3MinioStorageAdapter:
             content_type=content_type,
         )
 
-    def download_file_verified(
+    def _download_atomic(
         self,
         object_key: str,
         destination_path: Path,
         *,
-        expected_sha256: str | None = None,
+        expected_sha256: str | None,
     ) -> Path:
         key = validate_object_key(object_key)
+        normalized_expected = validate_sha256_hex(expected_sha256) if expected_sha256 is not None else None
         destination_path.parent.mkdir(parents=True, exist_ok=True)
         tmp_path = destination_path.with_name(f".{destination_path.name}.{uuid.uuid4().hex}.tmp")
 
         try:
             self._client.download_file(self._bucket, key, str(tmp_path))
-            if expected_sha256 is not None:
+            if normalized_expected is not None:
                 actual_hash = compute_sha256(tmp_path)
-                if actual_hash != expected_sha256.lower():
+                if not hmac.compare_digest(actual_hash, normalized_expected):
                     msg = f"SHA-256 verification failed for s3://{self._bucket}/{key}"
                     raise SecurityViolationError(
                         msg,
-                        context={"expected": expected_sha256.lower(), "actual": actual_hash},
+                        context={"expected": normalized_expected, "actual": actual_hash},
                     )
+            _fsync_file(tmp_path)
             tmp_path.replace(destination_path)
         except Exception:
             tmp_path.unlink(missing_ok=True)
             raise
 
         return destination_path
+
+    def download_file_verified(
+        self,
+        object_key: str,
+        destination_path: Path,
+        *,
+        expected_sha256: str,
+    ) -> Path:
+        return self._download_atomic(object_key, destination_path, expected_sha256=expected_sha256)
+
+    def download_file_unverified(
+        self,
+        object_key: str,
+        destination_path: Path,
+    ) -> Path:
+        return self._download_atomic(object_key, destination_path, expected_sha256=None)
 
     def exists(self, object_key: str) -> bool:
         key = validate_object_key(object_key)
