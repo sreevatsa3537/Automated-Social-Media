@@ -1,0 +1,332 @@
+"""Budget-gated structured LLM generation with Pydantic v2 validation, repair loop, and dev cache."""
+
+from __future__ import annotations
+
+import json
+import re
+import uuid
+from collections.abc import Mapping
+from decimal import Decimal
+
+from pydantic import ValidationError
+
+from media_platform.adapters.llm.cache import FileLLMCache
+from media_platform.core.errors import (
+    BudgetEnforcementError,
+    QuotaExceededError,
+    TransientProviderError,
+    ValidationGateError,
+)
+from media_platform.ports.llm import (
+    BudgetEnforcerPort,
+    LLMProviderPort,
+    LLMRequest,
+    ModelProfile,
+    ModelProfileRegistry,
+    ModelT,
+    StructuredGenerationResult,
+)
+
+_FENCE_RE = re.compile(r"```(?:json)?\s*([\s\S]*?)```", re.IGNORECASE)
+_ZERO_USD = Decimal("0.000000")
+
+
+def extract_json_payload(raw_text: str) -> str:
+    """Extract a JSON object/array string from raw model output or markdown code fences."""
+    cleaned = raw_text.strip()
+    if not cleaned:
+        msg = "Model returned empty response."
+        raise ValidationGateError(msg)
+
+    fenced = _FENCE_RE.search(cleaned)
+    if fenced:
+        cleaned = fenced.group(1).strip()
+
+    try:
+        json.loads(cleaned)
+    except json.JSONDecodeError:
+        pass
+    else:
+        return cleaned
+
+    first_obj = cleaned.find("{")
+    last_obj = cleaned.rfind("}")
+    if first_obj != -1 and last_obj > first_obj:
+        candidate = cleaned[first_obj : last_obj + 1]
+        try:
+            json.loads(candidate)
+        except json.JSONDecodeError:
+            pass
+        else:
+            return candidate
+
+    msg = "Model output did not contain a valid JSON payload."
+    raise ValidationGateError(msg)
+
+
+def _build_repair_prompt(
+    *,
+    original_user_prompt: str,
+    bad_output: str,
+    error_detail: str,
+    schema_json: str,
+) -> str:
+    return (
+        "Your previous JSON output failed strict schema validation.\n"
+        f"Validation error:\n{error_detail[:1500]}\n\n"
+        f"Previous invalid output:\n{bad_output[:2000]}\n\n"
+        f"Required JSON Schema:\n{schema_json}\n\n"
+        f"Original task:\n{original_user_prompt}\n\n"
+        "Return ONLY valid JSON matching the schema with zero prose or markdown fences."
+    )
+
+
+class StructuredLLMService:
+    """Orchestrates dev cache, pre-socket budget reservations, provider fallbacks, and schema repair."""
+
+    def __init__(
+        self,
+        *,
+        providers: Mapping[str, LLMProviderPort],
+        registry: ModelProfileRegistry,
+        budget_enforcer: BudgetEnforcerPort,
+        cache: FileLLMCache | None = None,
+    ) -> None:
+        self._providers = dict(providers)
+        self._registry = registry
+        self._budget = budget_enforcer
+        self._cache = cache
+
+    def _run_profile_with_repair(
+        self,
+        *,
+        workspace_id: uuid.UUID,
+        production_run_id: uuid.UUID | None,
+        profile: ModelProfile,
+        provider: LLMProviderPort,
+        response_model: type[ModelT],
+        system_prompt: str,
+        user_prompt: str,
+        schema: dict[str, object],
+        schema_json: str,
+        max_repair_attempts: int,
+        temperature: float | None,
+        max_output_tokens: int | None,
+    ) -> tuple[ModelT, int, int, int, int, int, Decimal]:
+        current_prompt = user_prompt
+        attempts = 0
+        repair_attempts = 0
+        total_in = 0
+        total_out = 0
+        total_ms = 0
+        total_cost = _ZERO_USD
+        last_error_msg = ""
+
+        for attempt_idx in range(max_repair_attempts + 1):
+            req = LLMRequest(
+                profile=profile,
+                system_prompt=system_prompt,
+                user_prompt=current_prompt,
+                json_schema=schema,
+                temperature=temperature,
+                max_output_tokens=max_output_tokens,
+            )
+            est_in = profile.estimate_worst_case_input_tokens(system_prompt, current_prompt)
+            reservation = self._budget.reserve(
+                workspace_id=workspace_id,
+                production_run_id=production_run_id,
+                profile=profile,
+                prompt_hash=req.prompt_hash(),
+                estimated_input_tokens=est_in,
+                max_output_tokens=req.effective_max_output_tokens,
+            )
+            attempts += 1
+
+            try:
+                resp = provider.generate(req)
+            except TransientProviderError as exc:
+                latency = int(exc.context.get("latency_ms", 0))
+                if exc.context.get("timeout") is True:
+                    # Conservative lock: server may have processed and billed the request.
+                    total_cost += self._budget.settle_timeout_unreconciled(
+                        reservation, latency_ms=latency
+                    )
+                else:
+                    self._budget.settle_zero_cost_failure(reservation, latency_ms=latency)
+                raise
+            except QuotaExceededError as exc:
+                latency = int(exc.context.get("latency_ms", 0))
+                self._budget.settle_zero_cost_failure(reservation, latency_ms=latency)
+                raise
+            except Exception:
+                self._budget.settle_zero_cost_failure(reservation, latency_ms=0)
+                raise
+
+            call_cost = self._budget.settle_success(
+                reservation, usage=resp.usage, profile=profile
+            )
+            total_in += resp.usage.input_tokens
+            total_out += resp.usage.output_tokens
+            total_ms += resp.usage.latency_ms
+            total_cost += call_cost
+
+            try:
+                extracted = extract_json_payload(resp.raw_text)
+                parsed = response_model.model_validate_json(extracted)
+            except (ValidationGateError, ValidationError, ValueError) as exc:
+                last_error_msg = str(exc)
+                if attempt_idx >= max_repair_attempts:
+                    msg = (
+                        f"Structured output failed validation after {attempts} attempt(s) "
+                        f"on profile '{profile.profile_name}': {last_error_msg}"
+                    )
+                    raise ValidationGateError(
+                        msg,
+                        context={
+                            "profile_name": profile.profile_name,
+                            "attempts": attempts,
+                        },
+                    ) from exc
+                repair_attempts += 1
+                current_prompt = _build_repair_prompt(
+                    original_user_prompt=user_prompt,
+                    bad_output=resp.raw_text,
+                    error_detail=last_error_msg,
+                    schema_json=schema_json,
+                )
+            else:
+                return (
+                    parsed,
+                    attempts,
+                    repair_attempts,
+                    total_in,
+                    total_out,
+                    total_ms,
+                    total_cost,
+                )
+
+        msg = f"Structured generation exhausted without result: {last_error_msg}"
+        raise ValidationGateError(msg)
+
+    def generate_structured(
+        self,
+        *,
+        workspace_id: uuid.UUID,
+        production_run_id: uuid.UUID | None,
+        profile_name: str,
+        response_model: type[ModelT],
+        system_prompt: str,
+        user_prompt: str,
+        max_repair_attempts: int = 2,
+        use_cache: bool = True,
+        temperature: float | None = None,
+        max_output_tokens: int | None = None,
+    ) -> StructuredGenerationResult[ModelT]:
+        """Generate a strictly validated Pydantic object with caching, budget gates, and fallbacks."""
+        if max_repair_attempts < 0:
+            msg = "max_repair_attempts must be >= 0."
+            raise ValueError(msg)
+
+        chain = self._registry.resolve_chain(profile_name)
+        schema = response_model.model_json_schema()
+        schema_json = json.dumps(schema, sort_keys=True, separators=(",", ":"), ensure_ascii=True)
+        primary_profile = chain[0]
+        primary_req = LLMRequest(
+            profile=primary_profile,
+            system_prompt=system_prompt,
+            user_prompt=user_prompt,
+            json_schema=schema,
+            temperature=temperature,
+            max_output_tokens=max_output_tokens,
+        )
+        cache_key = primary_req.prompt_hash()
+
+        if use_cache and self._cache is not None:
+            cached = self._cache.get(cache_key)
+            if cached is not None:
+                try:
+                    parsed_cached = response_model.model_validate(cached["parsed"])
+                except (KeyError, ValidationError):
+                    pass
+                else:
+                    return StructuredGenerationResult(
+                        parsed=parsed_cached,
+                        profile_name=str(cached.get("profile_name", primary_profile.profile_name)),
+                        provider=str(cached.get("provider", primary_profile.provider)),
+                        model_name=str(cached.get("model_name", primary_profile.model_name)),
+                        cache_hit=True,
+                        attempts=0,
+                        repair_attempts=0,
+                        total_input_tokens=0,
+                        total_output_tokens=0,
+                        total_latency_ms=0,
+                        total_cost_usd=_ZERO_USD,
+                    )
+
+        last_err: Exception | None = None
+        for profile in chain:
+            provider = self._providers.get(profile.provider)
+            if provider is None:
+                last_err = ValidationGateError(
+                    f"No provider adapter registered for '{profile.provider}'."
+                )
+                continue
+
+            try:
+                (
+                    parsed,
+                    attempts,
+                    repairs,
+                    total_in,
+                    total_out,
+                    total_ms,
+                    total_cost,
+                ) = self._run_profile_with_repair(
+                    workspace_id=workspace_id,
+                    production_run_id=production_run_id,
+                    profile=profile,
+                    provider=provider,
+                    response_model=response_model,
+                    system_prompt=system_prompt,
+                    user_prompt=user_prompt,
+                    schema=schema,
+                    schema_json=schema_json,
+                    max_repair_attempts=max_repair_attempts,
+                    temperature=temperature,
+                    max_output_tokens=max_output_tokens,
+                )
+            except (TransientProviderError, QuotaExceededError, BudgetEnforcementError) as exc:
+                last_err = exc
+                continue
+            except ValidationGateError as exc:
+                last_err = exc
+                continue
+            else:
+                if use_cache and self._cache is not None:
+                    self._cache.put(
+                        cache_key,
+                        {
+                            "profile_name": profile.profile_name,
+                            "provider": profile.provider,
+                            "model_name": profile.model_name,
+                            "parsed": parsed.model_dump(mode="json"),
+                        },
+                    )
+                return StructuredGenerationResult(
+                    parsed=parsed,
+                    profile_name=profile.profile_name,
+                    provider=profile.provider,
+                    model_name=profile.model_name,
+                    cache_hit=False,
+                    attempts=attempts,
+                    repair_attempts=repairs,
+                    total_input_tokens=total_in,
+                    total_output_tokens=total_out,
+                    total_latency_ms=total_ms,
+                    total_cost_usd=total_cost,
+                )
+
+        if last_err is not None:
+            raise last_err
+        msg = f"Unable to resolve any usable provider for profile '{profile_name}'."
+        raise ValidationGateError(msg)

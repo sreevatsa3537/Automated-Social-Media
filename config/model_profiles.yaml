@@ -1,0 +1,60 @@
+# Model profiles & explicit pricing registry for Phase 2 AI Provider Infrastructure.
+# Paid profiles (is_paid_tier: true) MUST declare explicit USD per-1M token prices
+# and remain strictly blocked unless ALLOW_PAID_INFERENCE=true and budgets > 0.
+profiles:
+  mock_dev:
+    provider: mock
+    model_name: deterministic-mock-v1
+    is_paid_tier: false
+    input_cost_per_1m_usd: "0.000000"
+    output_cost_per_1m_usd: "0.000000"
+    max_output_tokens: 2048
+    timeout_seconds: 10
+    temperature: 0.0
+    fallback_profiles: []
+
+  local_ollama:
+    provider: openai_compat
+    model_name: qwen2.5:7b-instruct
+    is_paid_tier: false
+    input_cost_per_1m_usd: "0.000000"
+    output_cost_per_1m_usd: "0.000000"
+    max_output_tokens: 2048
+    timeout_seconds: 60
+    temperature: 0.4
+    fallback_profiles: []
+
+  gemini_free:
+    provider: gemini
+    model_name: gemini-2.5-flash
+    is_paid_tier: false
+    input_cost_per_1m_usd: "0.000000"
+    output_cost_per_1m_usd: "0.000000"
+    max_output_tokens: 2048
+    timeout_seconds: 30
+    temperature: 0.5
+    fallback_profiles:
+      - local_ollama
+
+  gemini_flash_paid:
+    provider: gemini
+    model_name: gemini-2.5-flash
+    is_paid_tier: true
+    input_cost_per_1m_usd: "0.150000"
+    output_cost_per_1m_usd: "0.600000"
+    max_output_tokens: 4096
+    timeout_seconds: 30
+    temperature: 0.5
+    fallback_profiles:
+      - openai_compat_paid
+
+  openai_compat_paid:
+    provider: openai_compat
+    model_name: gpt-4.1-mini
+    is_paid_tier: true
+    input_cost_per_1m_usd: "0.400000"
+    output_cost_per_1m_usd: "1.600000"
+    max_output_tokens: 4096
+    timeout_seconds: 30
+    temperature: 0.5
+    fallback_profiles: []

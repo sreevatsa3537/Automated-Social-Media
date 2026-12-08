@@ -1,0 +1,516 @@
+"""Control Plane two-phase budget enforcement preventing silent or concurrent overspending.
+
+Guarantees enforced before any network socket opens:
+1. Paid inference is BLOCKED unless `allow_paid_inference=True`.
+2. Paid models with unknown pricing fail closed (`BudgetEnforcementError`).
+3. Concurrent workers for the same workspace are serialized via `SELECT ... FROM workspaces FOR UPDATE`.
+4. Effective caps are strictly `min(env_cap, workspace_cap)`.
+5. Ambiguous provider timeouts remain conservatively locked (`TIMEOUT_UNRECONCILED`) against caps.
+"""
+
+from __future__ import annotations
+
+import threading
+import uuid
+from dataclasses import dataclass
+from decimal import Decimal
+
+from sqlalchemy import case, func, select
+from sqlalchemy.orm import Session, sessionmaker
+
+from media_platform.core.config import PlatformSettings
+from media_platform.core.errors import BudgetEnforcementError
+from media_platform.db.models.core import (
+    ModelUsageLedger,
+    ProductionRun,
+    UsageLedgerStatus,
+    Workspace,
+)
+from media_platform.db.session import session_scope
+from media_platform.ports.llm import BudgetReservation, LLMUsage, ModelProfile
+
+_ZERO_USD = Decimal("0.000000")
+
+
+def _effective_ledger_cost_expr() -> object:
+    """SQL expression counting SETTLED actual cost + RESERVED/TIMEOUT worst-case holds."""
+    return case(
+        (ModelUsageLedger.status == UsageLedgerStatus.SETTLED.value, ModelUsageLedger.cost_usd),
+        (
+            ModelUsageLedger.status.in_(
+                [
+                    UsageLedgerStatus.RESERVED.value,
+                    UsageLedgerStatus.TIMEOUT_UNRECONCILED.value,
+                ]
+            ),
+            ModelUsageLedger.reserved_cost_usd,
+        ),
+        else_=_ZERO_USD,
+    )
+
+
+class BudgetPolicyEnforcer:
+    """PostgreSQL 16 ACID two-phase budget enforcer obeying BudgetEnforcerPort."""
+
+    def __init__(
+        self,
+        *,
+        session_factory: sessionmaker[Session],
+        allow_paid_inference: bool = False,
+        env_daily_budget_usd: Decimal = _ZERO_USD,
+        env_per_job_max_cost_usd: Decimal = _ZERO_USD,
+    ) -> None:
+        self._session_factory = session_factory
+        self._allow_paid_inference = allow_paid_inference
+        self._env_daily_budget_usd = env_daily_budget_usd
+        self._env_per_job_max_cost_usd = env_per_job_max_cost_usd
+
+    @classmethod
+    def from_settings(
+        cls,
+        session_factory: sessionmaker[Session],
+        settings: PlatformSettings,
+    ) -> BudgetPolicyEnforcer:
+        return cls(
+            session_factory=session_factory,
+            allow_paid_inference=settings.allow_paid_inference,
+            env_daily_budget_usd=settings.daily_budget_usd,
+            env_per_job_max_cost_usd=settings.per_job_max_cost_usd,
+        )
+
+    def _validate_policy_and_worst_case(
+        self,
+        *,
+        profile: ModelProfile,
+        estimated_input_tokens: int,
+        max_output_tokens: int | None,
+    ) -> Decimal:
+        out_tokens = profile.max_output_tokens if max_output_tokens is None else max_output_tokens
+        if profile.is_paid_tier and not self._allow_paid_inference:
+            msg = (
+                f"Paid inference blocked for profile '{profile.profile_name}' "
+                "(ALLOW_PAID_INFERENCE=false)."
+            )
+            raise BudgetEnforcementError(
+                msg,
+                context={"profile_name": profile.profile_name, "provider": profile.provider},
+            )
+        return profile.estimate_cost_usd(
+            input_tokens=estimated_input_tokens,
+            output_tokens=out_tokens,
+        )
+
+    def reserve_in_session(
+        self,
+        session: Session,
+        *,
+        workspace_id: uuid.UUID,
+        production_run_id: uuid.UUID | None,
+        profile: ModelProfile,
+        prompt_hash: str,
+        estimated_input_tokens: int,
+        max_output_tokens: int | None = None,
+    ) -> BudgetReservation:
+        """Lock Workspace row FOR UPDATE, verify daily & per-job caps, and record RESERVED hold."""
+        worst_case_cost = self._validate_policy_and_worst_case(
+            profile=profile,
+            estimated_input_tokens=estimated_input_tokens,
+            max_output_tokens=max_output_tokens,
+        )
+
+        # Serialize all concurrent reservations for this workspace.
+        workspace = session.scalar(
+            select(Workspace).where(Workspace.id == workspace_id).with_for_update()
+        )
+        if workspace is None:
+            msg = f"Workspace not found for budget reservation: {workspace_id}"
+            raise LookupError(msg)
+
+        if profile.is_paid_tier:
+            effective_daily_cap = min(self._env_daily_budget_usd, workspace.daily_budget_usd)
+            effective_per_job_cap = min(
+                self._env_per_job_max_cost_usd, workspace.per_job_max_cost_usd
+            )
+
+            if effective_daily_cap <= _ZERO_USD:
+                msg = (
+                    f"Paid inference blocked: effective daily budget is $0.00 for workspace {workspace_id}."
+                )
+                raise BudgetEnforcementError(msg, context={"workspace_id": str(workspace_id)})
+
+            if effective_per_job_cap <= _ZERO_USD or worst_case_cost > effective_per_job_cap:
+                msg = (
+                    f"Paid call worst-case cost (${worst_case_cost}) exceeds per-job cap "
+                    f"(${effective_per_job_cap})."
+                )
+                raise BudgetEnforcementError(
+                    msg,
+                    context={
+                        "workspace_id": str(workspace_id),
+                        "worst_case_cost_usd": str(worst_case_cost),
+                        "per_job_cap_usd": str(effective_per_job_cap),
+                    },
+                )
+
+            utc_day_start = func.timezone(
+                "UTC",
+                func.date_trunc("day", func.timezone("UTC", func.clock_timestamp())),
+            )
+            cost_expr = _effective_ledger_cost_expr()
+
+            daily_committed = session.scalar(
+                select(func.coalesce(func.sum(cost_expr), _ZERO_USD)).where(
+                    ModelUsageLedger.workspace_id == workspace_id,
+                    ModelUsageLedger.is_paid_tier.is_(True),
+                    ModelUsageLedger.created_at >= utc_day_start,
+                )
+            )
+            daily_total = Decimal(str(daily_committed or _ZERO_USD))
+            if daily_total + worst_case_cost > effective_daily_cap:
+                msg = (
+                    f"Daily budget cap exceeded: committed=${daily_total} + "
+                    f"reserved=${worst_case_cost} > cap=${effective_daily_cap}."
+                )
+                raise BudgetEnforcementError(
+                    msg,
+                    context={
+                        "workspace_id": str(workspace_id),
+                        "daily_committed_usd": str(daily_total),
+                        "requested_reserve_usd": str(worst_case_cost),
+                        "daily_cap_usd": str(effective_daily_cap),
+                    },
+                )
+
+            if production_run_id is not None:
+                run_committed = session.scalar(
+                    select(func.coalesce(func.sum(cost_expr), _ZERO_USD)).where(
+                        ModelUsageLedger.workspace_id == workspace_id,
+                        ModelUsageLedger.production_run_id == production_run_id,
+                        ModelUsageLedger.is_paid_tier.is_(True),
+                    )
+                )
+                run_total = Decimal(str(run_committed or _ZERO_USD))
+                if run_total + worst_case_cost > effective_per_job_cap:
+                    msg = (
+                        f"Per-job budget cap exceeded for run {production_run_id}: "
+                        f"committed=${run_total} + reserved=${worst_case_cost} > "
+                        f"cap=${effective_per_job_cap}."
+                    )
+                    raise BudgetEnforcementError(
+                        msg,
+                        context={
+                            "production_run_id": str(production_run_id),
+                            "run_committed_usd": str(run_total),
+                            "per_job_cap_usd": str(effective_per_job_cap),
+                        },
+                    )
+
+        reservation_id = uuid.uuid4()
+        ledger = ModelUsageLedger(
+            id=reservation_id,
+            workspace_id=workspace_id,
+            production_run_id=production_run_id,
+            provider=profile.provider,
+            model_name=profile.model_name,
+            is_paid_tier=profile.is_paid_tier,
+            prompt_hash=prompt_hash,
+            input_tokens=0,
+            output_tokens=0,
+            latency_ms=0,
+            reserved_cost_usd=worst_case_cost,
+            cost_usd=_ZERO_USD,
+            status=UsageLedgerStatus.RESERVED.value,
+        )
+        session.add(ledger)
+        session.flush()
+
+        return BudgetReservation(
+            reservation_id=reservation_id,
+            workspace_id=workspace_id,
+            production_run_id=production_run_id,
+            provider=profile.provider,
+            model_name=profile.model_name,
+            is_paid_tier=profile.is_paid_tier,
+            prompt_hash=prompt_hash,
+            reserved_cost_usd=worst_case_cost,
+        )
+
+    def reserve(
+        self,
+        *,
+        workspace_id: uuid.UUID,
+        production_run_id: uuid.UUID | None,
+        profile: ModelProfile,
+        prompt_hash: str,
+        estimated_input_tokens: int,
+        max_output_tokens: int | None = None,
+    ) -> BudgetReservation:
+        # Fast fail-closed check before acquiring any DB connection when paid calls are disabled.
+        self._validate_policy_and_worst_case(
+            profile=profile,
+            estimated_input_tokens=estimated_input_tokens,
+            max_output_tokens=max_output_tokens,
+        )
+        with session_scope(self._session_factory) as session:
+            return self.reserve_in_session(
+                session,
+                workspace_id=workspace_id,
+                production_run_id=production_run_id,
+                profile=profile,
+                prompt_hash=prompt_hash,
+                estimated_input_tokens=estimated_input_tokens,
+                max_output_tokens=max_output_tokens,
+            )
+
+    def settle_success(
+        self,
+        reservation: BudgetReservation,
+        *,
+        usage: LLMUsage,
+        profile: ModelProfile,
+    ) -> Decimal:
+        actual_cost = profile.estimate_cost_usd(
+            input_tokens=usage.input_tokens,
+            output_tokens=usage.output_tokens,
+        )
+        with session_scope(self._session_factory) as session:
+            ledger = session.scalar(
+                select(ModelUsageLedger)
+                .where(ModelUsageLedger.id == reservation.reservation_id)
+                .with_for_update()
+            )
+            if ledger is None:
+                msg = f"Budget reservation not found: {reservation.reservation_id}"
+                raise LookupError(msg)
+            ledger.input_tokens = usage.input_tokens
+            ledger.output_tokens = usage.output_tokens
+            ledger.latency_ms = usage.latency_ms
+            ledger.cost_usd = actual_cost
+            ledger.status = UsageLedgerStatus.SETTLED.value
+
+            if reservation.production_run_id is not None and actual_cost > _ZERO_USD:
+                run = session.scalar(
+                    select(ProductionRun)
+                    .where(
+                        ProductionRun.workspace_id == reservation.workspace_id,
+                        ProductionRun.id == reservation.production_run_id,
+                    )
+                    .with_for_update()
+                )
+                if run is not None:
+                    run.total_cost_usd = Decimal(str(run.total_cost_usd)) + actual_cost
+        return actual_cost
+
+    def settle_zero_cost_failure(
+        self,
+        reservation: BudgetReservation,
+        *,
+        latency_ms: int = 0,
+    ) -> None:
+        with session_scope(self._session_factory) as session:
+            ledger = session.scalar(
+                select(ModelUsageLedger)
+                .where(ModelUsageLedger.id == reservation.reservation_id)
+                .with_for_update()
+            )
+            if ledger is None:
+                return
+            ledger.latency_ms = max(0, latency_ms)
+            ledger.cost_usd = _ZERO_USD
+            ledger.status = UsageLedgerStatus.FAILED_ZERO_COST.value
+
+    def settle_timeout_unreconciled(
+        self,
+        reservation: BudgetReservation,
+        *,
+        latency_ms: int = 0,
+    ) -> Decimal:
+        with session_scope(self._session_factory) as session:
+            ledger = session.scalar(
+                select(ModelUsageLedger)
+                .where(ModelUsageLedger.id == reservation.reservation_id)
+                .with_for_update()
+            )
+            if ledger is None:
+                msg = f"Budget reservation not found: {reservation.reservation_id}"
+                raise LookupError(msg)
+            ledger.latency_ms = max(0, latency_ms)
+            ledger.cost_usd = reservation.reserved_cost_usd
+            ledger.status = UsageLedgerStatus.TIMEOUT_UNRECONCILED.value
+        return reservation.reserved_cost_usd
+
+
+@dataclass
+class _MemoryLedgerEntry:
+    workspace_id: uuid.UUID
+    production_run_id: uuid.UUID | None
+    is_paid_tier: bool
+    reserved_cost_usd: Decimal
+    cost_usd: Decimal
+    status: UsageLedgerStatus
+
+
+class InMemoryBudgetPolicyEnforcer:
+    """Thread-safe in-memory BudgetEnforcerPort for zero-DB unit tests and local benchmark CLI."""
+
+    def __init__(
+        self,
+        *,
+        allow_paid_inference: bool = False,
+        daily_budget_usd: Decimal = _ZERO_USD,
+        per_job_max_cost_usd: Decimal = _ZERO_USD,
+    ) -> None:
+        self._allow_paid_inference = allow_paid_inference
+        self._daily_budget_usd = daily_budget_usd
+        self._per_job_max_cost_usd = per_job_max_cost_usd
+        self._lock = threading.Lock()
+        self._entries: dict[uuid.UUID, _MemoryLedgerEntry] = {}
+
+    def _entry_effective_cost(self, entry: _MemoryLedgerEntry) -> Decimal:
+        if entry.status == UsageLedgerStatus.SETTLED:
+            return entry.cost_usd
+        if entry.status in {UsageLedgerStatus.RESERVED, UsageLedgerStatus.TIMEOUT_UNRECONCILED}:
+            return entry.reserved_cost_usd
+        return _ZERO_USD
+
+    def total_committed_usd(self, workspace_id: uuid.UUID) -> Decimal:
+        with self._lock:
+            return sum(
+                (
+                    self._entry_effective_cost(e)
+                    for e in self._entries.values()
+                    if e.workspace_id == workspace_id and e.is_paid_tier
+                ),
+                start=_ZERO_USD,
+            )
+
+    def reserve(
+        self,
+        *,
+        workspace_id: uuid.UUID,
+        production_run_id: uuid.UUID | None,
+        profile: ModelProfile,
+        prompt_hash: str,
+        estimated_input_tokens: int,
+        max_output_tokens: int | None = None,
+    ) -> BudgetReservation:
+        out_tokens = profile.max_output_tokens if max_output_tokens is None else max_output_tokens
+        if profile.is_paid_tier and not self._allow_paid_inference:
+            msg = (
+                f"Paid inference blocked for profile '{profile.profile_name}' "
+                "(ALLOW_PAID_INFERENCE=false)."
+            )
+            raise BudgetEnforcementError(msg, context={"profile_name": profile.profile_name})
+
+        worst_case_cost = profile.estimate_cost_usd(
+            input_tokens=estimated_input_tokens,
+            output_tokens=out_tokens,
+        )
+
+        with self._lock:
+            if profile.is_paid_tier:
+                if self._daily_budget_usd <= _ZERO_USD:
+                    msg = "Paid inference blocked: daily budget is $0.00."
+                    raise BudgetEnforcementError(msg)
+                if self._per_job_max_cost_usd <= _ZERO_USD or worst_case_cost > self._per_job_max_cost_usd:
+                    msg = (
+                        f"Paid call worst-case cost (${worst_case_cost}) exceeds per-job cap "
+                        f"(${self._per_job_max_cost_usd})."
+                    )
+                    raise BudgetEnforcementError(msg)
+
+                ws_committed = sum(
+                    (
+                        self._entry_effective_cost(e)
+                        for e in self._entries.values()
+                        if e.workspace_id == workspace_id and e.is_paid_tier
+                    ),
+                    start=_ZERO_USD,
+                )
+                if ws_committed + worst_case_cost > self._daily_budget_usd:
+                    msg = (
+                        f"Daily budget cap exceeded: committed=${ws_committed} + "
+                        f"reserved=${worst_case_cost} > cap=${self._daily_budget_usd}."
+                    )
+                    raise BudgetEnforcementError(msg)
+
+                if production_run_id is not None:
+                    run_committed = sum(
+                        (
+                            self._entry_effective_cost(e)
+                            for e in self._entries.values()
+                            if e.workspace_id == workspace_id
+                            and e.production_run_id == production_run_id
+                            and e.is_paid_tier
+                        ),
+                        start=_ZERO_USD,
+                    )
+                    if run_committed + worst_case_cost > self._per_job_max_cost_usd:
+                        msg = (
+                            f"Per-job budget cap exceeded: committed=${run_committed} + "
+                            f"reserved=${worst_case_cost} > cap=${self._per_job_max_cost_usd}."
+                        )
+                        raise BudgetEnforcementError(msg)
+
+            res_id = uuid.uuid4()
+            self._entries[res_id] = _MemoryLedgerEntry(
+                workspace_id=workspace_id,
+                production_run_id=production_run_id,
+                is_paid_tier=profile.is_paid_tier,
+                reserved_cost_usd=worst_case_cost,
+                cost_usd=_ZERO_USD,
+                status=UsageLedgerStatus.RESERVED,
+            )
+
+        return BudgetReservation(
+            reservation_id=res_id,
+            workspace_id=workspace_id,
+            production_run_id=production_run_id,
+            provider=profile.provider,
+            model_name=profile.model_name,
+            is_paid_tier=profile.is_paid_tier,
+            prompt_hash=prompt_hash,
+            reserved_cost_usd=worst_case_cost,
+        )
+
+    def settle_success(
+        self,
+        reservation: BudgetReservation,
+        *,
+        usage: LLMUsage,
+        profile: ModelProfile,
+    ) -> Decimal:
+        actual_cost = profile.estimate_cost_usd(
+            input_tokens=usage.input_tokens,
+            output_tokens=usage.output_tokens,
+        )
+        with self._lock:
+            entry = self._entries[reservation.reservation_id]
+            entry.cost_usd = actual_cost
+            entry.status = UsageLedgerStatus.SETTLED
+        return actual_cost
+
+    def settle_zero_cost_failure(
+        self,
+        reservation: BudgetReservation,
+        *,
+        latency_ms: int = 0,
+    ) -> None:
+        _ = latency_ms
+        with self._lock:
+            entry = self._entries[reservation.reservation_id]
+            entry.cost_usd = _ZERO_USD
+            entry.status = UsageLedgerStatus.FAILED_ZERO_COST
+
+    def settle_timeout_unreconciled(
+        self,
+        reservation: BudgetReservation,
+        *,
+        latency_ms: int = 0,
+    ) -> Decimal:
+        _ = latency_ms
+        with self._lock:
+            entry = self._entries[reservation.reservation_id]
+            entry.cost_usd = reservation.reserved_cost_usd
+            entry.status = UsageLedgerStatus.TIMEOUT_UNRECONCILED
+        return reservation.reserved_cost_usd

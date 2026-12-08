@@ -22,9 +22,22 @@ from media_platform.ports.storage import (
 )
 
 
-def _fsync_file(file_path: Path) -> None:
-    with file_path.open("rb") as fh:
-        os.fsync(fh.fileno())
+def _long_path(path: Path) -> Path:
+    """Prefix Windows paths with \\\\?\\ when near MAX_PATH to avoid WinError 3/206."""
+    resolved = path.resolve()
+    raw = str(resolved)
+    if os.name == "nt" and not raw.startswith("\\\\?\\") and len(raw) >= 220:
+        return Path(f"\\\\?\\{raw}")
+    return resolved
+
+
+def _stream_copy_bytes(src: Path, dst: Path) -> None:
+    """Stream raw bytes with fsync, avoiding Win32 CopyFile2 MAX_PATH errors."""
+    dst_long = _long_path(dst)
+    with _long_path(src).open("rb") as in_fh, dst_long.open("wb") as out_fh:
+        shutil.copyfileobj(in_fh, out_fh, length=1024 * 1024)
+        out_fh.flush()
+        os.fsync(out_fh.fileno())
 
 
 class LocalObjectStorageAdapter:
@@ -72,36 +85,32 @@ class LocalObjectStorageAdapter:
         byte_size = local_path.stat().st_size
 
         dest.parent.mkdir(parents=True, exist_ok=True)
-        tmp_path = dest.with_name(f".{dest.name}.{uuid.uuid4().hex}.tmp")
+        tmp_path = dest.with_name(f".{dest.name}.{uuid.uuid4().hex[:12]}.tmp")
         try:
-            shutil.copy2(local_path, tmp_path)
-            if not hmac.compare_digest(compute_sha256(tmp_path), sha256_hash):
+            _stream_copy_bytes(local_path, tmp_path)
+            if not hmac.compare_digest(compute_sha256(_long_path(tmp_path)), sha256_hash):
                 msg = f"Local upload copy integrity check failed for '{key}'."
                 raise SecurityViolationError(msg)
-            _fsync_file(tmp_path)
 
             if immutable:
                 try:
-                    # Atomic OS-level create-only link: never overwrites an existing object.
-                    dest.hardlink_to(tmp_path)
-                except FileExistsError:
+                    # Atomic OS-level create-only hardlink: never overwrites an existing object.
+                    _long_path(dest).hardlink_to(_long_path(tmp_path))
+                except FileExistsError as exc:
                     if dest.is_symlink():
                         msg = f"Symlink collision blocked for local key '{key}'."
-                        raise SecurityViolationError(msg) from None
-                    existing_hash = compute_sha256(dest)
+                        raise SecurityViolationError(msg) from exc
+                    existing_hash = compute_sha256(_long_path(dest))
                     if not hmac.compare_digest(existing_hash, sha256_hash):
                         msg = f"Immutable object integrity mismatch for existing local key '{key}'."
                         raise SecurityViolationError(
                             msg,
                             context={"expected": sha256_hash, "actual": existing_hash},
-                        ) from None
-                finally:
-                    tmp_path.unlink(missing_ok=True)
+                        ) from exc
             else:
-                tmp_path.replace(dest)
-        except Exception:
-            tmp_path.unlink(missing_ok=True)
-            raise
+                _long_path(tmp_path).replace(_long_path(dest))
+        finally:
+            _long_path(tmp_path).unlink(missing_ok=True)
 
         return ArtifactRef(
             bucket=self._bucket,
@@ -120,28 +129,26 @@ class LocalObjectStorageAdapter:
         expected_sha256: str | None,
     ) -> Path:
         src = self._resolve_object_path(object_key)
-        if not src.is_file():
+        if not _long_path(src).is_file():
             msg = f"Object not found in local storage: {object_key}"
             raise FileNotFoundError(msg)
 
         normalized_expected = validate_sha256_hex(expected_sha256) if expected_sha256 is not None else None
         destination_path.parent.mkdir(parents=True, exist_ok=True)
-        tmp_path = destination_path.with_name(f".{destination_path.name}.{uuid.uuid4().hex}.tmp")
+        tmp_path = destination_path.with_name(f".{destination_path.name}.{uuid.uuid4().hex[:12]}.tmp")
         try:
-            shutil.copy2(src, tmp_path)
+            _stream_copy_bytes(src, tmp_path)
             if normalized_expected is not None:
-                actual_hash = compute_sha256(tmp_path)
+                actual_hash = compute_sha256(_long_path(tmp_path))
                 if not hmac.compare_digest(actual_hash, normalized_expected):
                     msg = f"SHA-256 verification failed for local://{self._bucket}/{object_key}"
                     raise SecurityViolationError(
                         msg,
                         context={"expected": normalized_expected, "actual": actual_hash},
                     )
-            _fsync_file(tmp_path)
-            tmp_path.replace(destination_path)
-        except Exception:
-            tmp_path.unlink(missing_ok=True)
-            raise
+            _long_path(tmp_path).replace(_long_path(destination_path))
+        finally:
+            _long_path(tmp_path).unlink(missing_ok=True)
 
         return destination_path
 
@@ -162,10 +169,10 @@ class LocalObjectStorageAdapter:
         return self._download_atomic(object_key, destination_path, expected_sha256=None)
 
     def exists(self, object_key: str) -> bool:
-        return self._resolve_object_path(object_key).is_file()
+        return _long_path(self._resolve_object_path(object_key)).is_file()
 
     def delete_object(self, object_key: str) -> None:
-        self._resolve_object_path(object_key).unlink(missing_ok=True)
+        _long_path(self._resolve_object_path(object_key)).unlink(missing_ok=True)
 
     def generate_presigned_url(self, object_key: str, *, expires_in_seconds: int = 900) -> str:
         key = validate_object_key(object_key)

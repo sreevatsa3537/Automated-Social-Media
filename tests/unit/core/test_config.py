@@ -62,7 +62,7 @@ def test_s3_backend_requires_s3_credentials_while_local_dev_allows_omission() ->
     assert local_settings.storage_backend == "local"
 
 
-def test_production_rejects_local_storage_placeholders_and_missing_signing_key() -> None:
+def test_production_rejects_local_storage_missing_reviewers_and_placeholders() -> None:
     with pytest.raises(ValidationError, match="STORAGE_BACKEND=local is forbidden"):
         PlatformSettings(
             _env_file=None,  # type: ignore[call-arg]
@@ -70,6 +70,7 @@ def test_production_rejects_local_storage_placeholders_and_missing_signing_key()
             storage_backend="local",
             database_url="postgresql+psycopg://produser:StrongProdPass99@db.internal:5432/prod",  # type: ignore[arg-type]
             approval_signing_key="a" * 40,  # type: ignore[arg-type]
+            authorized_reviewers=["owner"],
         )
 
     with pytest.raises(ValidationError, match="APPROVAL_SIGNING_KEY"):
@@ -80,6 +81,18 @@ def test_production_rejects_local_storage_placeholders_and_missing_signing_key()
             database_url="postgresql+psycopg://produser:StrongProdPass99@db.internal:5432/prod",  # type: ignore[arg-type]
             s3_access_key_id="AKIAVALIDKEY123456",  # type: ignore[arg-type]
             s3_secret_access_key="StrongSecretKeyValue987654321",  # type: ignore[arg-type]
+            authorized_reviewers=["owner"],
+        )
+
+    with pytest.raises(ValidationError, match="AUTHORIZED_REVIEWERS"):
+        PlatformSettings(
+            _env_file=None,  # type: ignore[call-arg]
+            app_env="production",
+            storage_backend="s3",
+            database_url="postgresql+psycopg://produser:StrongProdPass99@db.internal:5432/prod",  # type: ignore[arg-type]
+            s3_access_key_id="AKIAVALIDKEY123456",  # type: ignore[arg-type]
+            s3_secret_access_key="StrongSecretKeyValue987654321",  # type: ignore[arg-type]
+            approval_signing_key="b" * 40,  # type: ignore[arg-type]
         )
 
     with pytest.raises(ValidationError, match="Placeholder credential detected"):
@@ -91,6 +104,7 @@ def test_production_rejects_local_storage_placeholders_and_missing_signing_key()
             s3_access_key_id="AKIAVALIDKEY123456",  # type: ignore[arg-type]
             s3_secret_access_key="StrongSecretKeyValue987654321",  # type: ignore[arg-type]
             approval_signing_key="b" * 40,  # type: ignore[arg-type]
+            authorized_reviewers=["owner"],
         )
 
 

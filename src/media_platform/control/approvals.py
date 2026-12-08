@@ -5,7 +5,7 @@ Separates three distinct security properties:
    (title, description, tags, channel, disclosure) so post-approval edits invalidate publishing.
 2. Authenticity: Control-Plane-only HMAC-SHA256 signature (`approval_signature`) over the record
    so a compromised worker with DB access cannot forge an approval row.
-3. Authorization: Reviewer allowlist verification + workspace/run scoping.
+3. Authorization: Mandatory non-empty reviewer allowlist + workspace/run scoping.
 """
 
 from __future__ import annotations
@@ -13,20 +13,27 @@ from __future__ import annotations
 import hashlib
 import hmac
 import json
+import unicodedata
 import uuid
 from collections.abc import Collection
 from datetime import UTC, datetime
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, field_validator
 from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
+from media_platform.core.config import MIN_SIGNING_KEY_LENGTH
 from media_platform.core.errors import SecurityViolationError
-from media_platform.db.models.core import ApprovalDecision, ApprovalRecord, AuditEvent
+from media_platform.db.models.core import (
+    ApprovalDecision,
+    ApprovalRecord,
+    AuditEvent,
+    ProductionRun,
+)
 
 
 class PublishBundle(BaseModel):
-    """Canonical payload locked into a human approval before any public upload."""
+    """Canonical payload locked into a human approval before any public upload (Unicode NFC)."""
 
     model_config = ConfigDict(frozen=True, extra="forbid")
 
@@ -40,6 +47,16 @@ class PublishBundle(BaseModel):
     tags: tuple[str, ...] = Field(default_factory=tuple, max_length=25)
     contains_synthetic_media: bool = True
 
+    @field_validator("title", "description", mode="before")
+    @classmethod
+    def _normalize_text(cls, value: str) -> str:
+        return unicodedata.normalize("NFC", value) if isinstance(value, str) else value
+
+    @field_validator("tags", mode="before")
+    @classmethod
+    def _normalize_tags(cls, value: tuple[str, ...] | list[str]) -> tuple[str, ...]:
+        return tuple(unicodedata.normalize("NFC", str(tag)) for tag in value)
+
 
 def compute_publish_bundle_sha256(bundle: PublishBundle) -> str:
     """Compute canonical SHA-256 digest covering video bytes hash + publishing metadata."""
@@ -50,6 +67,17 @@ def compute_publish_bundle_sha256(bundle: PublishBundle) -> str:
         ensure_ascii=True,
     ).encode("utf-8")
     return hashlib.sha256(canonical).hexdigest()
+
+
+def _validate_signing_key(signing_key: str) -> str:
+    cleaned = signing_key.strip()
+    if len(cleaned) < MIN_SIGNING_KEY_LENGTH or signing_key != cleaned:
+        msg = (
+            f"Control Plane approval_signing_key must be at least {MIN_SIGNING_KEY_LENGTH} "
+            "characters with no leading/trailing whitespace."
+        )
+        raise SecurityViolationError(msg)
+    return cleaned
 
 
 def _canonical_signature_input(
@@ -63,6 +91,9 @@ def _canonical_signature_input(
     reviewer_id: str,
     signed_at: datetime,
 ) -> bytes:
+    if signed_at.tzinfo is None:
+        msg = "signed_at must be timezone-aware."
+        raise ValueError(msg)
     signed_utc = signed_at.astimezone(UTC).replace(microsecond=0).isoformat()
     payload = {
         "workspace_id": str(workspace_id),
@@ -90,9 +121,7 @@ def sign_approval_record(
     signed_at: datetime,
 ) -> str:
     """Generate a Control-Plane HMAC-SHA256 signature proving record authenticity."""
-    if len(signing_key.strip()) < 16:
-        msg = "Control Plane approval_signing_key must be at least 16 characters."
-        raise SecurityViolationError(msg)
+    key = _validate_signing_key(signing_key)
     message = _canonical_signature_input(
         workspace_id=workspace_id,
         production_run_id=production_run_id,
@@ -103,7 +132,7 @@ def sign_approval_record(
         reviewer_id=reviewer_id,
         signed_at=signed_at,
     )
-    return hmac.new(signing_key.encode("utf-8"), message, hashlib.sha256).hexdigest()
+    return hmac.new(key.encode("utf-8"), message, hashlib.sha256).hexdigest()
 
 
 def verify_approval_signature(
@@ -133,24 +162,18 @@ class ApprovalService:
         self,
         *,
         signing_key: str,
-        authorized_reviewers: Collection[str] | None = None,
+        authorized_reviewers: Collection[str],
     ) -> None:
-        if len(signing_key.strip()) < 16:
-            msg = "Control Plane approval_signing_key must be at least 16 characters."
+        self._signing_key = _validate_signing_key(signing_key)
+        cleaned_reviewers = frozenset(r.strip() for r in authorized_reviewers if r.strip())
+        if not cleaned_reviewers:
+            msg = "ApprovalService requires at least one authorized reviewer (fail-closed)."
             raise SecurityViolationError(msg)
-        self._signing_key = signing_key
-        self._authorized_reviewers = (
-            frozenset(r.strip() for r in authorized_reviewers if r.strip())
-            if authorized_reviewers is not None
-            else None
-        )
+        self._authorized_reviewers = cleaned_reviewers
 
     def _assert_reviewer_authorized(self, reviewer_id: str) -> str:
         cleaned = reviewer_id.strip()
-        if not cleaned:
-            msg = "Reviewer ID must be non-empty."
-            raise SecurityViolationError(msg)
-        if self._authorized_reviewers is not None and cleaned not in self._authorized_reviewers:
+        if not cleaned or cleaned not in self._authorized_reviewers:
             msg = f"Reviewer '{cleaned}' is not authorized to approve publications."
             raise SecurityViolationError(msg, context={"reviewer_id": cleaned})
         return cleaned
@@ -165,16 +188,29 @@ class ApprovalService:
         review_duration_sec: int = 0,
         notes: str | None = None,
     ) -> ApprovalRecord:
-        """Sign and persist a human review decision, invalidating prior active approvals on the run."""
+        """Sign and persist a human review decision while locking ProductionRun FOR UPDATE."""
         actor = self._assert_reviewer_authorized(reviewer_id)
-        db_now = session.scalar(select(func.now()))
+
+        # Serialize concurrent approval/rejection submissions on the same ProductionRun.
+        run = session.scalar(
+            select(ProductionRun)
+            .where(
+                ProductionRun.workspace_id == bundle.workspace_id,
+                ProductionRun.id == bundle.production_run_id,
+            )
+            .with_for_update()
+        )
+        if run is None:
+            msg = f"ProductionRun not found in workspace: {bundle.production_run_id}"
+            raise LookupError(msg)
+
+        db_now = session.scalar(select(func.clock_timestamp()))
         signed_at = (
             db_now.astimezone(UTC).replace(microsecond=0)
             if isinstance(db_now, datetime)
             else datetime.now(UTC).replace(microsecond=0)
         )
 
-        # Invalidate any prior active approvals for this production run before inserting a new decision.
         prior_active = session.scalars(
             select(ApprovalRecord).where(
                 ApprovalRecord.workspace_id == bundle.workspace_id,
