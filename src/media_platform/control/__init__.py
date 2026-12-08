@@ -7,6 +7,10 @@ from media_platform.control.approvals import (
     sign_approval_record,
     verify_approval_signature,
 )
+from media_platform.control.budget import (
+    BudgetPolicyEnforcer,
+    InMemoryBudgetPolicyEnforcer,
+)
 from media_platform.control.job_queue import (
     MIN_LEASE_SECONDS,
     PostgresJobQueue,
@@ -16,6 +20,8 @@ from media_platform.control.job_queue import (
 __all__ = [
     "MIN_LEASE_SECONDS",
     "ApprovalService",
+    "BudgetPolicyEnforcer",
+    "InMemoryBudgetPolicyEnforcer",
     "PostgresJobQueue",
     "PublishBundle",
     "build_claim_next_job_query",
