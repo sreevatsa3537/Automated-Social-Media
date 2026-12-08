@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import base64
+import contextlib
 import hashlib
 import hmac
 import os
@@ -48,8 +49,9 @@ def _compute_sha256_pair(file_path: Path) -> tuple[str, str]:
 
 
 def _fsync_file(file_path: Path) -> None:
-    """Flush file data to storage prior to atomic rename."""
-    with file_path.open("rb") as fh:
+    """Flush file data to storage prior to atomic rename (cross-platform safe)."""
+    with file_path.open("r+b") as fh:
+        fh.flush()
         os.fsync(fh.fileno())
 
 
@@ -110,7 +112,7 @@ class S3MinioStorageAdapter:
         expected_checksums_b64: Collection[str],
         expected_byte_size: int,
     ) -> None:
-        """Strictly verify server-computed ChecksumSHA256 and ContentLength (never trust metadata alone)."""
+        """Strictly verify server-computed ChecksumSHA256 and ContentLength."""
         head = self._client.head_object(Bucket=self._bucket, Key=object_key, ChecksumMode="ENABLED")
         actual_size = int(head.get("ContentLength", -1))
         server_b64 = str(head.get("ChecksumSHA256", "")).strip()
@@ -136,10 +138,8 @@ class S3MinioStorageAdapter:
             )
 
     def _abort_multipart_best_effort(self, key: str, upload_id: str) -> None:
-        try:
+        with contextlib.suppress(Exception):
             self._client.abort_multipart_upload(Bucket=self._bucket, Key=key, UploadId=upload_id)
-        except Exception:  # noqa: S110
-            pass
 
     def _upload_multipart_verified(
         self,
@@ -188,9 +188,6 @@ class S3MinioStorageAdapter:
                     )
                     part_raw_digests.append(part_raw)
                     part_number += 1
-
-            composite_raw = hashlib.sha256(b"".join(part_raw_digests)).digest()
-            composite_b64 = f"{base64.b64encode(composite_raw).decode('ascii')}-{len(part_raw_digests)}"
 
             complete_kwargs: dict[str, Any] = {
                 "Bucket": self._bucket,
@@ -294,7 +291,7 @@ class S3MinioStorageAdapter:
         key = validate_object_key(object_key)
         normalized_expected = validate_sha256_hex(expected_sha256) if expected_sha256 is not None else None
         destination_path.parent.mkdir(parents=True, exist_ok=True)
-        tmp_path = destination_path.with_name(f".{destination_path.name}.{uuid.uuid4().hex}.tmp")
+        tmp_path = destination_path.with_name(f".{destination_path.name}.{uuid.uuid4().hex[:12]}.tmp")
 
         try:
             self._client.download_file(self._bucket, key, str(tmp_path))
@@ -308,9 +305,8 @@ class S3MinioStorageAdapter:
                     )
             _fsync_file(tmp_path)
             tmp_path.replace(destination_path)
-        except Exception:
+        finally:
             tmp_path.unlink(missing_ok=True)
-            raise
 
         return destination_path
 

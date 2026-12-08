@@ -57,7 +57,11 @@ def test_build_content_addressed_key_is_workspace_scoped() -> None:
 
 
 def test_local_storage_adapter_atomic_download_and_immutable_collision(tmp_path: Path) -> None:
-    store = LocalObjectStorageAdapter(root_dir=tmp_path / "store")
+    store = LocalObjectStorageAdapter(
+        root_dir=tmp_path / "store",
+        base_http_url="http://127.0.0.1:8000/artifacts",
+        url_signing_key="a" * 32,
+    )
     store.ensure_bucket()
 
     src_a = tmp_path / "a.bin"
@@ -95,6 +99,10 @@ def test_local_storage_adapter_atomic_download_and_immutable_collision(tmp_path:
     store.download_file_verified(key, dest, expected_sha256=ref1.sha256_hash)
     assert dest.read_bytes() == b"original-video-bytes"
 
+    signed_url = store.generate_presigned_url(key, expires_in_seconds=300)
+    assert signed_url.startswith("http://127.0.0.1:8000/artifacts/")
+    assert "sig=" in signed_url
+
     with pytest.raises(ValueError, match="expires_in_seconds"):
         store.generate_presigned_url(key, expires_in_seconds=MAX_PRESIGNED_URL_TTL_SECONDS + 1)
 
@@ -109,7 +117,7 @@ class _FakeS3Client:
         self.objects: dict[str, tuple[bytes, dict[str, str], str]] = {}
         self.put_calls: list[dict[str, Any]] = []
 
-    def head_bucket(self, *, Bucket: str) -> dict[str, Any]:  # noqa: N803
+    def head_bucket(self, *, Bucket: str) -> dict[str, Any]:
         return {"Bucket": Bucket}
 
     def put_object(self, **kwargs: Any) -> dict[str, Any]:
@@ -130,7 +138,7 @@ class _FakeS3Client:
         self.objects[key] = (body, dict(kwargs.get("Metadata", {})), b64)
         return {"ChecksumSHA256": b64}
 
-    def head_object(self, *, Bucket: str, Key: str, **_: Any) -> dict[str, Any]:  # noqa: N803
+    def head_object(self, *, Bucket: str, Key: str, **_: Any) -> dict[str, Any]:
         if Key not in self.objects:
             raise ClientError(
                 {
@@ -146,11 +154,13 @@ class _FakeS3Client:
         body, _, _ = self.objects[key]
         Path(filename).write_bytes(body)
 
-    def delete_object(self, *, Bucket: str, Key: str) -> dict[str, Any]:  # noqa: N803
+    def delete_object(self, *, Bucket: str, Key: str) -> dict[str, Any]:
         self.objects.pop(Key, None)
         return {}
 
-    def generate_presigned_url(self, method: str, *, Params: dict[str, str], ExpiresIn: int) -> str:  # noqa: N803
+    def generate_presigned_url(
+        self, method: str, *, Params: dict[str, str], ExpiresIn: int
+    ) -> str:
         return f"http://127.0.0.1:9000/{Params['Bucket']}/{Params['Key']}?expires={ExpiresIn}"
 
 

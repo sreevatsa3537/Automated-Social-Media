@@ -2,6 +2,9 @@
 
 from __future__ import annotations
 
+import hashlib
+import json
+import secrets
 import uuid
 from collections.abc import Sequence
 from datetime import datetime, timedelta
@@ -31,11 +34,11 @@ __all__ = [
 ]
 
 
-def _get_db_now(session: Session) -> datetime:
-    """Fetch authoritative PostgreSQL server timestamp for lease and expiry math."""
-    now = session.scalar(select(func.now()))
+def _get_db_clock(session: Session) -> datetime:
+    """Fetch live PostgreSQL wall-clock timestamp (clock_timestamp) for lease expiry accuracy."""
+    now = session.scalar(select(func.clock_timestamp()))
     if not isinstance(now, datetime):
-        msg = "PostgreSQL did not return a valid datetime for NOW()."
+        msg = "PostgreSQL did not return a valid datetime for clock_timestamp()."
         raise RuntimeError(msg)
     return now
 
@@ -46,7 +49,21 @@ def _validate_lease_seconds(lease_seconds: int) -> None:
         raise ValueError(msg)
 
 
-def build_claim_next_job_query(worker_capabilities: Sequence[str]) -> Select[tuple[Job]]:
+def _canonical_json_hash(data: Any) -> str:
+    raw = json.dumps(data, sort_keys=True, separators=(",", ":"), ensure_ascii=True).encode("utf-8")
+    return hashlib.sha256(raw).hexdigest()
+
+
+def _compute_jittered_backoff(base_backoff_seconds: int, attempt_count: int) -> float:
+    """Compute exponential backoff with +-20% CSPRNG jitter to prevent thundering herds."""
+    if base_backoff_seconds <= 0:
+        return 0.0
+    raw = min(MAX_BACKOFF_SECONDS, base_backoff_seconds * (2 ** max(0, attempt_count - 1)))
+    jitter_factor = (80 + secrets.randbelow(41)) / 100.0
+    return min(float(MAX_BACKOFF_SECONDS), raw * jitter_factor)
+
+
+def build_claim_next_job_query(worker_capabilities: Sequence[str]) -> Select[Any]:
     """Build atomic PostgreSQL FOR UPDATE SKIP LOCKED query enforcing backoff and capabilities."""
     normalized_caps = sorted(set(worker_capabilities))
     return (
@@ -84,6 +101,7 @@ class PostgresJobQueue:
     ) -> uuid.UUID:
         """Atomically enqueue a job scoped to (workspace_id, job_type, idempotency_key)."""
         job_id = uuid.uuid4()
+        normalized_caps = sorted(set(required_capabilities))
         insert_stmt = (
             pg_insert(Job)
             .values(
@@ -92,7 +110,7 @@ class PostgresJobQueue:
                 production_run_id=production_run_id,
                 job_type=job_type,
                 idempotency_key=idempotency_key,
-                required_capabilities=sorted(set(required_capabilities)),
+                required_capabilities=normalized_caps,
                 payload=payload,
                 status=JobStatus.PENDING.value,
                 priority=priority,
@@ -116,7 +134,7 @@ class PostgresJobQueue:
         )
         if existing is None:
             msg = "Concurrent idempotent enqueue conflict could not be resolved."
-            raise RuntimeError(msg)
+            raise ValidationGateError(msg, context={"idempotency_key": idempotency_key})
 
         if existing.production_run_id != production_run_id:
             msg = (
@@ -130,6 +148,18 @@ class PostgresJobQueue:
                     "existing_run_id": str(existing.production_run_id),
                     "requested_run_id": str(production_run_id),
                 },
+            )
+
+        if _canonical_json_hash(existing.payload) != _canonical_json_hash(payload) or sorted(
+            set(existing.required_capabilities)
+        ) != normalized_caps:
+            msg = (
+                f"Idempotency key '{idempotency_key}' for job_type '{job_type}' was already "
+                "enqueued with different payload or required_capabilities."
+            )
+            raise ValidationGateError(
+                msg,
+                context={"workspace_id": str(workspace_id), "idempotency_key": idempotency_key},
             )
         return existing.id
 
@@ -166,10 +196,10 @@ class PostgresJobQueue:
         worker_capabilities: Sequence[str] | None = None,
         lease_seconds: int = 120,
     ) -> LeasedJob | None:
-        """Claim the highest-priority eligible job for an ONLINE worker using DB time."""
+        """Claim the highest-priority eligible job for an ONLINE worker using DB clock."""
         _validate_lease_seconds(lease_seconds)
 
-        worker = session.scalar(select(Worker).where(Worker.id == worker_id))
+        worker = session.scalar(select(Worker).where(Worker.id == worker_id).with_for_update(read=True))
         if worker is None:
             msg = f"Unregistered worker cannot claim jobs: {worker_id}"
             raise SecurityViolationError(msg, context={"worker_id": str(worker_id)})
@@ -187,29 +217,29 @@ class PostgresJobQueue:
             effective_caps = sorted(registered_caps.intersection(worker_capabilities))
 
         stmt = build_claim_next_job_query(effective_caps)
-        job = session.scalar(stmt)
-        if job is None:
+        claimed_job: Job | None = session.scalar(stmt)
+        if claimed_job is None:
             return None
 
-        db_now = _get_db_now(session)
+        db_now = _get_db_clock(session)
         lease_until = db_now + timedelta(seconds=lease_seconds)
 
-        job.status = JobStatus.LEASED.value
-        job.leased_by_worker_id = worker_id
-        job.lease_expires_at = lease_until
-        job.fencing_token += 1
-        job.attempt_count += 1
+        claimed_job.status = JobStatus.LEASED.value
+        claimed_job.leased_by_worker_id = worker_id
+        claimed_job.lease_expires_at = lease_until
+        claimed_job.fencing_token += 1
+        claimed_job.attempt_count += 1
         worker.last_heartbeat_at = db_now
         session.flush()
 
         return LeasedJob(
-            job_id=job.id,
-            workspace_id=job.workspace_id,
-            production_run_id=job.production_run_id,
-            job_type=job.job_type,
-            payload=dict(job.payload),
-            fencing_token=job.fencing_token,
-            attempt_count=job.attempt_count,
+            job_id=claimed_job.id,
+            workspace_id=claimed_job.workspace_id,
+            production_run_id=claimed_job.production_run_id,
+            job_type=claimed_job.job_type,
+            payload=dict(claimed_job.payload),
+            fencing_token=claimed_job.fencing_token,
+            attempt_count=claimed_job.attempt_count,
             lease_expires_at=lease_until,
         )
 
@@ -236,8 +266,8 @@ class PostgresJobQueue:
         worker_id: uuid.UUID,
         fencing_token: int,
     ) -> tuple[Job, datetime]:
-        """Lock job row and verify active, non-expired, non-quarantined ownership using DB clock."""
-        worker = session.scalar(select(Worker).where(Worker.id == worker_id))
+        """Lock worker (FOR SHARE) and job (FOR UPDATE), then verify active ownership via DB clock."""
+        worker = session.scalar(select(Worker).where(Worker.id == worker_id).with_for_update(read=True))
         if worker is None or worker.status in {
             WorkerStatus.QUARANTINED.value,
             WorkerStatus.OFFLINE.value,
@@ -253,7 +283,7 @@ class PostgresJobQueue:
             msg = f"Job not found: {job_id}"
             raise LookupError(msg)
 
-        db_now = _get_db_now(session)
+        db_now = _get_db_clock(session)
         lease_expired = job.lease_expires_at is None or job.lease_expires_at <= db_now
 
         if (
@@ -335,6 +365,18 @@ class PostgresJobQueue:
                 checkpoint_state=checkpoint_state,
             )
 
+    def _persist_cancellation_committed(self, job_id: uuid.UUID) -> None:
+        """Persist CANCELLED transition in an independent transaction so caller rollback won't undo it."""
+        with session_scope(self._session_factory) as cancel_session:
+            target = cancel_session.scalar(select(Job).where(Job.id == job_id).with_for_update())
+            if target is not None and target.status != JobStatus.SUCCEEDED.value:
+                now = _get_db_clock(cancel_session)
+                target.status = JobStatus.CANCELLED.value
+                target.lease_expires_at = None
+                target.completed_at = now
+                if target.cancelled_at is None:
+                    target.cancelled_at = now
+
     def complete_job_in_session(
         self,
         session: Session,
@@ -363,9 +405,7 @@ class PostgresJobQueue:
             fencing_token=fencing_token,
         )
         if job.cancelled_at is not None:
-            job.status = JobStatus.CANCELLED.value
-            job.lease_expires_at = None
-            job.completed_at = db_now
+            self._persist_cancellation_committed(job_id)
             msg = f"Cannot complete job {job_id}: job was cancelled by operator."
             raise SecurityViolationError(msg, context={"job_id": str(job_id)})
 
@@ -417,7 +457,7 @@ class PostgresJobQueue:
             return JobStatus.CANCELLED
 
         if retryable and job.attempt_count < job.max_attempts:
-            delay_sec = min(MAX_BACKOFF_SECONDS, max(0, base_backoff_seconds) * (2 ** (job.attempt_count - 1)))
+            delay_sec = _compute_jittered_backoff(base_backoff_seconds, job.attempt_count)
             job.status = JobStatus.PENDING.value
             job.available_at = db_now + timedelta(seconds=delay_sec)
             session.flush()
@@ -474,7 +514,7 @@ class PostgresJobQueue:
         if job.status in terminal:
             return False
 
-        db_now = _get_db_now(session)
+        db_now = _get_db_clock(session)
         job.cancelled_at = db_now
         job.last_error = reason[:4000]
         if job.status == JobStatus.PENDING.value:
@@ -499,15 +539,15 @@ class PostgresJobQueue:
             )
 
     def reclaim_expired_leases_in_session(self, session: Session) -> int:
-        """Reclaim expired leases using PostgreSQL server NOW()."""
-        db_now = _get_db_now(session)
+        """Reclaim expired leases using live PostgreSQL clock_timestamp()."""
+        db_now = _get_db_clock(session)
         reclaimed = 0
         stmt = (
             select(Job)
             .where(
                 Job.status.in_([JobStatus.LEASED.value, JobStatus.RUNNING.value]),
                 Job.lease_expires_at.is_not(None),
-                Job.lease_expires_at < func.now(),
+                Job.lease_expires_at < func.clock_timestamp(),
             )
             .with_for_update(skip_locked=True)
         )
