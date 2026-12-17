@@ -20,9 +20,9 @@ from media_platform.db.session import session_scope
 from media_platform.engines.fiction import (
     CharacterKnowledgeEntry,
     CharacterProfile,
-    EpistemicMutation,
     EpisodeOutline,
     EpisodeScriptDraft,
+    EpistemicMutation,
     PostgresStoryBibleRepository,
     ScriptBeat,
     SeasonArcPlan,
