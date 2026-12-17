@@ -369,6 +369,12 @@ class ApprovalRecord(Base):
     approved_video_sha256: Mapped[str] = mapped_column(String(64), nullable=False)
     approved_bundle_sha256: Mapped[str] = mapped_column(String(64), nullable=False)
     approval_signature: Mapped[str] = mapped_column(String(64), nullable=False)
+    signing_key_id: Mapped[str] = mapped_column(
+        String(64), nullable=False, default="primary", server_default=text("'primary'")
+    )
+    signature_version: Mapped[str] = mapped_column(
+        String(16), nullable=False, default="v2", server_default=text("'v2'")
+    )
     decision: Mapped[str] = mapped_column(String(32), nullable=False)
     reviewer_id: Mapped[str] = mapped_column(String(128), nullable=False)
     review_duration_sec: Mapped[int] = mapped_column(
@@ -399,6 +405,10 @@ class ApprovalRecord(Base):
             name="ck_approval_records_decision",
         ),
         CheckConstraint("review_duration_sec >= 0", name="ck_approval_records_duration_nonneg"),
+        CheckConstraint(
+            "signature_version IN ('v1', 'v2')",
+            name="ck_approval_records_sig_version",
+        ),
         Index("ix_approval_records_workspace_id", "workspace_id"),
         Index("ix_approval_records_production_run_id", "production_run_id"),
         Index(
