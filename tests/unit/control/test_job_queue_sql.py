@@ -27,7 +27,7 @@ def test_claim_query_compiles_for_update_skip_locked_backoff_and_priority() -> N
 
     assert "FOR UPDATE SKIP LOCKED" in compiled
     assert "jobs.required_capabilities <@" in compiled
-    assert "jobs.available_at <= now()" in compiled
+    assert "jobs.available_at <= clock_timestamp()" in compiled
     assert "jobs.cancelled_at IS NULL" in compiled
     assert "ORDER BY jobs.priority DESC, jobs.available_at ASC, jobs.created_at ASC" in compiled
     assert "LIMIT" in compiled
@@ -54,6 +54,7 @@ def test_core_metadata_contains_composite_fks_and_unique_constraints() -> None:
     approvals_constraints = {c.name for c in Base.metadata.tables["approval_records"].constraints}
     assert "fk_approval_records_run_ws" in approvals_constraints
     assert "fk_approval_records_artifact_ws_run" in approvals_constraints
+    assert "ck_approval_records_sig_version" in approvals_constraints
 
     approvals_indexes = {idx.name for idx in Base.metadata.tables["approval_records"].indexes}
     assert "uq_approval_active_per_run" in approvals_indexes

@@ -18,6 +18,7 @@ from media_platform.core.errors import BudgetEnforcementError
 
 _ONE_MILLION = Decimal("1000000")
 _MICRO_USD = Decimal("0.000001")
+LLM_CACHE_KEY_VERSION = "v2"
 
 
 class ModelProfile(BaseModel):
@@ -38,13 +39,13 @@ class ModelProfile(BaseModel):
 
     @model_validator(mode="after")
     def _validate_free_tier_zero_cost(self) -> ModelProfile:
-        if not self.is_paid_tier and ((
-            self.input_cost_per_1m_usd is not None
-            and self.input_cost_per_1m_usd > Decimal("0")
-        ) or (
-            self.output_cost_per_1m_usd is not None
-            and self.output_cost_per_1m_usd > Decimal("0")
-        )):
+        has_nonzero_input = (
+            self.input_cost_per_1m_usd is not None and self.input_cost_per_1m_usd > Decimal("0")
+        )
+        has_nonzero_output = (
+            self.output_cost_per_1m_usd is not None and self.output_cost_per_1m_usd > Decimal("0")
+        )
+        if not self.is_paid_tier and (has_nonzero_input or has_nonzero_output):
             msg = (
                 f"Free-tier profile '{self.profile_name}' cannot specify non-zero pricing; "
                 "set is_paid_tier=True."
@@ -154,6 +155,8 @@ class LLMRequest(BaseModel):
     def prompt_hash(self) -> str:
         canonical = json.dumps(
             {
+                "cache_version": LLM_CACHE_KEY_VERSION,
+                "profile_name": self.profile.profile_name,
                 "provider": self.profile.provider,
                 "model_name": self.profile.model_name,
                 "system_prompt": self.system_prompt,

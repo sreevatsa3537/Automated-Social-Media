@@ -7,6 +7,7 @@ import json
 import re
 import uuid
 from collections.abc import Mapping
+from dataclasses import dataclass
 from decimal import Decimal
 
 from pydantic import BaseModel, ValidationError
@@ -32,7 +33,7 @@ _ZERO_USD = Decimal("0.000000")
 
 
 def extract_json_payload(raw_text: str) -> str:
-    """Extract a JSON object/array string from raw model output or markdown code fences."""
+    """Extract the first valid JSON object/array from raw model output or markdown fences."""
     cleaned = raw_text.strip()
     if not cleaned:
         msg = "Model returned empty response."
@@ -43,16 +44,20 @@ def extract_json_payload(raw_text: str) -> str:
         cleaned = fenced.group(1).strip()
 
     with contextlib.suppress(json.JSONDecodeError):
-        json.loads(cleaned)
-        return cleaned
+        parsed = json.loads(cleaned)
+        if isinstance(parsed, (dict, list)):
+            return cleaned
 
-    first_obj = cleaned.find("{")
-    last_obj = cleaned.rfind("}")
-    if first_obj != -1 and last_obj > first_obj:
-        candidate = cleaned[first_obj : last_obj + 1]
-        with contextlib.suppress(json.JSONDecodeError):
-            json.loads(candidate)
-            return candidate
+    decoder = json.JSONDecoder()
+    for idx, ch in enumerate(cleaned):
+        if ch not in "{[":
+            continue
+        try:
+            obj, end_idx = decoder.raw_decode(cleaned, idx)
+        except json.JSONDecodeError:
+            continue
+        if isinstance(obj, (dict, list)):
+            return cleaned[idx:end_idx]
 
     msg = "Model output did not contain a valid JSON payload."
     raise ValidationGateError(msg)
@@ -73,6 +78,18 @@ def _build_repair_prompt(
         f"Original task:\n{original_user_prompt}\n\n"
         "Return ONLY valid JSON matching the schema with zero prose or markdown fences."
     )
+
+
+@dataclass
+class _AttemptAccumulator:
+    """Tracks cumulative attempts, tokens, latency, and billed cost across retries & fallbacks."""
+
+    attempts: int = 0
+    repair_attempts: int = 0
+    total_input_tokens: int = 0
+    total_output_tokens: int = 0
+    total_latency_ms: int = 0
+    total_cost_usd: Decimal = _ZERO_USD
 
 
 class StructuredLLMService:
@@ -106,14 +123,9 @@ class StructuredLLMService:
         max_repair_attempts: int,
         temperature: float | None,
         max_output_tokens: int | None,
-    ) -> tuple[ModelT, int, int, int, int, int, Decimal]:
+        acc: _AttemptAccumulator,
+    ) -> ModelT:
         current_prompt = user_prompt
-        attempts = 0
-        repair_attempts = 0
-        total_in = 0
-        total_out = 0
-        total_ms = 0
-        total_cost = _ZERO_USD
         last_error_msg = ""
 
         for attempt_idx in range(max_repair_attempts + 1):
@@ -134,14 +146,15 @@ class StructuredLLMService:
                 estimated_input_tokens=est_in,
                 max_output_tokens=req.effective_max_output_tokens,
             )
-            attempts = attempt_idx + 1
+            acc.attempts += 1
 
             try:
                 resp = provider.generate(req)
             except TransientProviderError as exc:
                 latency = int(exc.context.get("latency_ms", 0))
+                acc.total_latency_ms += max(0, latency)
                 if exc.context.get("timeout") is True:
-                    total_cost += self._budget.settle_timeout_unreconciled(
+                    acc.total_cost_usd += self._budget.settle_timeout_unreconciled(
                         reservation, latency_ms=latency
                     )
                 else:
@@ -149,6 +162,7 @@ class StructuredLLMService:
                 raise
             except QuotaExceededError as exc:
                 latency = int(exc.context.get("latency_ms", 0))
+                acc.total_latency_ms += max(0, latency)
                 self._budget.settle_zero_cost_failure(reservation, latency_ms=latency)
                 raise
             except Exception:
@@ -158,10 +172,10 @@ class StructuredLLMService:
             call_cost = self._budget.settle_success(
                 reservation, usage=resp.usage, profile=profile
             )
-            total_in += resp.usage.input_tokens
-            total_out += resp.usage.output_tokens
-            total_ms += resp.usage.latency_ms
-            total_cost += call_cost
+            acc.total_input_tokens += resp.usage.input_tokens
+            acc.total_output_tokens += resp.usage.output_tokens
+            acc.total_latency_ms += resp.usage.latency_ms
+            acc.total_cost_usd += call_cost
 
             try:
                 extracted = extract_json_payload(resp.raw_text)
@@ -170,17 +184,17 @@ class StructuredLLMService:
                 last_error_msg = str(exc)
                 if attempt_idx >= max_repair_attempts:
                     msg = (
-                        f"Structured output failed validation after {attempts} attempt(s) "
+                        f"Structured output failed validation after {attempt_idx + 1} attempt(s) "
                         f"on profile '{profile.profile_name}': {last_error_msg}"
                     )
                     raise ValidationGateError(
                         msg,
                         context={
                             "profile_name": profile.profile_name,
-                            "attempts": attempts,
+                            "attempts": attempt_idx + 1,
                         },
                     ) from exc
-                repair_attempts += 1
+                acc.repair_attempts += 1
                 current_prompt = _build_repair_prompt(
                     original_user_prompt=user_prompt,
                     bad_output=resp.raw_text,
@@ -188,15 +202,7 @@ class StructuredLLMService:
                     schema_json=schema_json,
                 )
             else:
-                return (
-                    parsed,
-                    attempts,
-                    repair_attempts,
-                    total_in,
-                    total_out,
-                    total_ms,
-                    total_cost,
-                )
+                return parsed
 
         msg = f"Structured generation exhausted without result: {last_error_msg}"
         raise ValidationGateError(msg)
@@ -234,20 +240,22 @@ class StructuredLLMService:
             temperature=temperature,
             max_output_tokens=max_output_tokens,
         )
-        cache_key = primary_req.prompt_hash()
+        primary_cache_key = primary_req.prompt_hash()
 
         if use_cache and self._cache is not None:
-            cached = self._cache.get(cache_key)
-            if cached is not None and "parsed" in cached:
+            cached = self._cache.get(primary_cache_key)
+            if (
+                cached is not None
+                and cached.get("profile_name") == primary_profile.profile_name
+                and "parsed" in cached
+            ):
                 parsed_cached: ModelT | None = None
                 with contextlib.suppress(ValidationError):
                     parsed_cached = response_model.model_validate(cached["parsed"])
                 if parsed_cached is not None:
                     return StructuredGenerationResult(
                         parsed=parsed_cached,
-                        profile_name=str(
-                            cached.get("profile_name", primary_profile.profile_name)
-                        ),
+                        profile_name=primary_profile.profile_name,
                         provider=str(cached.get("provider", primary_profile.provider)),
                         model_name=str(cached.get("model_name", primary_profile.model_name)),
                         cache_hit=True,
@@ -259,6 +267,7 @@ class StructuredLLMService:
                         total_cost_usd=_ZERO_USD,
                     )
 
+        acc = _AttemptAccumulator()
         last_err: Exception | None = None
         for profile in chain:
             provider = self._providers.get(profile.provider)
@@ -269,15 +278,7 @@ class StructuredLLMService:
                 continue
 
             try:
-                (
-                    parsed,
-                    attempts,
-                    repairs,
-                    total_in,
-                    total_out,
-                    total_ms,
-                    total_cost,
-                ) = self._run_profile_with_repair(
+                parsed = self._run_profile_with_repair(
                     workspace_id=workspace_id,
                     production_run_id=production_run_id,
                     profile=profile,
@@ -290,6 +291,7 @@ class StructuredLLMService:
                     max_repair_attempts=max_repair_attempts,
                     temperature=temperature,
                     max_output_tokens=max_output_tokens,
+                    acc=acc,
                 )
             except (
                 TransientProviderError,
@@ -300,9 +302,14 @@ class StructuredLLMService:
                 last_err = exc
                 continue
             else:
-                if use_cache and self._cache is not None:
+                # Never poison primary_profile's cache entry with a fallback profile's output.
+                if (
+                    use_cache
+                    and self._cache is not None
+                    and profile.profile_name == primary_profile.profile_name
+                ):
                     self._cache.put(
-                        cache_key,
+                        primary_cache_key,
                         {
                             "profile_name": profile.profile_name,
                             "provider": profile.provider,
@@ -316,12 +323,12 @@ class StructuredLLMService:
                     provider=profile.provider,
                     model_name=profile.model_name,
                     cache_hit=False,
-                    attempts=attempts,
-                    repair_attempts=repairs,
-                    total_input_tokens=total_in,
-                    total_output_tokens=total_out,
-                    total_latency_ms=total_ms,
-                    total_cost_usd=total_cost,
+                    attempts=acc.attempts,
+                    repair_attempts=acc.repair_attempts,
+                    total_input_tokens=acc.total_input_tokens,
+                    total_output_tokens=acc.total_output_tokens,
+                    total_latency_ms=acc.total_latency_ms,
+                    total_cost_usd=acc.total_cost_usd,
                 )
 
         if last_err is not None:

@@ -15,6 +15,8 @@ from media_platform.core.errors import (
 )
 from media_platform.ports.llm import LLMRequest, LLMResponse, LLMUsage
 
+MAX_RESPONSE_BYTES = 2 * 1024 * 1024  # 2 MiB response size guard
+
 
 class OpenAICompatLLMProvider:
     """OpenAI `/chat/completions` adapter obeying LLMProviderPort with strict timeouts."""
@@ -98,7 +100,11 @@ class OpenAICompatLLMProvider:
             msg = f"OpenAI-compatible rate limit (HTTP 429) for '{request.profile.model_name}'."
             raise QuotaExceededError(
                 msg,
-                context={"provider": self.provider_name, "status_code": 429, "latency_ms": elapsed_ms},
+                context={
+                    "provider": self.provider_name,
+                    "status_code": 429,
+                    "latency_ms": elapsed_ms,
+                },
             )
         if resp.status_code >= 500:
             msg = f"OpenAI-compatible transient server error (HTTP {resp.status_code})."
@@ -118,17 +124,51 @@ class OpenAICompatLLMProvider:
                 context={"provider": self.provider_name, "status_code": resp.status_code},
             )
 
-        data = resp.json()
+        if len(resp.content) > MAX_RESPONSE_BYTES:
+            msg = f"OpenAI-compatible response exceeded {MAX_RESPONSE_BYTES} byte limit."
+            raise ValidationGateError(
+                msg,
+                context={"provider": self.provider_name, "byte_size": len(resp.content)},
+            )
+
+        try:
+            data = resp.json()
+        except ValueError as exc:
+            msg = "OpenAI-compatible endpoint returned HTTP 200 with malformed non-JSON body."
+            raise TransientProviderError(
+                msg,
+                context={
+                    "provider": self.provider_name,
+                    "timeout": False,
+                    "latency_ms": elapsed_ms,
+                },
+            ) from exc
+
+        if not isinstance(data, dict):
+            msg = "OpenAI-compatible endpoint returned non-object JSON payload."
+            raise TransientProviderError(
+                msg,
+                context={
+                    "provider": self.provider_name,
+                    "timeout": False,
+                    "latency_ms": elapsed_ms,
+                },
+            )
+
         choices = data.get("choices", [])
-        if not choices:
+        if not isinstance(choices, list) or not choices or not isinstance(choices[0], dict):
             msg = "OpenAI-compatible endpoint returned empty choices list."
             raise ValidationGateError(msg, context={"provider": self.provider_name})
 
-        raw_text = str(choices[0].get("message", {}).get("content", ""))
-        usage_raw = data.get("usage", {})
+        msg_obj = choices[0].get("message")
+        content = msg_obj.get("content") if isinstance(msg_obj, dict) else None
+        raw_text = "" if content is None else str(content)
+        usage_raw = data.get("usage")
+        if not isinstance(usage_raw, dict):
+            usage_raw = {}
         usage = LLMUsage(
-            input_tokens=int(usage_raw.get("prompt_tokens", 0)),
-            output_tokens=int(usage_raw.get("completion_tokens", 0)),
+            input_tokens=max(0, int(usage_raw.get("prompt_tokens") or 0)),
+            output_tokens=max(0, int(usage_raw.get("completion_tokens") or 0)),
             latency_ms=elapsed_ms,
         )
         return LLMResponse(

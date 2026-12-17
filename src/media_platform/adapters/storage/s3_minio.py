@@ -55,6 +55,18 @@ def _fsync_file(file_path: Path) -> None:
         os.fsync(fh.fileno())
 
 
+def _fsync_directory_best_effort(dir_path: Path) -> None:
+    """Flush directory entry metadata on POSIX filesystems after atomic rename."""
+    if os.name == "nt":
+        return
+    with contextlib.suppress(OSError):
+        fd = os.open(str(dir_path), os.O_RDONLY)
+        try:
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+
+
 def _client_error_status(exc: ClientError) -> tuple[str, int]:
     err = exc.response.get("Error", {})
     meta = exc.response.get("ResponseMetadata", {})
@@ -289,9 +301,13 @@ class S3MinioStorageAdapter:
         expected_sha256: str | None,
     ) -> Path:
         key = validate_object_key(object_key)
-        normalized_expected = validate_sha256_hex(expected_sha256) if expected_sha256 is not None else None
+        normalized_expected = (
+            validate_sha256_hex(expected_sha256) if expected_sha256 is not None else None
+        )
         destination_path.parent.mkdir(parents=True, exist_ok=True)
-        tmp_path = destination_path.with_name(f".{destination_path.name}.{uuid.uuid4().hex[:12]}.tmp")
+        tmp_path = destination_path.with_name(
+            f".{destination_path.name}.{uuid.uuid4().hex[:12]}.tmp"
+        )
 
         try:
             self._client.download_file(self._bucket, key, str(tmp_path))
@@ -305,6 +321,7 @@ class S3MinioStorageAdapter:
                     )
             _fsync_file(tmp_path)
             tmp_path.replace(destination_path)
+            _fsync_directory_best_effort(destination_path.parent)
         finally:
             tmp_path.unlink(missing_ok=True)
 

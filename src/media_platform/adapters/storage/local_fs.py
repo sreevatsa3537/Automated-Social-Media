@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import hmac
 import os
@@ -12,7 +13,7 @@ from pathlib import Path
 from urllib.parse import quote
 
 from media_platform.adapters.storage.s3_minio import compute_sha256
-from media_platform.core.config import safe_resolve_path
+from media_platform.core.config import MIN_SIGNING_KEY_LENGTH, safe_resolve_path
 from media_platform.core.errors import SecurityViolationError
 from media_platform.ports.storage import (
     MAX_PRESIGNED_URL_TTL_SECONDS,
@@ -31,6 +32,18 @@ def _long_path(path: Path) -> Path:
     return resolved
 
 
+def _fsync_directory_best_effort(dir_path: Path) -> None:
+    """Flush directory metadata on POSIX filesystems after atomic rename/hardlink."""
+    if os.name == "nt":
+        return
+    with contextlib.suppress(OSError):
+        fd = os.open(str(dir_path), os.O_RDONLY)
+        try:
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+
+
 def _stream_copy_bytes(src: Path, dst: Path) -> None:
     """Stream raw bytes with fsync, avoiding Win32 CopyFile2 MAX_PATH errors."""
     dst_long = _long_path(dst)
@@ -38,6 +51,16 @@ def _stream_copy_bytes(src: Path, dst: Path) -> None:
         shutil.copyfileobj(in_fh, out_fh, length=1024 * 1024)
         out_fh.flush()
         os.fsync(out_fh.fileno())
+
+
+def _reject_symlink_chain(root_dir: Path, relative_key: str) -> None:
+    """Reject any symlink component inside root_dir (even intra-root symlinks)."""
+    current = root_dir
+    for part in Path(relative_key).parts:
+        current = current / part
+        if current.is_symlink():
+            msg = f"Symlink target rejected in local object storage: '{relative_key}'"
+            raise SecurityViolationError(msg, context={"object_key": relative_key})
 
 
 class LocalObjectStorageAdapter:
@@ -54,6 +77,14 @@ class LocalObjectStorageAdapter:
         self._root_dir = root_dir.resolve()
         self._bucket = bucket
         self._base_http_url = base_http_url.rstrip("/") if base_http_url else None
+        if url_signing_key is not None:
+            cleaned = url_signing_key.strip()
+            if len(cleaned) < MIN_SIGNING_KEY_LENGTH or cleaned != url_signing_key:
+                msg = (
+                    f"LocalObjectStorageAdapter url_signing_key must be >= {MIN_SIGNING_KEY_LENGTH} "
+                    "characters with no edge whitespace."
+                )
+                raise SecurityViolationError(msg)
         self._url_signing_key = url_signing_key
 
     def ensure_bucket(self) -> None:
@@ -61,11 +92,8 @@ class LocalObjectStorageAdapter:
 
     def _resolve_object_path(self, object_key: str) -> Path:
         key = validate_object_key(object_key)
-        resolved = safe_resolve_path(self._root_dir, key)
-        if resolved.is_symlink():
-            msg = f"Symlink target rejected in local object storage: '{key}'"
-            raise SecurityViolationError(msg, context={"object_key": key})
-        return resolved
+        _reject_symlink_chain(self._root_dir, key)
+        return safe_resolve_path(self._root_dir, key)
 
     def upload_file_verified(
         self,
@@ -107,8 +135,11 @@ class LocalObjectStorageAdapter:
                             msg,
                             context={"expected": sha256_hash, "actual": existing_hash},
                         ) from exc
+                else:
+                    _fsync_directory_best_effort(dest.parent)
             else:
                 _long_path(tmp_path).replace(_long_path(dest))
+                _fsync_directory_best_effort(dest.parent)
         finally:
             _long_path(tmp_path).unlink(missing_ok=True)
 
@@ -133,9 +164,13 @@ class LocalObjectStorageAdapter:
             msg = f"Object not found in local storage: {object_key}"
             raise FileNotFoundError(msg)
 
-        normalized_expected = validate_sha256_hex(expected_sha256) if expected_sha256 is not None else None
+        normalized_expected = (
+            validate_sha256_hex(expected_sha256) if expected_sha256 is not None else None
+        )
         destination_path.parent.mkdir(parents=True, exist_ok=True)
-        tmp_path = destination_path.with_name(f".{destination_path.name}.{uuid.uuid4().hex[:12]}.tmp")
+        tmp_path = destination_path.with_name(
+            f".{destination_path.name}.{uuid.uuid4().hex[:12]}.tmp"
+        )
         try:
             _stream_copy_bytes(src, tmp_path)
             if normalized_expected is not None:
@@ -147,6 +182,7 @@ class LocalObjectStorageAdapter:
                         context={"expected": normalized_expected, "actual": actual_hash},
                     )
             _long_path(tmp_path).replace(_long_path(destination_path))
+            _fsync_directory_best_effort(destination_path.parent)
         finally:
             _long_path(tmp_path).unlink(missing_ok=True)
 
@@ -183,8 +219,35 @@ class LocalObjectStorageAdapter:
         if self._base_http_url and self._url_signing_key:
             expires_at = int(time.time()) + expires_in_seconds
             payload = f"{key}:{expires_at}".encode()
-            sig = hmac.new(self._url_signing_key.encode("utf-8"), payload, hashlib.sha256).hexdigest()
+            sig = hmac.new(
+                self._url_signing_key.encode("utf-8"), payload, hashlib.sha256
+            ).hexdigest()
             return f"{self._base_http_url}/{quote(key, safe='/')}?exp={expires_at}&sig={sig}"
 
-        # CLI-only dev fallback; configure base_http_url + url_signing_key for browser HTMX review UI.
+        # CLI-only dev fallback; configure base_http_url + url_signing_key for browser review UI.
         return self._resolve_object_path(key).as_uri()
+
+    def verify_presigned_url_signature(
+        self,
+        *,
+        object_key: str,
+        expires_at: int,
+        signature: str,
+        now_unix: int | None = None,
+    ) -> bool:
+        """Verify HMAC signature and expiry for local HTTP artifact preview URLs."""
+        if not self._url_signing_key:
+            return False
+        try:
+            key = validate_object_key(object_key)
+        except SecurityViolationError:
+            return False
+        current = int(time.time()) if now_unix is None else now_unix
+        if expires_at < current:
+            return False
+        expected = hmac.new(
+            self._url_signing_key.encode("utf-8"),
+            f"{key}:{expires_at}".encode(),
+            hashlib.sha256,
+        ).hexdigest()
+        return hmac.compare_digest(expected, signature.lower())

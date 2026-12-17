@@ -1,6 +1,6 @@
-# Local Data Plane infrastructure (PostgreSQL 16 + MinIO S3-compatible object store).
+# Local Data Plane infrastructure (PostgreSQL 16 + S3-compatible object store).
 # All host ports are strictly bound to 127.0.0.1 to prevent LAN exposure of dev credentials.
-# Pin MINIO_IMAGE / MINIO_MC_IMAGE to explicit release digests in .env for locked deployments.
+# Override POSTGRES_IMAGE / MINIO_IMAGE with immutable @sha256:... digests in .env for locked deployments.
 services:
   postgres:
     image: ${POSTGRES_IMAGE:-postgres:16.4-alpine}
@@ -34,11 +34,10 @@ services:
     volumes:
       - minio_data:/data
     healthcheck:
-      test: ["CMD-SHELL", "curl -sf http://127.0.0.1:9000/minio/health/live || mc ready local"]
+      test: ["CMD-SHELL", "curl -sf http://127.0.0.1:9000/minio/health/live || mcli ready local || mc ready local"]
       interval: 5s
       timeout: 5s
       retries: 12
-
 
 volumes:
   postgres_data:

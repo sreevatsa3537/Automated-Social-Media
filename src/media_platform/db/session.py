@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import threading
 from collections.abc import Iterator
 from contextlib import contextmanager
@@ -15,14 +16,22 @@ _ENGINE_CACHE: dict[tuple[str, bool], Engine] = {}
 _ENGINE_LOCK = threading.Lock()
 
 
+def _engine_cache_key(database_url: str, echo: bool) -> tuple[str, bool]:
+    """Hash raw DSN so database passwords are never retained as plain-text dict keys."""
+    digest = hashlib.sha256(database_url.encode("utf-8")).hexdigest()
+    return (digest, echo)
+
+
 def create_db_engine(database_url: str, *, echo: bool = False) -> Engine:
-    """Create a SQLAlchemy 2.0 PostgreSQL engine with pre-ping and lock/statement timeouts."""
+    """Create a SQLAlchemy 2.0 PostgreSQL engine with pre-ping, pool recycle, and timeouts."""
     return create_engine(
         database_url,
         echo=echo,
         pool_pre_ping=True,
         pool_size=5,
         max_overflow=10,
+        pool_timeout=15,
+        pool_recycle=1800,
         connect_args={
             "connect_timeout": 10,
             "options": "-c lock_timeout=5000 -c statement_timeout=30000",
@@ -31,8 +40,8 @@ def create_db_engine(database_url: str, *, echo: bool = False) -> Engine:
 
 
 def get_cached_engine(database_url: str, *, echo: bool = False) -> Engine:
-    """Return a cached Engine per (database_url, echo) to prevent connection pool leaks."""
-    cache_key = (database_url, echo)
+    """Return a cached Engine per hashed (database_url, echo) to prevent connection pool leaks."""
+    cache_key = _engine_cache_key(database_url, echo)
     with _ENGINE_LOCK:
         engine = _ENGINE_CACHE.get(cache_key)
         if engine is None:
