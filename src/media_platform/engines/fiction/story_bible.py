@@ -6,7 +6,7 @@ import uuid
 from dataclasses import dataclass, field
 from typing import Protocol
 
-from sqlalchemy import select
+from sqlalchemy import delete, select
 from sqlalchemy.orm import Session, sessionmaker
 
 from media_platform.core.errors import ValidationGateError
@@ -186,6 +186,15 @@ class InMemoryStoryBibleRepository:
             if mut.fact_key not in state.facts:
                 msg = f"Unknown fact_key '{mut.fact_key}' in epistemic mutation."
                 raise ValidationGateError(msg)
+            state.knowledge_history = [
+                e
+                for e in state.knowledge_history
+                if not (
+                    e.character_name == mut.character_name
+                    and e.fact_key == mut.fact_key
+                    and e.learned_in_episode_num == draft.episode_number
+                )
+            ]
             state.knowledge_history.append(
                 CharacterKnowledgeEntry(
                     character_name=mut.character_name,
@@ -205,6 +214,9 @@ class InMemoryStoryBibleRepository:
                 update={"is_alive": False, "died_episode_num": draft.episode_number}
             )
 
+        state.timeline_events = [
+            ev for ev in state.timeline_events if ev.episode_number != draft.episode_number
+        ]
         state.timeline_events.extend(draft.timeline_events)
         state.episode_packages[draft.episode_number] = production_package_sha256
 
@@ -282,6 +294,8 @@ class PostgresStoryBibleRepository:
                         synopsis=ep.synopsis,
                         hook_premise=ep.hook_premise,
                         cliffhanger_hook=ep.cliffhanger_hook,
+                        featured_characters_json=list(ep.featured_characters),
+                        facts_to_reveal_json=list(ep.facts_to_reveal),
                         status=EpisodeStatus.OUTLINED.value,
                     )
                 )
@@ -401,17 +415,19 @@ class PostgresStoryBibleRepository:
                 )
             )
             default_cast = tuple(sorted(characters.keys())[:3]) or ("Protagonist",)
-            outlines: dict[int, EpisodeOutline] = {
-                ep.episode_number: EpisodeOutline(
+            outlines: dict[int, EpisodeOutline] = {}
+            for ep in ep_rows:
+                stored_cast = tuple(str(n) for n in ep.featured_characters_json if str(n))
+                stored_reveals = tuple(str(f) for f in ep.facts_to_reveal_json if str(f))
+                outlines[ep.episode_number] = EpisodeOutline(
                     episode_number=ep.episode_number,
                     title=ep.title,
                     synopsis=ep.synopsis,
                     hook_premise=ep.hook_premise,
                     cliffhanger_hook=ep.cliffhanger_hook or "Unresolved suspense cliffhanger.",
-                    featured_characters=default_cast,
+                    featured_characters=stored_cast or default_cast,
+                    facts_to_reveal=stored_reveals,
                 )
-                for ep in ep_rows
-            }
 
             tl_rows = list(
                 session.scalars(
@@ -555,6 +571,14 @@ class PostgresStoryBibleRepository:
                 char_row.is_alive = False
                 char_row.died_episode_num = draft.episode_number
 
+            # Replace timeline events for this episode idempotently inside the series lock.
+            session.execute(
+                delete(StoryTimelineEvent).where(
+                    StoryTimelineEvent.workspace_id == workspace_id,
+                    StoryTimelineEvent.series_id == series_id,
+                    StoryTimelineEvent.episode_number == draft.episode_number,
+                )
+            )
             for ev in draft.timeline_events:
                 session.add(
                     StoryTimelineEvent(
@@ -589,6 +613,10 @@ class PostgresStoryBibleRepository:
                     synopsis=draft.hook_line,
                     hook_premise=draft.hook_line,
                     cliffhanger_hook=draft.beats[-1].narration_text,
+                    featured_characters_json=sorted(
+                        {c for b in draft.beats for c in b.characters_present}
+                    ),
+                    facts_to_reveal_json=sorted({m.fact_key for m in draft.epistemic_mutations}),
                     status=EpisodeStatus.VALIDATED.value,
                     script_json=draft.model_dump(mode="json"),
                     production_package_sha256=production_package_sha256,

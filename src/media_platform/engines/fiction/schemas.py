@@ -48,14 +48,17 @@ class StoryFactSpec(BaseModel):
 
 
 class CharacterKnowledgeEntry(BaseModel):
-    """Point-in-time epistemic state for a character regarding a specific StoryFact."""
+    """Point-in-time epistemic state for a character regarding a specific StoryFact.
+
+    `learned_in_episode_num == 0` represents pre-series baseline knowledge entering Episode 1.
+    """
 
     model_config = ConfigDict(frozen=True, extra="forbid")
 
     character_name: str = Field(min_length=1, max_length=120)
     fact_key: str = Field(min_length=2, max_length=96, pattern=r"^[a-z0-9_]+$")
     epistemic_state: EpistemicState
-    learned_in_episode_num: int = Field(ge=1)
+    learned_in_episode_num: int = Field(default=0, ge=0)
     source_note: str | None = Field(default=None, max_length=300)
 
 

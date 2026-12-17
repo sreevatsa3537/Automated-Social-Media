@@ -2,9 +2,10 @@
 
 Proves:
 1. 10-episode psychological thriller arc planning under BudgetPolicyEnforcer (paid=False).
-2. Deterministic epistemic leak detection on Attempt 1 (unaware character cites hidden secret).
-3. Automatic targeted revision on Attempt 2 -> clean validation -> ProductionPackageV1 emission.
-4. Relational Story Bible mutation commit ready for Episode 2.
+2. Pre-series baseline knowledge (episode 0) preserved entering Episode 1.
+3. Deterministic epistemic leak detection on Attempt 1 (unaware character cites hidden secret).
+4. Automatic targeted revision on Attempt 2 -> clean validation -> ProductionPackageV1 emission.
+5. Relational Story Bible mutation commit ready for Episode 2.
 
 Usage:
     uv run --active python scripts/demo_fiction_episode.py
@@ -82,8 +83,8 @@ def _sample_arc_json() -> str:
                     "character_name": "Julian",
                     "fact_key": "basement_key_copied",
                     "epistemic_state": "KNOWS",
-                    "learned_in_episode_num": 1,
-                    "source_note": "Julian cut the duplicate key himself.",
+                    "learned_in_episode_num": 0,
+                    "source_note": "Julian cut the duplicate key before Episode 1.",
                 }
             ],
             "episodes": episodes,
