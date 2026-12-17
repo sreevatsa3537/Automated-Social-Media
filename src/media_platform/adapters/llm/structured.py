@@ -2,13 +2,14 @@
 
 from __future__ import annotations
 
+import contextlib
 import json
 import re
 import uuid
 from collections.abc import Mapping
 from decimal import Decimal
 
-from pydantic import ValidationError
+from pydantic import BaseModel, ValidationError
 
 from media_platform.adapters.llm.cache import FileLLMCache
 from media_platform.core.errors import (
@@ -23,7 +24,6 @@ from media_platform.ports.llm import (
     LLMRequest,
     ModelProfile,
     ModelProfileRegistry,
-    ModelT,
     StructuredGenerationResult,
 )
 
@@ -42,22 +42,16 @@ def extract_json_payload(raw_text: str) -> str:
     if fenced:
         cleaned = fenced.group(1).strip()
 
-    try:
+    with contextlib.suppress(json.JSONDecodeError):
         json.loads(cleaned)
-    except json.JSONDecodeError:
-        pass
-    else:
         return cleaned
 
     first_obj = cleaned.find("{")
     last_obj = cleaned.rfind("}")
     if first_obj != -1 and last_obj > first_obj:
         candidate = cleaned[first_obj : last_obj + 1]
-        try:
+        with contextlib.suppress(json.JSONDecodeError):
             json.loads(candidate)
-        except json.JSONDecodeError:
-            pass
-        else:
             return candidate
 
     msg = "Model output did not contain a valid JSON payload."
@@ -82,7 +76,7 @@ def _build_repair_prompt(
 
 
 class StructuredLLMService:
-    """Orchestrates dev cache, pre-socket budget reservations, provider fallbacks, and schema repair."""
+    """Orchestrates dev cache, pre-socket budget reservations, fallbacks, and schema repair."""
 
     def __init__(
         self,
@@ -97,7 +91,7 @@ class StructuredLLMService:
         self._budget = budget_enforcer
         self._cache = cache
 
-    def _run_profile_with_repair(
+    def _run_profile_with_repair[ModelT: BaseModel](
         self,
         *,
         workspace_id: uuid.UUID,
@@ -140,14 +134,13 @@ class StructuredLLMService:
                 estimated_input_tokens=est_in,
                 max_output_tokens=req.effective_max_output_tokens,
             )
-            attempts += 1
+            attempts = attempt_idx + 1
 
             try:
                 resp = provider.generate(req)
             except TransientProviderError as exc:
                 latency = int(exc.context.get("latency_ms", 0))
                 if exc.context.get("timeout") is True:
-                    # Conservative lock: server may have processed and billed the request.
                     total_cost += self._budget.settle_timeout_unreconciled(
                         reservation, latency_ms=latency
                     )
@@ -208,7 +201,7 @@ class StructuredLLMService:
         msg = f"Structured generation exhausted without result: {last_error_msg}"
         raise ValidationGateError(msg)
 
-    def generate_structured(
+    def generate_structured[ModelT: BaseModel](
         self,
         *,
         workspace_id: uuid.UUID,
@@ -222,14 +215,16 @@ class StructuredLLMService:
         temperature: float | None = None,
         max_output_tokens: int | None = None,
     ) -> StructuredGenerationResult[ModelT]:
-        """Generate a strictly validated Pydantic object with caching, budget gates, and fallbacks."""
+        """Generate a strictly validated Pydantic object with caching, budgets, and fallbacks."""
         if max_repair_attempts < 0:
             msg = "max_repair_attempts must be >= 0."
             raise ValueError(msg)
 
         chain = self._registry.resolve_chain(profile_name)
         schema = response_model.model_json_schema()
-        schema_json = json.dumps(schema, sort_keys=True, separators=(",", ":"), ensure_ascii=True)
+        schema_json = json.dumps(
+            schema, sort_keys=True, separators=(",", ":"), ensure_ascii=True
+        )
         primary_profile = chain[0]
         primary_req = LLMRequest(
             profile=primary_profile,
@@ -243,15 +238,16 @@ class StructuredLLMService:
 
         if use_cache and self._cache is not None:
             cached = self._cache.get(cache_key)
-            if cached is not None:
-                try:
+            if cached is not None and "parsed" in cached:
+                parsed_cached: ModelT | None = None
+                with contextlib.suppress(ValidationError):
                     parsed_cached = response_model.model_validate(cached["parsed"])
-                except (KeyError, ValidationError):
-                    pass
-                else:
+                if parsed_cached is not None:
                     return StructuredGenerationResult(
                         parsed=parsed_cached,
-                        profile_name=str(cached.get("profile_name", primary_profile.profile_name)),
+                        profile_name=str(
+                            cached.get("profile_name", primary_profile.profile_name)
+                        ),
                         provider=str(cached.get("provider", primary_profile.provider)),
                         model_name=str(cached.get("model_name", primary_profile.model_name)),
                         cache_hit=True,
@@ -295,10 +291,12 @@ class StructuredLLMService:
                     temperature=temperature,
                     max_output_tokens=max_output_tokens,
                 )
-            except (TransientProviderError, QuotaExceededError, BudgetEnforcementError) as exc:
-                last_err = exc
-                continue
-            except ValidationGateError as exc:
+            except (
+                TransientProviderError,
+                QuotaExceededError,
+                BudgetEnforcementError,
+                ValidationGateError,
+            ) as exc:
                 last_err = exc
                 continue
             else:

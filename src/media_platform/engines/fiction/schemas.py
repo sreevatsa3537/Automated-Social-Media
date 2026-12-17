@@ -1,0 +1,290 @@
+"""Strict Pydantic v2 domain schemas for the Fiction Engine Story Bible and continuity gates."""
+
+from __future__ import annotations
+
+import uuid
+from decimal import Decimal
+from typing import Literal
+
+from pydantic import BaseModel, ConfigDict, Field, model_validator
+
+from media_platform.contracts.production_package import ProductionPackageV1
+from media_platform.db.models.fiction import CharacterRole, EpistemicState, FactCategory
+
+
+class CharacterProfile(BaseModel):
+    """Canonical character definition tracked in the relational Story Bible."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    name: str = Field(min_length=1, max_length=120)
+    role: CharacterRole = CharacterRole.SUPPORTING
+    voice_id: str = Field(default="kokoro_af_heart", min_length=1, max_length=64)
+    visual_signature: str = Field(min_length=5, max_length=500)
+    traits: dict[str, str] = Field(default_factory=dict)
+    is_alive: bool = True
+    introduced_episode_num: int = Field(default=1, ge=1)
+    died_episode_num: int | None = Field(default=None, ge=1)
+
+    @model_validator(mode="after")
+    def _validate_life_state(self) -> CharacterProfile:
+        if self.died_episode_num is not None and self.died_episode_num < self.introduced_episode_num:
+            msg = "died_episode_num cannot be earlier than introduced_episode_num."
+            raise ValueError(msg)
+        return self
+
+
+class StoryFactSpec(BaseModel):
+    """Canonical world fact, clue, or hidden secret in the Story Bible."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    fact_key: str = Field(min_length=2, max_length=96, pattern=r"^[a-z0-9_]+$")
+    summary: str = Field(min_length=5, max_length=500)
+    category: FactCategory = FactCategory.SECRET
+    is_secret: bool = True
+    introduced_episode_num: int = Field(default=1, ge=1)
+    revealed_to_audience_episode_num: int | None = Field(default=None, ge=1)
+
+
+class CharacterKnowledgeEntry(BaseModel):
+    """Point-in-time epistemic state for a character regarding a specific StoryFact."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    character_name: str = Field(min_length=1, max_length=120)
+    fact_key: str = Field(min_length=2, max_length=96, pattern=r"^[a-z0-9_]+$")
+    epistemic_state: EpistemicState
+    learned_in_episode_num: int = Field(ge=1)
+    source_note: str | None = Field(default=None, max_length=300)
+
+
+class TimelineEventSpec(BaseModel):
+    """Chronological in-world event for continuity tracking."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    episode_number: int = Field(ge=1)
+    sequence_order: int = Field(ge=0)
+    in_world_timestamp: str = Field(min_length=1, max_length=64)
+    location: str = Field(min_length=1, max_length=128)
+    description: str = Field(min_length=5, max_length=500)
+    involved_characters: tuple[str, ...] = Field(default_factory=tuple)
+
+
+class EpisodeOutline(BaseModel):
+    """High-level beat plan for one episode inside a multi-episode season arc."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    episode_number: int = Field(ge=1)
+    title: str = Field(min_length=3, max_length=160)
+    synopsis: str = Field(min_length=15, max_length=800)
+    hook_premise: str = Field(min_length=8, max_length=300)
+    cliffhanger_hook: str = Field(min_length=5, max_length=300)
+    featured_characters: tuple[str, ...] = Field(min_length=1, max_length=10)
+    facts_to_reveal: tuple[str, ...] = Field(default_factory=tuple)
+
+
+class SeasonArcPlan(BaseModel):
+    """Structured N-episode serialized thriller blueprint validated before DB persistence."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    series_slug: str = Field(min_length=2, max_length=64, pattern=r"^[a-z0-9_-]+$")
+    series_title: str = Field(min_length=3, max_length=160)
+    premise: str = Field(min_length=20, max_length=1200)
+    tone_guide: str = Field(min_length=10, max_length=800)
+    characters: tuple[CharacterProfile, ...] = Field(min_length=1, max_length=20)
+    initial_facts: tuple[StoryFactSpec, ...] = Field(min_length=1, max_length=40)
+    initial_knowledge: tuple[CharacterKnowledgeEntry, ...] = Field(default_factory=tuple)
+    episodes: tuple[EpisodeOutline, ...] = Field(min_length=1, max_length=30)
+
+    @model_validator(mode="after")
+    def _validate_arc_consistency(self) -> SeasonArcPlan:
+        char_names = [c.name for c in self.characters]
+        if len(set(char_names)) != len(char_names):
+            msg = "SeasonArcPlan characters must have unique names."
+            raise ValueError(msg)
+        char_set = set(char_names)
+
+        fact_keys = [f.fact_key for f in self.initial_facts]
+        if len(set(fact_keys)) != len(fact_keys):
+            msg = "SeasonArcPlan initial_facts must have unique fact_key values."
+            raise ValueError(msg)
+        fact_set = set(fact_keys)
+
+        for entry in self.initial_knowledge:
+            if entry.character_name not in char_set:
+                msg = f"initial_knowledge references unknown character '{entry.character_name}'."
+                raise ValueError(msg)
+            if entry.fact_key not in fact_set:
+                msg = f"initial_knowledge references unknown fact_key '{entry.fact_key}'."
+                raise ValueError(msg)
+
+        ep_nums = [ep.episode_number for ep in self.episodes]
+        expected_nums = list(range(1, len(self.episodes) + 1))
+        if ep_nums != expected_nums:
+            msg = f"Episodes must be numbered contiguously 1..{len(self.episodes)}, got {ep_nums}."
+            raise ValueError(msg)
+
+        for ep in self.episodes:
+            for cname in ep.featured_characters:
+                if cname not in char_set:
+                    msg = f"Episode {ep.episode_number} references unknown character '{cname}'."
+                    raise ValueError(msg)
+        return self
+
+
+class ScriptBeat(BaseModel):
+    """Single visual/narration beat inside an EpisodeScriptDraft."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    scene_index: int = Field(ge=0)
+    speaker: str = Field(default="NARRATOR", min_length=1, max_length=120)
+    narration_text: str = Field(min_length=4, max_length=600)
+    visual_prompt: str = Field(min_length=10, max_length=900)
+    camera_motion: Literal["static", "zoom_in", "zoom_out", "pan_left", "pan_right"] = "zoom_in"
+    transition_in: Literal["cut", "fade", "dissolve"] = "fade"
+    target_duration_sec: float = Field(default=6.0, gt=1.0, le=20.0)
+    characters_present: tuple[str, ...] = Field(default_factory=tuple)
+    facts_referenced_by_characters: dict[str, tuple[str, ...]] = Field(default_factory=dict)
+    is_flashback: bool = False
+
+
+class EpistemicMutation(BaseModel):
+    """Knowledge-state transition occurring at a specific beat within an episode."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    character_name: str = Field(min_length=1, max_length=120)
+    fact_key: str = Field(min_length=2, max_length=96, pattern=r"^[a-z0-9_]+$")
+    new_state: EpistemicState
+    revealed_in_scene_index: int = Field(ge=0)
+    source_note: str = Field(min_length=3, max_length=300)
+
+
+class EpisodeScriptDraft(BaseModel):
+    """LLM-generated episode script draft subject to two-stage continuity validation."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    episode_number: int = Field(ge=1)
+    title: str = Field(min_length=3, max_length=160)
+    hook_line: str = Field(min_length=10, max_length=240)
+    beats: tuple[ScriptBeat, ...] = Field(min_length=3, max_length=15)
+    new_facts: tuple[StoryFactSpec, ...] = Field(default_factory=tuple)
+    epistemic_mutations: tuple[EpistemicMutation, ...] = Field(default_factory=tuple)
+    character_deaths: tuple[str, ...] = Field(default_factory=tuple)
+    timeline_events: tuple[TimelineEventSpec, ...] = Field(default_factory=tuple)
+    voice_id: str = Field(default="kokoro_af_heart", min_length=1, max_length=64)
+    bgm_mood: str = Field(default="dark_tension", min_length=1, max_length=64)
+    publish_title: str = Field(min_length=3, max_length=100)
+    publish_description: str = Field(default="", max_length=2000)
+    publish_tags: tuple[str, ...] = Field(default_factory=tuple, max_length=20)
+
+
+class StoryBibleSnapshot(BaseModel):
+    """Immutable point-in-time Story Bible state loaded before scripting episode N."""
+
+    model_config = ConfigDict(frozen=True)
+
+    workspace_id: uuid.UUID
+    channel_id: uuid.UUID
+    series_id: uuid.UUID
+    series_slug: str
+    series_title: str
+    premise: str
+    tone_guide: str
+    total_planned_episodes: int
+    as_of_episode: int
+    characters: dict[str, CharacterProfile]
+    facts: dict[str, StoryFactSpec]
+    knowledge_history: tuple[CharacterKnowledgeEntry, ...]
+    outlines: dict[int, EpisodeOutline]
+    timeline_events: tuple[TimelineEventSpec, ...]
+
+    def get_character_knowledge(
+        self,
+        character_name: str,
+        fact_key: str,
+        *,
+        as_of_episode: int | None = None,
+    ) -> EpistemicState:
+        """Return latest recorded EpistemicState for (character, fact) up to `as_of_episode`."""
+        cutoff = self.as_of_episode if as_of_episode is None else as_of_episode
+        latest_ep = -1
+        state = EpistemicState.UNAWARE
+        for entry in self.knowledge_history:
+            if (
+                entry.character_name == character_name
+                and entry.fact_key == fact_key
+                and entry.learned_in_episode_num <= cutoff
+                and entry.learned_in_episode_num >= latest_ep
+            ):
+                latest_ep = entry.learned_in_episode_num
+                state = entry.epistemic_state
+        return state
+
+    def is_character_alive_entering_episode(self, character_name: str, episode_number: int) -> bool:
+        """Return False if character died in any episode strictly before `episode_number`."""
+        char = self.characters.get(character_name)
+        if char is None:
+            return False
+        if char.died_episode_num is not None and char.died_episode_num < episode_number:
+            return False
+        return char.is_alive or (
+            char.died_episode_num is not None and char.died_episode_num >= episode_number
+        )
+
+
+class ContinuityViolation(BaseModel):
+    """Actionable deterministic or critic continuity defect with targeted repair hint."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    code: str = Field(min_length=2, max_length=64)
+    severity: Literal["ERROR", "WARNING"]
+    scene_index: int | None = None
+    message: str = Field(min_length=5, max_length=500)
+    repair_hint: str = Field(min_length=5, max_length=500)
+
+
+class ContinuityReport(BaseModel):
+    """Structured outcome of Stage 1 deterministic + optional Stage 2 LLM continuity gates."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    passed: bool
+    violations: tuple[ContinuityViolation, ...] = Field(default_factory=tuple)
+    word_count: int = Field(ge=0)
+    hook_word_count: int = Field(ge=0)
+    estimated_duration_sec: float = Field(ge=0.0)
+    cliche_hits: tuple[str, ...] = Field(default_factory=tuple)
+    epistemic_checks_run: int = Field(default=0, ge=0)
+    llm_critic_used: bool = False
+
+
+class NarrativeCriticVerdict(BaseModel):
+    """Strict schema returned by optional Stage 2 LLM narrative critic."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    passed: bool
+    issues: tuple[ContinuityViolation, ...] = Field(default_factory=tuple)
+
+
+class FictionEpisodeResult(BaseModel):
+    """Complete output of FictionEngine.generate_episode_package."""
+
+    model_config = ConfigDict(frozen=True)
+
+    series_id: uuid.UUID
+    episode_number: int
+    production_package: ProductionPackageV1
+    production_package_sha256: str = Field(min_length=64, max_length=64)
+    draft: EpisodeScriptDraft
+    continuity_report: ContinuityReport
+    revisions_used: int = Field(ge=0)
+    total_cost_usd: Decimal = Field(ge=Decimal("0"))

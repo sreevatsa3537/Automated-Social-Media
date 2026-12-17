@@ -21,7 +21,7 @@ from media_platform.db.models.core import (
     Workspace,
 )
 from media_platform.db.session import session_scope
-from media_platform.ports.llm import LLMUsage, ModelProfile
+from media_platform.ports.llm import BudgetReservation, LLMUsage, ModelProfile
 
 pytestmark = [
     pytest.mark.integration,
@@ -59,7 +59,9 @@ def test_postgres_concurrent_budget_reservations_enforce_workspace_and_run_caps(
                 per_job_max_cost_usd=Decimal("1.000000"),
             )
         )
+        session.flush()
         session.add(Channel(id=ch_id, workspace_id=ws_id, slug="ch", name="Ch"))
+        session.flush()
         session.add(
             ProductionRun(id=run_id, workspace_id=ws_id, channel_id=ch_id, engine_type="FICTION")
         )
@@ -94,7 +96,11 @@ def test_postgres_concurrent_budget_reservations_enforce_workspace_and_run_caps(
 
     # Settle first reservation to actual $0.05 and mark second as TIMEOUT_UNRECONCILED ($0.40 locked)
     with session_scope(pg_session_factory) as session:
-        rows = list(session.scalars(select(ModelUsageLedger).where(ModelUsageLedger.workspace_id == ws_id)))
+        rows = list(
+            session.scalars(
+                select(ModelUsageLedger).where(ModelUsageLedger.workspace_id == ws_id)
+            )
+        )
         assert len(rows) == 2
         assert all(r.status == UsageLedgerStatus.RESERVED.value for r in rows)
 
@@ -113,8 +119,6 @@ def test_postgres_concurrent_budget_reservations_enforce_workspace_and_run_caps(
     assert first_res.reserved_cost_usd == Decimal("0.000000")
 
     # Settle one paid reservation to $0.05 -> unlocks $0.35 -> ProductionRun.total_cost_usd increments
-    from media_platform.ports.llm import BudgetReservation
-
     enforcer.settle_success(
         BudgetReservation(
             reservation_id=granted[0],

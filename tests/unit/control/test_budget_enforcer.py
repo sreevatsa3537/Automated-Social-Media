@@ -116,7 +116,7 @@ def test_zero_budget_and_per_job_cap_block_paid_calls() -> None:
         daily_budget_usd=Decimal("0.00"),
         per_job_max_cost_usd=Decimal("1.00"),
     )
-    with pytest.raises(BudgetEnforcementError, match="daily budget is \\$0.00"):
+    with pytest.raises(BudgetEnforcementError, match=r"daily budget is \$0\.00"):
         zero_enforcer.reserve(
             workspace_id=ws_id,
             production_run_id=None,

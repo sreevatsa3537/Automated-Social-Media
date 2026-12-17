@@ -10,6 +10,7 @@ from media_platform.ports.llm import (
     ModelProfile,
     ModelProfileRegistry,
     StructuredGenerationResult,
+    StructuredLLMGeneratorPort,
 )
 from media_platform.ports.queue import HeartbeatResult, LeasedJob, TaskQueuePort
 from media_platform.ports.storage import (
@@ -36,6 +37,7 @@ __all__ = [
     "ModelProfileRegistry",
     "ObjectStoragePort",
     "StructuredGenerationResult",
+    "StructuredLLMGeneratorPort",
     "TaskQueuePort",
     "build_content_addressed_key",
     "validate_object_key",

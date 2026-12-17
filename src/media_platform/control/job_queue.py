@@ -58,9 +58,10 @@ def _compute_jittered_backoff(base_backoff_seconds: int, attempt_count: int) -> 
     """Compute exponential backoff with +-20% CSPRNG jitter to prevent thundering herds."""
     if base_backoff_seconds <= 0:
         return 0.0
-    raw = min(MAX_BACKOFF_SECONDS, base_backoff_seconds * (2 ** max(0, attempt_count - 1)))
+    exponent = min(30, max(0, attempt_count - 1))
+    raw = min(MAX_BACKOFF_SECONDS, base_backoff_seconds * (1 << exponent))
     jitter_factor = (80 + secrets.randbelow(41)) / 100.0
-    return min(float(MAX_BACKOFF_SECONDS), raw * jitter_factor)
+    return min(float(MAX_BACKOFF_SECONDS), float(raw) * jitter_factor)
 
 
 def build_claim_next_job_query(worker_capabilities: Sequence[str]) -> Select[Any]:

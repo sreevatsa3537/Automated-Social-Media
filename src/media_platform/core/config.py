@@ -180,13 +180,13 @@ def safe_resolve_path(base_dir: Path, relative_target: str | Path) -> Path:
         msg = "Invalid path target: empty, null byte, or control characters detected."
         raise SecurityViolationError(msg, context={"base_dir": str(base_dir)})
 
-    if ":" in raw:
-        msg = f"Path traversal blocked: colon/drive-relative or NTFS stream target '{raw}' is forbidden."
-        raise SecurityViolationError(msg, context={"base_dir": str(base_dir)})
-
     target_path = Path(raw)
     if target_path.is_absolute() or raw.startswith(("/", "\\")):
         msg = f"Path traversal blocked: absolute target '{raw}' is forbidden."
+        raise SecurityViolationError(msg, context={"base_dir": str(base_dir)})
+
+    if ":" in raw:
+        msg = f"Path traversal blocked: colon/drive-relative or NTFS stream target '{raw}' is forbidden."
         raise SecurityViolationError(msg, context={"base_dir": str(base_dir)})
 
     for part in target_path.parts:
