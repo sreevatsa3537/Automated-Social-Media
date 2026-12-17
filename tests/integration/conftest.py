@@ -24,12 +24,15 @@ def get_test_database_url() -> str:
             return dev_url
 
     pytest.skip(
-        "Set TEST_DATABASE_URL (or ALLOW_DEV_DB_INTEGRATION_TESTS=1) to run PostgreSQL integration tests."
+        "Set TEST_DATABASE_URL (or ALLOW_DEV_DB_INTEGRATION_TESTS=1) "
+        "to run PostgreSQL integration tests."
     )
 
 
 def _truncate_all_tables(engine: Engine) -> None:
     tables = (
+        "story_timeline_events, character_knowledge_states, story_facts, "
+        "story_episodes, story_characters, story_series, "
         "audit_events, model_usage_ledger, approval_records, "
         "artifacts, jobs, production_runs, workers, channels, workspaces"
     )
