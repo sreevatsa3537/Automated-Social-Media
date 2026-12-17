@@ -11,7 +11,7 @@ from sqlalchemy import select, text
 from sqlalchemy.orm import Session, sessionmaker
 
 from media_platform.control.job_queue import PostgresJobQueue
-from media_platform.core.errors import SecurityViolationError
+from media_platform.core.errors import SecurityViolationError, ValidationGateError
 from media_platform.db.models.core import (
     Artifact,
     Channel,
@@ -85,6 +85,16 @@ def test_concurrent_enqueue_race_and_workspace_scoped_idempotency(
         job_ids = list(pool.map(_enqueue, range(8)))
 
     assert len(set(job_ids)) == 1
+
+    # Same idempotency_key with different payload MUST fail closed
+    with pytest.raises(ValidationGateError, match="different payload"):
+        queue.enqueue_job(
+            workspace_id=ws1,
+            production_run_id=run1,
+            job_type="RENDER_VIDEO",
+            idempotency_key="shared-ep-001",
+            payload={"ep": 2},
+        )
 
     # Different workspace with the exact same idempotency_key gets its own distinct job
     ws2_job_id = queue.enqueue_job(
@@ -211,7 +221,7 @@ def test_backoff_dead_letter_worker_status_and_operator_cancellation(
     lease1 = queue.claim_next_job(worker_id=worker_ids[0], lease_seconds=60)
     assert lease1 is not None and lease1.job_id == job_id
 
-    # T-Q-05: Retryable failure applies backoff (available_at > NOW()), so immediate claim returns None
+    # T-Q-05: Retryable failure applies backoff (available_at > clock_timestamp())
     status1 = queue.fail_job(
         job_id=job_id,
         worker_id=worker_ids[0],
@@ -278,3 +288,38 @@ def test_backoff_dead_letter_worker_status_and_operator_cancellation(
             worker_id=worker_ids[0],
             fencing_token=lease_cancel.fencing_token,
         )
+
+
+def test_cancel_then_immediate_complete_without_heartbeat_does_not_deadlock(
+    pg_session_factory: sessionmaker[Session],
+) -> None:
+    """Regression test for AUD-05: complete_job on cancelled LEASED job must not self-deadlock."""
+    queue = PostgresJobQueue(pg_session_factory)
+    ws_id, run_id, worker_ids = _seed_workspace_and_workers(pg_session_factory, num_workers=1)
+
+    job_id = queue.enqueue_job(
+        workspace_id=ws_id,
+        production_run_id=run_id,
+        job_type="RENDER_VIDEO",
+        idempotency_key="cancel-complete-race",
+        payload={"ep": 1},
+    )
+    lease = queue.claim_next_job(worker_id=worker_ids[0], lease_seconds=60)
+    assert lease is not None and lease.job_id == job_id
+
+    # Operator cancels while job is still LEASED; worker calls complete_job BEFORE any heartbeat
+    assert queue.cancel_job(workspace_id=ws_id, job_id=job_id, reason="abort now") is True
+
+    with pytest.raises(SecurityViolationError, match="cancelled by operator"):
+        queue.complete_job(
+            job_id=job_id,
+            worker_id=worker_ids[0],
+            fencing_token=lease.fencing_token,
+        )
+
+    # Job MUST now be durably CANCELLED (no lock_timeout / self-deadlock)
+    with session_scope(pg_session_factory) as session:
+        job = session.get(Job, job_id)
+        assert job is not None
+        assert job.status == JobStatus.CANCELLED.value
+        assert job.completed_at is not None

@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import uuid
 from datetime import UTC, datetime, timedelta
-from urllib.parse import parse_qs, urlparse
 
 import pytest
 from pydantic import ValidationError
@@ -93,7 +92,6 @@ def test_v2_signature_binds_approval_id_and_microsecond_timestamp_against_replay
     bundle, record = _make_bundle_and_record(signature_version="v2")
     svc = ApprovalService(signing_key=SIGNING_KEY_V1, authorized_reviewers={"owner"})
 
-    # Replaying the exact signature under a different approval_id MUST fail
     replayed_id = ApprovalRecord(
         id=uuid.uuid4(),
         workspace_id=record.workspace_id,
@@ -115,7 +113,6 @@ def test_v2_signature_binds_approval_id_and_microsecond_timestamp_against_replay
             live_video_sha256=bundle.video_sha256,
         )
 
-    # Shifting signed_at by 1 microsecond MUST fail (no whole-second truncation ambiguity)
     shifted = ApprovalRecord(
         id=record.id,
         workspace_id=record.workspace_id,
@@ -139,11 +136,9 @@ def test_v2_signature_binds_approval_id_and_microsecond_timestamp_against_replay
 
 
 def test_signing_key_rotation_and_low_entropy_rejection() -> None:
-    # Low-entropy key rejected fail-closed
     with pytest.raises(SecurityViolationError, match="insufficient entropy"):
         ApprovalService(signing_key="a" * 40, authorized_reviewers={"owner"})
 
-    # Historical record signed with k1 verifies under rotated k2 service holding verification_keys
     bundle_k1, record_k1 = _make_bundle_and_record(
         signing_key=SIGNING_KEY_V1, signing_key_id="k1", signature_version="v2"
     )
@@ -159,7 +154,6 @@ def test_signing_key_rotation_and_low_entropy_rejection() -> None:
         live_video_sha256=bundle_k1.video_sha256,
     )
 
-    # Once k1 is retired from verification_keys, k1 records fail closed
     retired_svc = ApprovalService(
         signing_key=SIGNING_KEY_V2,
         signing_key_id="k2",
@@ -255,6 +249,3 @@ def test_unauthorized_reviewer_or_invalidated_record_is_blocked() -> None:
             live_bundle=bundle,
             live_video_sha256=bundle.video_sha256,
         )
-
-
-_ = (parse_qs, urlparse)

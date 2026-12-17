@@ -8,7 +8,7 @@ from concurrent.futures import ThreadPoolExecutor
 from decimal import Decimal
 
 import pytest
-from sqlalchemy import select
+from sqlalchemy import select, text
 from sqlalchemy.orm import Session, sessionmaker
 
 from media_platform.control.budget import BudgetPolicyEnforcer
@@ -46,18 +46,28 @@ def test_postgres_concurrent_budget_reservations_enforce_workspace_and_run_caps(
     pg_session_factory: sessionmaker[Session],
 ) -> None:
     ws_id = uuid.uuid4()
+    other_ws_id = uuid.uuid4()
     ch_id = uuid.uuid4()
     run_id = uuid.uuid4()
 
     with session_scope(pg_session_factory) as session:
-        session.add(
-            Workspace(
-                id=ws_id,
-                slug=f"budget-ws-{ws_id.hex[:8]}",
-                name="Budget Test WS",
-                daily_budget_usd=Decimal("1.000000"),
-                per_job_max_cost_usd=Decimal("1.000000"),
-            )
+        session.add_all(
+            [
+                Workspace(
+                    id=ws_id,
+                    slug=f"budget-ws-{ws_id.hex[:8]}",
+                    name="Budget Test WS",
+                    daily_budget_usd=Decimal("1.000000"),
+                    per_job_max_cost_usd=Decimal("1.000000"),
+                ),
+                Workspace(
+                    id=other_ws_id,
+                    slug=f"other-ws-{other_ws_id.hex[:8]}",
+                    name="Other WS",
+                    daily_budget_usd=Decimal("1.000000"),
+                    per_job_max_cost_usd=Decimal("1.000000"),
+                ),
+            ]
         )
         session.flush()
         session.add(Channel(id=ch_id, workspace_id=ws_id, slug="ch", name="Ch"))
@@ -94,7 +104,6 @@ def test_postgres_concurrent_budget_reservations_enforce_workspace_and_run_caps(
     granted = [r for r in results if r is not None]
     assert len(granted) == 2
 
-    # Settle first reservation to actual $0.05 and mark second as TIMEOUT_UNRECONCILED ($0.40 locked)
     with session_scope(pg_session_factory) as session:
         rows = list(
             session.scalars(
@@ -118,42 +127,65 @@ def test_postgres_concurrent_budget_reservations_enforce_workspace_and_run_caps(
     )
     assert first_res.reserved_cost_usd == Decimal("0.000000")
 
-    # Settle one paid reservation to $0.05 -> unlocks $0.35 -> ProductionRun.total_cost_usd increments
-    enforcer.settle_success(
-        BudgetReservation(
-            reservation_id=granted[0],
-            workspace_id=ws_id,
-            production_run_id=run_id,
-            provider="gemini",
-            model_name="gemini-2.5-flash",
-            is_paid_tier=True,
-            prompt_hash="0" * 64,
-            reserved_cost_usd=Decimal("0.400000"),
-        ),
+    res0 = BudgetReservation(
+        reservation_id=granted[0],
+        workspace_id=ws_id,
+        production_run_id=run_id,
+        provider="gemini",
+        model_name="gemini-2.5-flash",
+        is_paid_tier=True,
+        prompt_hash="0" * 64,
+        reserved_cost_usd=Decimal("0.400000"),
+    )
+    res1 = BudgetReservation(
+        reservation_id=granted[1],
+        workspace_id=ws_id,
+        production_run_id=run_id,
+        provider="gemini",
+        model_name="gemini-2.5-flash",
+        is_paid_tier=True,
+        prompt_hash="1" * 64,
+        reserved_cost_usd=Decimal("0.400000"),
+    )
+
+    # Cross-workspace settlement MUST fail closed
+    with pytest.raises(LookupError):
+        enforcer.settle_success(
+            res0.model_copy(update={"workspace_id": other_ws_id}),
+            usage=LLMUsage(input_tokens=1000, output_tokens=1000, latency_ms=250),
+            profile=PAID_TEST_PROFILE,
+        )
+
+    # Settle res0 ($0.05) twice -> idempotent, never double-bills ProductionRun.total_cost_usd
+    c1 = enforcer.settle_success(
+        res0,
         usage=LLMUsage(input_tokens=1000, output_tokens=1000, latency_ms=250),
         profile=PAID_TEST_PROFILE,
     )
-    enforcer.settle_timeout_unreconciled(
-        BudgetReservation(
-            reservation_id=granted[1],
-            workspace_id=ws_id,
-            production_run_id=run_id,
-            provider="gemini",
-            model_name="gemini-2.5-flash",
-            is_paid_tier=True,
-            prompt_hash="1" * 64,
-            reserved_cost_usd=Decimal("0.400000"),
-        ),
-        latency_ms=30000,
+    c2 = enforcer.settle_success(
+        res0,
+        usage=LLMUsage(input_tokens=9999, output_tokens=9999, latency_ms=250),
+        profile=PAID_TEST_PROFILE,
     )
+    assert c1 == Decimal("0.050000")
+    assert c2 == Decimal("0.050000")
+
+    # Cannot downgrade a SETTLED reservation to zero-cost
+    with pytest.raises(BudgetEnforcementError, match="terminal status 'SETTLED'"):
+        enforcer.settle_zero_cost_failure(res0)
+
+    # Settle res1 as TIMEOUT_UNRECONCILED ($0.40 conservatively added to ProductionRun)
+    t1 = enforcer.settle_timeout_unreconciled(res1, latency_ms=30000)
+    t2 = enforcer.settle_timeout_unreconciled(res1, latency_ms=30000)
+    assert t1 == Decimal("0.400000")
+    assert t2 == Decimal("0.400000")
 
     with session_scope(pg_session_factory) as session:
         run = session.get(ProductionRun, run_id)
         assert run is not None
-        assert run.total_cost_usd == Decimal("0.050000")
+        assert run.total_cost_usd == Decimal("0.450000")
 
-    # Committed spend is now $0.05 + $0.40 (timeout locked) = $0.45 -> one more $0.40 call succeeds ($0.85),
-    # and a subsequent $0.40 call fails ($1.25 > $1.00)
+    # Committed spend is now $0.45 -> one more $0.40 call succeeds ($0.85), next fails ($1.25 > $1.00)
     res_third = enforcer.reserve(
         workspace_id=ws_id,
         production_run_id=run_id,
@@ -173,3 +205,22 @@ def test_postgres_concurrent_budget_reservations_enforce_workspace_and_run_caps(
             estimated_input_tokens=0,
             max_output_tokens=10000,
         )
+
+    # Age res_third to simulate crashed worker leaving orphaned RESERVED hold -> sweeper reconciles
+    with session_scope(pg_session_factory) as session:
+        session.execute(
+            text(
+                "UPDATE model_usage_ledger "
+                "SET created_at = NOW() - interval '20 minutes' "
+                "WHERE id = :rid"
+            ),
+            {"rid": res_third.reservation_id},
+        )
+    assert enforcer.reconcile_stale_reservations(max_age_seconds=600) == 1
+    with session_scope(pg_session_factory) as session:
+        ledger3 = session.get(ModelUsageLedger, res_third.reservation_id)
+        run = session.get(ProductionRun, run_id)
+        assert ledger3 is not None
+        assert ledger3.status == UsageLedgerStatus.TIMEOUT_UNRECONCILED.value
+        assert run is not None
+        assert run.total_cost_usd == Decimal("0.850000")
