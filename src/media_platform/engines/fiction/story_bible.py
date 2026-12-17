@@ -1,0 +1,602 @@
+"""Relational Story Bible repository port with PostgreSQL 16 and zero-DB in-memory backends."""
+
+from __future__ import annotations
+
+import uuid
+from dataclasses import dataclass, field
+from typing import Protocol
+
+from sqlalchemy import select
+from sqlalchemy.orm import Session, sessionmaker
+
+from media_platform.core.errors import ValidationGateError
+from media_platform.db.models.fiction import (
+    CharacterKnowledgeState,
+    CharacterRole,
+    EpistemicState,
+    EpisodeStatus,
+    FactCategory,
+    SeriesStatus,
+    StoryCharacter,
+    StoryEpisode,
+    StoryFact,
+    StorySeries,
+    StoryTimelineEvent,
+)
+from media_platform.db.session import session_scope
+from media_platform.engines.fiction.schemas import (
+    CharacterKnowledgeEntry,
+    CharacterProfile,
+    EpisodeOutline,
+    EpisodeScriptDraft,
+    SeasonArcPlan,
+    StoryBibleSnapshot,
+    StoryFactSpec,
+    TimelineEventSpec,
+)
+
+
+class StoryBibleRepositoryPort(Protocol):
+    """Persistence contract for loading Story Bible snapshots and committing episode mutations."""
+
+    def create_series_from_arc(
+        self,
+        *,
+        workspace_id: uuid.UUID,
+        channel_id: uuid.UUID,
+        arc: SeasonArcPlan,
+    ) -> uuid.UUID:
+        """Persist a new series, its cast, initial facts, epistemic matrix, and outlines."""
+        ...
+
+    def load_snapshot(
+        self,
+        *,
+        workspace_id: uuid.UUID,
+        series_id: uuid.UUID,
+        up_to_episode: int,
+    ) -> StoryBibleSnapshot:
+        """Load immutable Story Bible state valid prior to scripting episode `up_to_episode + 1`."""
+        ...
+
+    def commit_episode_mutations(
+        self,
+        *,
+        workspace_id: uuid.UUID,
+        series_id: uuid.UUID,
+        draft: EpisodeScriptDraft,
+        production_package_sha256: str,
+    ) -> None:
+        """Atomically persist validated script, new facts, knowledge updates, deaths & timeline."""
+        ...
+
+
+@dataclass
+class _InMemorySeriesState:
+    workspace_id: uuid.UUID
+    channel_id: uuid.UUID
+    series_id: uuid.UUID
+    slug: str
+    title: str
+    premise: str
+    tone_guide: str
+    total_planned_episodes: int
+    characters: dict[str, CharacterProfile] = field(default_factory=dict)
+    facts: dict[str, StoryFactSpec] = field(default_factory=dict)
+    knowledge_history: list[CharacterKnowledgeEntry] = field(default_factory=list)
+    outlines: dict[int, EpisodeOutline] = field(default_factory=dict)
+    timeline_events: list[TimelineEventSpec] = field(default_factory=list)
+    episode_packages: dict[int, str] = field(default_factory=dict)
+
+
+class InMemoryStoryBibleRepository:
+    """Zero-DB Story Bible repository for fast unit tests and offline local prototyping."""
+
+    def __init__(self) -> None:
+        self._series: dict[tuple[uuid.UUID, uuid.UUID], _InMemorySeriesState] = {}
+
+    def create_series_from_arc(
+        self,
+        *,
+        workspace_id: uuid.UUID,
+        channel_id: uuid.UUID,
+        arc: SeasonArcPlan,
+    ) -> uuid.UUID:
+        series_id = uuid.uuid4()
+        state = _InMemorySeriesState(
+            workspace_id=workspace_id,
+            channel_id=channel_id,
+            series_id=series_id,
+            slug=arc.series_slug,
+            title=arc.series_title,
+            premise=arc.premise,
+            tone_guide=arc.tone_guide,
+            total_planned_episodes=len(arc.episodes),
+            characters={c.name: c for c in arc.characters},
+            facts={f.fact_key: f for f in arc.initial_facts},
+            knowledge_history=list(arc.initial_knowledge),
+            outlines={ep.episode_number: ep for ep in arc.episodes},
+        )
+        self._series[(workspace_id, series_id)] = state
+        return series_id
+
+    def load_snapshot(
+        self,
+        *,
+        workspace_id: uuid.UUID,
+        series_id: uuid.UUID,
+        up_to_episode: int,
+    ) -> StoryBibleSnapshot:
+        state = self._series.get((workspace_id, series_id))
+        if state is None:
+            msg = f"StorySeries not found: {series_id} in workspace {workspace_id}"
+            raise LookupError(msg)
+
+        visible_facts = {
+            k: f
+            for k, f in state.facts.items()
+            if f.introduced_episode_num <= max(1, up_to_episode + 1)
+        }
+        visible_knowledge = tuple(
+            e for e in state.knowledge_history if e.learned_in_episode_num <= max(0, up_to_episode)
+        )
+        visible_timeline = tuple(
+            ev for ev in state.timeline_events if ev.episode_number <= up_to_episode
+        )
+        return StoryBibleSnapshot(
+            workspace_id=state.workspace_id,
+            channel_id=state.channel_id,
+            series_id=state.series_id,
+            series_slug=state.slug,
+            series_title=state.title,
+            premise=state.premise,
+            tone_guide=state.tone_guide,
+            total_planned_episodes=state.total_planned_episodes,
+            as_of_episode=up_to_episode,
+            characters=dict(state.characters),
+            facts=visible_facts,
+            knowledge_history=visible_knowledge,
+            outlines=dict(state.outlines),
+            timeline_events=visible_timeline,
+        )
+
+    def commit_episode_mutations(
+        self,
+        *,
+        workspace_id: uuid.UUID,
+        series_id: uuid.UUID,
+        draft: EpisodeScriptDraft,
+        production_package_sha256: str,
+    ) -> None:
+        state = self._series.get((workspace_id, series_id))
+        if state is None:
+            msg = f"StorySeries not found: {series_id} in workspace {workspace_id}"
+            raise LookupError(msg)
+
+        for new_fact in draft.new_facts:
+            if new_fact.fact_key in state.facts:
+                msg = f"Duplicate fact_key '{new_fact.fact_key}' already exists in Story Bible."
+                raise ValidationGateError(msg)
+            state.facts[new_fact.fact_key] = new_fact
+
+        for mut in draft.epistemic_mutations:
+            if mut.character_name not in state.characters:
+                msg = f"Unknown character '{mut.character_name}' in epistemic mutation."
+                raise ValidationGateError(msg)
+            if mut.fact_key not in state.facts:
+                msg = f"Unknown fact_key '{mut.fact_key}' in epistemic mutation."
+                raise ValidationGateError(msg)
+            state.knowledge_history.append(
+                CharacterKnowledgeEntry(
+                    character_name=mut.character_name,
+                    fact_key=mut.fact_key,
+                    epistemic_state=mut.new_state,
+                    learned_in_episode_num=draft.episode_number,
+                    source_note=mut.source_note,
+                )
+            )
+
+        for dead_name in draft.character_deaths:
+            existing = state.characters.get(dead_name)
+            if existing is None:
+                msg = f"Unknown character '{dead_name}' in character_deaths."
+                raise ValidationGateError(msg)
+            state.characters[dead_name] = existing.model_copy(
+                update={"is_alive": False, "died_episode_num": draft.episode_number}
+            )
+
+        state.timeline_events.extend(draft.timeline_events)
+        state.episode_packages[draft.episode_number] = production_package_sha256
+
+
+class PostgresStoryBibleRepository:
+    """PostgreSQL 16 ACID Story Bible repository enforcing composite workspace/series FKs."""
+
+    def __init__(self, session_factory: sessionmaker[Session]) -> None:
+        self._session_factory = session_factory
+
+    def create_series_from_arc(
+        self,
+        *,
+        workspace_id: uuid.UUID,
+        channel_id: uuid.UUID,
+        arc: SeasonArcPlan,
+    ) -> uuid.UUID:
+        with session_scope(self._session_factory) as session:
+            series = StorySeries(
+                id=uuid.uuid4(),
+                workspace_id=workspace_id,
+                channel_id=channel_id,
+                slug=arc.series_slug,
+                title=arc.series_title,
+                premise=arc.premise,
+                tone_guide=arc.tone_guide,
+                total_planned_episodes=len(arc.episodes),
+                status=SeriesStatus.ACTIVE.value,
+            )
+            session.add(series)
+            session.flush()
+
+            char_id_by_name: dict[str, uuid.UUID] = {}
+            for c in arc.characters:
+                char_row = StoryCharacter(
+                    id=uuid.uuid4(),
+                    workspace_id=workspace_id,
+                    series_id=series.id,
+                    name=c.name,
+                    role=c.role.value,
+                    voice_id=c.voice_id,
+                    visual_signature=c.visual_signature,
+                    traits_json=dict(c.traits),
+                    is_alive=c.is_alive,
+                    introduced_episode_num=c.introduced_episode_num,
+                    died_episode_num=c.died_episode_num,
+                )
+                session.add(char_row)
+                char_id_by_name[c.name] = char_row.id
+
+            fact_id_by_key: dict[str, uuid.UUID] = {}
+            for f in arc.initial_facts:
+                fact_row = StoryFact(
+                    id=uuid.uuid4(),
+                    workspace_id=workspace_id,
+                    series_id=series.id,
+                    fact_key=f.fact_key,
+                    summary=f.summary,
+                    category=f.category.value,
+                    is_secret=f.is_secret,
+                    introduced_episode_num=f.introduced_episode_num,
+                    revealed_to_audience_episode_num=f.revealed_to_audience_episode_num,
+                )
+                session.add(fact_row)
+                fact_id_by_key[f.fact_key] = fact_row.id
+
+            for ep in arc.episodes:
+                session.add(
+                    StoryEpisode(
+                        id=uuid.uuid4(),
+                        workspace_id=workspace_id,
+                        series_id=series.id,
+                        episode_number=ep.episode_number,
+                        title=ep.title,
+                        synopsis=ep.synopsis,
+                        hook_premise=ep.hook_premise,
+                        cliffhanger_hook=ep.cliffhanger_hook,
+                        status=EpisodeStatus.OUTLINED.value,
+                    )
+                )
+
+            session.flush()
+
+            for entry in arc.initial_knowledge:
+                session.add(
+                    CharacterKnowledgeState(
+                        id=uuid.uuid4(),
+                        workspace_id=workspace_id,
+                        series_id=series.id,
+                        character_id=char_id_by_name[entry.character_name],
+                        fact_id=fact_id_by_key[entry.fact_key],
+                        epistemic_state=entry.epistemic_state.value,
+                        learned_in_episode_num=entry.learned_in_episode_num,
+                        source_note=entry.source_note,
+                    )
+                )
+            session.flush()
+            return series.id
+
+    def load_snapshot(
+        self,
+        *,
+        workspace_id: uuid.UUID,
+        series_id: uuid.UUID,
+        up_to_episode: int,
+    ) -> StoryBibleSnapshot:
+        with session_scope(self._session_factory) as session:
+            series = session.scalar(
+                select(StorySeries).where(
+                    StorySeries.workspace_id == workspace_id,
+                    StorySeries.id == series_id,
+                )
+            )
+            if series is None:
+                msg = f"StorySeries not found: {series_id} in workspace {workspace_id}"
+                raise LookupError(msg)
+
+            char_rows = list(
+                session.scalars(
+                    select(StoryCharacter).where(
+                        StoryCharacter.workspace_id == workspace_id,
+                        StoryCharacter.series_id == series_id,
+                    )
+                )
+            )
+            char_name_by_id: dict[uuid.UUID, str] = {c.id: c.name for c in char_rows}
+            characters: dict[str, CharacterProfile] = {
+                c.name: CharacterProfile(
+                    name=c.name,
+                    role=CharacterRole(c.role),
+                    voice_id=c.voice_id,
+                    visual_signature=c.visual_signature,
+                    traits={str(k): str(v) for k, v in c.traits_json.items()},
+                    is_alive=c.is_alive,
+                    introduced_episode_num=c.introduced_episode_num,
+                    died_episode_num=c.died_episode_num,
+                )
+                for c in char_rows
+            }
+
+            fact_rows = list(
+                session.scalars(
+                    select(StoryFact).where(
+                        StoryFact.workspace_id == workspace_id,
+                        StoryFact.series_id == series_id,
+                        StoryFact.introduced_episode_num <= max(1, up_to_episode + 1),
+                    )
+                )
+            )
+            fact_key_by_id: dict[uuid.UUID, str] = {f.id: f.fact_key for f in fact_rows}
+            facts: dict[str, StoryFactSpec] = {
+                f.fact_key: StoryFactSpec(
+                    fact_key=f.fact_key,
+                    summary=f.summary,
+                    category=FactCategory(f.category),
+                    is_secret=f.is_secret,
+                    introduced_episode_num=f.introduced_episode_num,
+                    revealed_to_audience_episode_num=f.revealed_to_audience_episode_num,
+                )
+                for f in fact_rows
+            }
+
+            ks_rows = list(
+                session.scalars(
+                    select(CharacterKnowledgeState)
+                    .where(
+                        CharacterKnowledgeState.workspace_id == workspace_id,
+                        CharacterKnowledgeState.series_id == series_id,
+                        CharacterKnowledgeState.learned_in_episode_num <= max(0, up_to_episode),
+                    )
+                    .order_by(CharacterKnowledgeState.learned_in_episode_num.asc())
+                )
+            )
+            knowledge_history = tuple(
+                CharacterKnowledgeEntry(
+                    character_name=char_name_by_id[row.character_id],
+                    fact_key=fact_key_by_id[row.fact_id],
+                    epistemic_state=EpistemicState(row.epistemic_state),
+                    learned_in_episode_num=row.learned_in_episode_num,
+                    source_note=row.source_note,
+                )
+                for row in ks_rows
+                if row.character_id in char_name_by_id and row.fact_id in fact_key_by_id
+            )
+
+            ep_rows = list(
+                session.scalars(
+                    select(StoryEpisode)
+                    .where(
+                        StoryEpisode.workspace_id == workspace_id,
+                        StoryEpisode.series_id == series_id,
+                    )
+                    .order_by(StoryEpisode.episode_number.asc())
+                )
+            )
+            default_cast = tuple(sorted(characters.keys())[:3]) or ("Protagonist",)
+            outlines: dict[int, EpisodeOutline] = {
+                ep.episode_number: EpisodeOutline(
+                    episode_number=ep.episode_number,
+                    title=ep.title,
+                    synopsis=ep.synopsis,
+                    hook_premise=ep.hook_premise,
+                    cliffhanger_hook=ep.cliffhanger_hook or "Unresolved suspense cliffhanger.",
+                    featured_characters=default_cast,
+                )
+                for ep in ep_rows
+            }
+
+            tl_rows = list(
+                session.scalars(
+                    select(StoryTimelineEvent)
+                    .where(
+                        StoryTimelineEvent.workspace_id == workspace_id,
+                        StoryTimelineEvent.series_id == series_id,
+                        StoryTimelineEvent.episode_number <= up_to_episode,
+                    )
+                    .order_by(
+                        StoryTimelineEvent.episode_number.asc(),
+                        StoryTimelineEvent.sequence_order.asc(),
+                    )
+                )
+            )
+            timeline_events = tuple(
+                TimelineEventSpec(
+                    episode_number=ev.episode_number,
+                    sequence_order=ev.sequence_order,
+                    in_world_timestamp=ev.in_world_timestamp,
+                    location=ev.location,
+                    description=ev.description,
+                    involved_characters=tuple(str(n) for n in ev.involved_character_names),
+                )
+                for ev in tl_rows
+            )
+
+            return StoryBibleSnapshot(
+                workspace_id=series.workspace_id,
+                channel_id=series.channel_id,
+                series_id=series.id,
+                series_slug=series.slug,
+                series_title=series.title,
+                premise=series.premise,
+                tone_guide=series.tone_guide,
+                total_planned_episodes=series.total_planned_episodes,
+                as_of_episode=up_to_episode,
+                characters=characters,
+                facts=facts,
+                knowledge_history=knowledge_history,
+                outlines=outlines,
+                timeline_events=timeline_events,
+            )
+
+    def commit_episode_mutations(
+        self,
+        *,
+        workspace_id: uuid.UUID,
+        series_id: uuid.UUID,
+        draft: EpisodeScriptDraft,
+        production_package_sha256: str,
+    ) -> None:
+        with session_scope(self._session_factory) as session:
+            series = session.scalar(
+                select(StorySeries)
+                .where(StorySeries.workspace_id == workspace_id, StorySeries.id == series_id)
+                .with_for_update()
+            )
+            if series is None:
+                msg = f"StorySeries not found: {series_id}"
+                raise LookupError(msg)
+
+            chars = {
+                c.name: c
+                for c in session.scalars(
+                    select(StoryCharacter).where(
+                        StoryCharacter.workspace_id == workspace_id,
+                        StoryCharacter.series_id == series_id,
+                    )
+                )
+            }
+            facts = {
+                f.fact_key: f
+                for f in session.scalars(
+                    select(StoryFact).where(
+                        StoryFact.workspace_id == workspace_id,
+                        StoryFact.series_id == series_id,
+                    )
+                )
+            }
+
+            for new_fact in draft.new_facts:
+                if new_fact.fact_key in facts:
+                    msg = f"Duplicate fact_key '{new_fact.fact_key}' already exists."
+                    raise ValidationGateError(msg)
+                row = StoryFact(
+                    id=uuid.uuid4(),
+                    workspace_id=workspace_id,
+                    series_id=series_id,
+                    fact_key=new_fact.fact_key,
+                    summary=new_fact.summary,
+                    category=new_fact.category.value,
+                    is_secret=new_fact.is_secret,
+                    introduced_episode_num=draft.episode_number,
+                    revealed_to_audience_episode_num=new_fact.revealed_to_audience_episode_num,
+                )
+                session.add(row)
+                facts[new_fact.fact_key] = row
+            session.flush()
+
+            for mut in draft.epistemic_mutations:
+                char_row = chars.get(mut.character_name)
+                fact_row = facts.get(mut.fact_key)
+                if char_row is None or fact_row is None:
+                    msg = (
+                        f"Epistemic mutation references missing entity "
+                        f"({mut.character_name}, {mut.fact_key})."
+                    )
+                    raise ValidationGateError(msg)
+                existing_ks = session.scalar(
+                    select(CharacterKnowledgeState).where(
+                        CharacterKnowledgeState.workspace_id == workspace_id,
+                        CharacterKnowledgeState.series_id == series_id,
+                        CharacterKnowledgeState.character_id == char_row.id,
+                        CharacterKnowledgeState.fact_id == fact_row.id,
+                        CharacterKnowledgeState.learned_in_episode_num == draft.episode_number,
+                    )
+                )
+                if existing_ks is not None:
+                    existing_ks.epistemic_state = mut.new_state.value
+                    existing_ks.source_note = mut.source_note
+                else:
+                    session.add(
+                        CharacterKnowledgeState(
+                            id=uuid.uuid4(),
+                            workspace_id=workspace_id,
+                            series_id=series_id,
+                            character_id=char_row.id,
+                            fact_id=fact_row.id,
+                            epistemic_state=mut.new_state.value,
+                            learned_in_episode_num=draft.episode_number,
+                            source_note=mut.source_note,
+                        )
+                    )
+
+            for dead_name in draft.character_deaths:
+                char_row = chars.get(dead_name)
+                if char_row is None:
+                    msg = f"Unknown character '{dead_name}' in character_deaths."
+                    raise ValidationGateError(msg)
+                char_row.is_alive = False
+                char_row.died_episode_num = draft.episode_number
+
+            for ev in draft.timeline_events:
+                session.add(
+                    StoryTimelineEvent(
+                        id=uuid.uuid4(),
+                        workspace_id=workspace_id,
+                        series_id=series_id,
+                        episode_number=draft.episode_number,
+                        sequence_order=ev.sequence_order,
+                        in_world_timestamp=ev.in_world_timestamp,
+                        location=ev.location,
+                        description=ev.description,
+                        involved_character_names=list(ev.involved_characters),
+                    )
+                )
+
+            episode_row = session.scalar(
+                select(StoryEpisode)
+                .where(
+                    StoryEpisode.workspace_id == workspace_id,
+                    StoryEpisode.series_id == series_id,
+                    StoryEpisode.episode_number == draft.episode_number,
+                )
+                .with_for_update()
+            )
+            if episode_row is None:
+                episode_row = StoryEpisode(
+                    id=uuid.uuid4(),
+                    workspace_id=workspace_id,
+                    series_id=series_id,
+                    episode_number=draft.episode_number,
+                    title=draft.title,
+                    synopsis=draft.hook_line,
+                    hook_premise=draft.hook_line,
+                    cliffhanger_hook=draft.beats[-1].narration_text,
+                    status=EpisodeStatus.VALIDATED.value,
+                    script_json=draft.model_dump(mode="json"),
+                    production_package_sha256=production_package_sha256,
+                )
+                session.add(episode_row)
+            else:
+                episode_row.title = draft.title
+                episode_row.status = EpisodeStatus.VALIDATED.value
+                episode_row.script_json = draft.model_dump(mode="json")
+                episode_row.production_package_sha256 = production_package_sha256
+            session.flush()
