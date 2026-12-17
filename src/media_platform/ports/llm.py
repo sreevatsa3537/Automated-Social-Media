@@ -38,19 +38,18 @@ class ModelProfile(BaseModel):
 
     @model_validator(mode="after")
     def _validate_free_tier_zero_cost(self) -> ModelProfile:
-        if not self.is_paid_tier:
-            if (
-                self.input_cost_per_1m_usd is not None
-                and self.input_cost_per_1m_usd > Decimal("0")
-            ) or (
-                self.output_cost_per_1m_usd is not None
-                and self.output_cost_per_1m_usd > Decimal("0")
-            ):
-                msg = (
-                    f"Free-tier profile '{self.profile_name}' cannot specify non-zero pricing; "
-                    "set is_paid_tier=True."
-                )
-                raise ValueError(msg)
+        if not self.is_paid_tier and ((
+            self.input_cost_per_1m_usd is not None
+            and self.input_cost_per_1m_usd > Decimal("0")
+        ) or (
+            self.output_cost_per_1m_usd is not None
+            and self.output_cost_per_1m_usd > Decimal("0")
+        )):
+            msg = (
+                f"Free-tier profile '{self.profile_name}' cannot specify non-zero pricing; "
+                "set is_paid_tier=True."
+            )
+            raise ValueError(msg)
         return self
 
     def estimate_cost_usd(self, *, input_tokens: int, output_tokens: int) -> Decimal:

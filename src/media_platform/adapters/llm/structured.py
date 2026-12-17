@@ -134,7 +134,7 @@ class StructuredLLMService:
                 estimated_input_tokens=est_in,
                 max_output_tokens=req.effective_max_output_tokens,
             )
-            attempts += 1
+            attempts = attempt_idx + 1
 
             try:
                 resp = provider.generate(req)

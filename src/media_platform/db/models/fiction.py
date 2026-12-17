@@ -51,7 +51,7 @@ class CharacterRole(StrEnum):
 
 
 class FactCategory(StrEnum):
-    SECRET = "SECRET"
+    SECRET = "SECRET"  # noqa: S105
     CLUE = "CLUE"
     EVENT = "EVENT"
     RULE = "RULE"
