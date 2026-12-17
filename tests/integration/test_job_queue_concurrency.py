@@ -45,8 +45,12 @@ def _seed_workspace_and_workers(
 
     with session_scope(factory) as session:
         session.add(Workspace(id=ws_id, slug=f"ws-{ws_id.hex[:8]}", name="Test WS"))
+        session.flush()
         session.add(Channel(id=ch_id, workspace_id=ws_id, slug="thriller", name="Thriller"))
-        session.add(ProductionRun(id=run_id, workspace_id=ws_id, channel_id=ch_id, engine_type="FICTION"))
+        session.flush()
+        session.add(
+            ProductionRun(id=run_id, workspace_id=ws_id, channel_id=ch_id, engine_type="FICTION")
+        )
         for idx, wid in enumerate(worker_ids):
             session.add(
                 Worker(

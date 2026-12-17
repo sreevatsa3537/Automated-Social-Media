@@ -46,9 +46,13 @@ def test_alembic_schema_has_no_structural_drift_from_orm(pg_engine: Engine) -> N
     structural_diffs = [
         d
         for d in diffs
-        if not (isinstance(d, tuple) and d[0] in {"add_index", "remove_index"} and "idx_jobs_" in str(d))
+        if not (
+            isinstance(d, tuple) and d[0] in {"add_index", "remove_index"} and "idx_jobs_" in str(d)
+        )
     ]
-    assert structural_diffs == [], f"Schema drift detected between Migration 001 and ORM: {structural_diffs}"
+    assert structural_diffs == [], (
+        f"Schema drift detected between migrations and ORM: {structural_diffs}"
+    )
 
 
 def test_composite_fks_block_cross_workspace_and_cross_run_references(
@@ -64,10 +68,25 @@ def test_composite_fks_block_cross_workspace_and_cross_run_references(
             [
                 Workspace(id=ws1, slug="ws-one", name="WS One"),
                 Workspace(id=ws2, slug="ws-two", name="WS Two"),
+            ]
+        )
+        session.flush()
+        session.add_all(
+            [
                 Channel(id=ch1, workspace_id=ws1, slug="ch-one", name="Ch One"),
                 Channel(id=ch2, workspace_id=ws2, slug="ch-two", name="Ch Two"),
+            ]
+        )
+        session.flush()
+        session.add_all(
+            [
                 ProductionRun(id=run1, workspace_id=ws1, channel_id=ch1, engine_type="FICTION"),
                 ProductionRun(id=run2, workspace_id=ws1, channel_id=ch1, engine_type="FICTION"),
+            ]
+        )
+        session.flush()
+        session.add_all(
+            [
                 Artifact(
                     id=art1,
                     workspace_id=ws1,
