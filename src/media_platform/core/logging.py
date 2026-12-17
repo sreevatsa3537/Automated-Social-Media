@@ -40,6 +40,7 @@ NON_SENSITIVE_KEYS = frozenset(
 
 _URL_CREDENTIALS_RE = re.compile(r"([a-zA-Z][a-zA-Z0-9+.-]*://[^:/@\s]+:)([^@\s]+)(@)")
 _BEARER_RE = re.compile(r"(?i)(Bearer\s+)([A-Za-z0-9._~+/=-]+)")
+_HEADER_SECRET_RE = re.compile(r"(?i)((?:x-goog-api-key|x-api-key)\s*[:=]\s*)([^\s,'\";\]]+)")
 _QUERY_SECRET_RE = re.compile(
     r"(?i)((?:X-Amz-Signature|X-Amz-Security-Token|X-Amz-Credential|"
     r"access_token|refresh_token|client_secret|api_key|token|sig|key)=)([^&\s'\"]+)"
@@ -49,12 +50,14 @@ _KNOWN_API_KEY_RE = re.compile(
 )
 
 REDACTED = "***REDACTED***"
+_CYCLE_SENTINEL = "<circular-reference>"
 
 
 def redact_text(text: str) -> str:
-    """Scrub URL passwords, Bearer tokens, presigned signatures, and common API/OAuth tokens."""
+    """Scrub URL passwords, Bearer/API headers, presigned signatures, and common API/OAuth tokens."""
     scrubbed = _URL_CREDENTIALS_RE.sub(rf"\1{REDACTED}\3", text)
     scrubbed = _BEARER_RE.sub(rf"\1{REDACTED}", scrubbed)
+    scrubbed = _HEADER_SECRET_RE.sub(rf"\1{REDACTED}", scrubbed)
     scrubbed = _QUERY_SECRET_RE.sub(rf"\1{REDACTED}", scrubbed)
     return _KNOWN_API_KEY_RE.sub(REDACTED, scrubbed)
 
@@ -66,31 +69,54 @@ def _is_sensitive_key(key: str) -> bool:
     return any(tok in lowered for tok in SENSITIVE_KEY_TOKENS)
 
 
-def _redact_exception(exc: BaseException) -> str:
+def _redact_exception(exc: BaseException, seen: set[int] | None = None) -> str:
+    visited = set() if seen is None else seen
+    exc_id = id(exc)
+    if exc_id in visited:
+        return _CYCLE_SENTINEL
+    visited.add(exc_id)
     summary = f"{type(exc).__name__}: {redact_text(str(exc))}"
     if exc.__cause__ is not None:
-        summary = f"{summary} (caused by {_redact_exception(exc.__cause__)})"
+        summary = f"{summary} (caused by {_redact_exception(exc.__cause__, visited)})"
     return summary
 
 
-def _redact_value(value: Any) -> Any:
+def _redact_value(value: Any, seen: set[int] | None = None) -> Any:
     if isinstance(value, SecretStr):
         return REDACTED
     if isinstance(value, str):
         return redact_text(value)
-    if isinstance(value, BaseException):
-        return _redact_exception(value)
-    if isinstance(value, dict):
-        return {
-            k: REDACTED if isinstance(k, str) and _is_sensitive_key(k) else _redact_value(v)
-            for k, v in value.items()
-        }
-    if isinstance(value, list):
-        return [_redact_value(item) for item in value]
-    if isinstance(value, tuple):
-        return tuple(_redact_value(item) for item in value)
     if isinstance(value, (int, float, bool)) or value is None:
         return value
+    if isinstance(value, BaseException):
+        return _redact_exception(value)
+
+    visited = set() if seen is None else seen
+    if isinstance(value, (dict, list, tuple, set, frozenset)):
+        obj_id = id(value)
+        if obj_id in visited:
+            return _CYCLE_SENTINEL
+        visited.add(obj_id)
+        try:
+            if isinstance(value, dict):
+                return {
+                    k: (
+                        REDACTED
+                        if isinstance(k, str) and _is_sensitive_key(k)
+                        else _redact_value(v, visited)
+                    )
+                    for k, v in value.items()
+                }
+            if isinstance(value, list):
+                return [_redact_value(item, visited) for item in value]
+            if isinstance(value, tuple):
+                return tuple(_redact_value(item, visited) for item in value)
+            if isinstance(value, frozenset):
+                return frozenset(_redact_value(item, visited) for item in value)
+            return {_redact_value(item, visited) for item in value}
+        finally:
+            visited.discard(obj_id)
+
     return redact_text(str(value))
 
 
