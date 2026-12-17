@@ -145,7 +145,6 @@ def test_zero_budget_and_per_job_cap_block_paid_calls() -> None:
 
 def test_concurrent_reservations_never_exceed_daily_cap() -> None:
     ws_id = uuid.uuid4()
-    # Each reservation reserves exactly $0.40 (10,000 output tokens @ $40/1M); cap is $1.00 -> max 2 succeed
     enforcer = InMemoryBudgetPolicyEnforcer(
         allow_paid_inference=True,
         daily_budget_usd=Decimal("1.000000"),
@@ -182,7 +181,6 @@ def test_timeout_keeps_conservative_hold_while_zero_cost_failure_releases_budget
         per_job_max_cost_usd=Decimal("0.500000"),
     )
 
-    # First call fails cleanly (zero cost) -> budget released
     res1 = enforcer.reserve(
         workspace_id=ws_id,
         production_run_id=None,
@@ -194,7 +192,6 @@ def test_timeout_keeps_conservative_hold_while_zero_cost_failure_releases_budget
     enforcer.settle_zero_cost_failure(res1, latency_ms=120)
     assert enforcer.total_committed_usd(ws_id) == Decimal("0.000000")
 
-    # Second call times out ambiguously -> $0.40 stays conservatively locked
     res2 = enforcer.reserve(
         workspace_id=ws_id,
         production_run_id=None,
@@ -207,7 +204,6 @@ def test_timeout_keeps_conservative_hold_while_zero_cost_failure_releases_budget
     assert locked == Decimal("0.400000")
     assert enforcer.total_committed_usd(ws_id) == Decimal("0.400000")
 
-    # Third $0.40 call must now be blocked ($0.40 + $0.40 > $0.50)
     with pytest.raises(BudgetEnforcementError, match="Daily budget cap exceeded"):
         enforcer.reserve(
             workspace_id=ws_id,
@@ -218,7 +214,6 @@ def test_timeout_keeps_conservative_hold_while_zero_cost_failure_releases_budget
             max_output_tokens=10000,
         )
 
-    # Small $0.05 call still fits and settles to actual usage
     res4 = enforcer.reserve(
         workspace_id=ws_id,
         production_run_id=None,
@@ -234,3 +229,52 @@ def test_timeout_keeps_conservative_hold_while_zero_cost_failure_releases_budget
     )
     assert settled == Decimal("0.015000")
     assert enforcer.total_committed_usd(ws_id) == Decimal("0.415000")
+
+
+def test_settlement_is_idempotent_blocks_downgrades_and_enforces_workspace_scope() -> None:
+    ws1, ws2 = uuid.uuid4(), uuid.uuid4()
+    run_id = uuid.uuid4()
+    enforcer = InMemoryBudgetPolicyEnforcer(
+        allow_paid_inference=True,
+        daily_budget_usd=Decimal("1.000000"),
+        per_job_max_cost_usd=Decimal("1.000000"),
+    )
+
+    res = enforcer.reserve(
+        workspace_id=ws1,
+        production_run_id=run_id,
+        profile=PAID_PROFILE,
+        prompt_hash="a" * 64,
+        estimated_input_tokens=0,
+        max_output_tokens=1000,
+    )
+
+    # Cross-workspace or wrong-run settlement fails closed
+    wrong_ws = res.model_copy(update={"workspace_id": ws2})
+    with pytest.raises(LookupError):
+        enforcer.settle_success(
+            wrong_ws,
+            usage=LLMUsage(input_tokens=100, output_tokens=100, latency_ms=10),
+            profile=PAID_PROFILE,
+        )
+
+    # Settle success once, then repeat -> idempotent, returns original settled cost
+    first_cost = enforcer.settle_success(
+        res,
+        usage=LLMUsage(input_tokens=500, output_tokens=250, latency_ms=10),
+        profile=PAID_PROFILE,
+    )
+    repeat_cost = enforcer.settle_success(
+        res,
+        usage=LLMUsage(input_tokens=9999, output_tokens=9999, latency_ms=10),
+        profile=PAID_PROFILE,
+    )
+    assert first_cost == Decimal("0.015000")
+    assert repeat_cost == first_cost
+    assert enforcer.total_committed_usd(ws1) == first_cost
+
+    # Attempting to wipe a SETTLED reservation to zero-cost or timeout MUST fail closed
+    with pytest.raises(BudgetEnforcementError, match="terminal status 'SETTLED'"):
+        enforcer.settle_zero_cost_failure(res)
+    with pytest.raises(BudgetEnforcementError, match="terminal status 'SETTLED'"):
+        enforcer.settle_timeout_unreconciled(res)
