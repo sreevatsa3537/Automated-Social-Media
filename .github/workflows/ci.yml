@@ -1,4 +1,4 @@
-# Copy this file to `.github/workflows/ci.yml` from a local Git checkout with `workflow` scope.
+# Canonical GitHub Actions CI workflow (synced with `.github/workflows/ci.yml`).
 name: CI
 
 on:
@@ -6,6 +6,9 @@ on:
     branches: ["main"]
   pull_request:
     branches: ["main"]
+
+permissions:
+  contents: read
 
 concurrency:
   group: ci-${{ github.ref }}
@@ -25,13 +28,10 @@ jobs:
           python-version: "3.12"
           enable-cache: true
 
-      - name: Sync dependencies
+      - name: Require committed lockfile & sync frozen dependencies
         run: |
-          if [ -f uv.lock ]; then
-            uv sync --frozen --dev
-          else
-            uv sync --dev
-          fi
+          test -f uv.lock || { echo "ERROR: uv.lock is required for reproducible CI builds."; exit 1; }
+          uv sync --frozen --dev
 
       - name: Ruff lint & Bandit security rules
         run: uv run ruff check src tests scripts
@@ -40,10 +40,10 @@ jobs:
         run: uv run mypy src
 
       - name: Unit & security tests
-        run: uv run pytest tests/unit tests/security
+        run: uv run pytest tests/unit tests/security -v -rs
 
   integration-postgres-minio:
-    name: Integration Tests (PostgreSQL 16 + MinIO + Alembic)
+    name: Integration Tests (PostgreSQL 16 + S3/Silo + Alembic)
     runs-on: ubuntu-latest
     env:
       DATABASE_URL: postgresql+psycopg://media_user:change_me_local_dev_only@127.0.0.1:5432/media_platform
@@ -65,15 +65,12 @@ jobs:
           python-version: "3.12"
           enable-cache: true
 
-      - name: Sync dependencies
+      - name: Require committed lockfile & sync frozen dependencies
         run: |
-          if [ -f uv.lock ]; then
-            uv sync --frozen --dev
-          else
-            uv sync --dev
-          fi
+          test -f uv.lock || { echo "ERROR: uv.lock is required for reproducible CI builds."; exit 1; }
+          uv sync --frozen --dev
 
-      - name: Start Docker Compose Data Plane (PostgreSQL 16 + MinIO)
+      - name: Start Docker Compose Data Plane (PostgreSQL 16 + S3/Silo)
         run: |
           docker compose --env-file .env.example -f docker/docker-compose.infra.yml up -d --wait
           docker compose --env-file .env.example -f docker/docker-compose.infra.yml ps
@@ -84,12 +81,14 @@ jobs:
           uv run alembic downgrade base
           uv run alembic upgrade head
 
-      - name: Run PostgreSQL & MinIO integration tests
-        run: uv run pytest tests/integration
+      - name: Run PostgreSQL & S3/Silo integration tests (fail if any test skips)
+        run: |
+          uv run pytest tests/integration -v -rs --junitxml=integration-results.xml
+          uv run python -c "import xml.etree.ElementTree as ET, sys; root = ET.parse('integration-results.xml').getroot(); skips = sum(int(ts.attrib.get('skipped', 0)) for ts in root.iter('testsuite')); tests = sum(int(ts.attrib.get('tests', 0)) for ts in root.iter('testsuite')); print(f'Integration summary: {tests} tests, {skips} skipped'); sys.exit(1 if skips > 0 or tests == 0 else 0)"
 
       - name: Dump compose logs on failure
         if: failure()
-        run: docker compose --env-file .env.example -f docker/docker-compose.infra.yml logs
+        run: docker compose --env-file .env.example -f docker/docker-compose.infra.yml logs --tail=200
 
       - name: Teardown Docker Compose Data Plane
         if: always()
