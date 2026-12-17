@@ -1,4 +1,4 @@
-"""LLM provider, pricing profile, and budget enforcement port contracts."""
+"""LLM provider, pricing profile, structured generator, and budget enforcement ports."""
 
 from __future__ import annotations
 
@@ -9,14 +9,12 @@ import uuid
 from dataclasses import dataclass
 from decimal import ROUND_CEILING, Decimal
 from pathlib import Path
-from typing import Any, Generic, Protocol, TypeVar
+from typing import Any, Protocol
 
 import yaml
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from media_platform.core.errors import BudgetEnforcementError
-
-ModelT = TypeVar("ModelT", bound=BaseModel)
 
 _ONE_MILLION = Decimal("1000000")
 _MICRO_USD = Decimal("0.000001")
@@ -56,7 +54,7 @@ class ModelProfile(BaseModel):
         return self
 
     def estimate_cost_usd(self, *, input_tokens: int, output_tokens: int) -> Decimal:
-        """Compute conservative USD cost (ceiling-rounded to micro-USD); fail closed on unknown pricing."""
+        """Compute conservative USD cost (ceiling micro-USD); fail closed on unknown pricing."""
         if input_tokens < 0 or output_tokens < 0:
             msg = "Token counts must be non-negative."
             raise ValueError(msg)
@@ -148,7 +146,11 @@ class LLMRequest(BaseModel):
 
     @property
     def effective_max_output_tokens(self) -> int:
-        return self.profile.max_output_tokens if self.max_output_tokens is None else self.max_output_tokens
+        return (
+            self.profile.max_output_tokens
+            if self.max_output_tokens is None
+            else self.max_output_tokens
+        )
 
     def prompt_hash(self) -> str:
         canonical = json.dumps(
@@ -205,7 +207,7 @@ class BudgetReservation(BaseModel):
 
 
 @dataclass(frozen=True)
-class StructuredGenerationResult(Generic[ModelT]):
+class StructuredGenerationResult[ModelT: BaseModel]:
     """Validated Pydantic model output with full accounting and repair telemetry."""
 
     parsed: ModelT
@@ -229,6 +231,27 @@ class LLMProviderPort(Protocol):
 
     def generate(self, request: LLMRequest) -> LLMResponse:
         """Execute a single completion request with strict timeouts and typed errors."""
+        ...
+
+
+class StructuredLLMGeneratorPort(Protocol):
+    """High-level budget-gated structured generation contract for Content Plane engines."""
+
+    def generate_structured[ModelT: BaseModel](
+        self,
+        *,
+        workspace_id: uuid.UUID,
+        production_run_id: uuid.UUID | None,
+        profile_name: str,
+        response_model: type[ModelT],
+        system_prompt: str,
+        user_prompt: str,
+        max_repair_attempts: int = 2,
+        use_cache: bool = True,
+        temperature: float | None = None,
+        max_output_tokens: int | None = None,
+    ) -> StructuredGenerationResult[ModelT]:
+        """Generate and validate a Pydantic model under budget guardrails."""
         ...
 
 
