@@ -87,6 +87,12 @@ class TaskQueuePort(Protocol):
         base_backoff_seconds: int = 15,
     ) -> str: ...
 
-    def cancel_job(self, *, workspace_id: uuid.UUID, job_id: uuid.UUID) -> bool: ...
+    def cancel_job(
+        self,
+        *,
+        workspace_id: uuid.UUID,
+        job_id: uuid.UUID,
+        reason: str = "Cancelled by operator",
+    ) -> bool: ...
 
     def reclaim_expired_leases(self) -> int: ...

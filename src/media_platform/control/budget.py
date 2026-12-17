@@ -5,7 +5,10 @@ Guarantees enforced before any network socket opens:
 2. Paid models with unknown pricing fail closed (`BudgetEnforcementError`).
 3. Concurrent workers for the same workspace are serialized via `SELECT ... FROM workspaces FOR UPDATE`.
 4. Effective caps are strictly `min(env_cap, workspace_cap)`.
-5. Ambiguous provider timeouts remain conservatively locked (`TIMEOUT_UNRECONCILED`) against caps.
+5. Settlement obeys a strict idempotent state machine scoped to (reservation_id, workspace_id, run_id);
+   terminal rows can never be downgraded or double-billed to `production_runs.total_cost_usd`.
+6. Ambiguous provider timeouts and stale orphaned reservations lock worst-case cost conservatively
+   (`TIMEOUT_UNRECONCILED`) against caps and run totals.
 """
 
 from __future__ import annotations
@@ -13,6 +16,7 @@ from __future__ import annotations
 import threading
 import uuid
 from dataclasses import dataclass
+from datetime import datetime, timedelta
 from decimal import Decimal
 
 from sqlalchemy import case, func, select
@@ -100,6 +104,48 @@ class BudgetPolicyEnforcer:
             output_tokens=out_tokens,
         )
 
+    def _load_reservation_for_update(
+        self,
+        session: Session,
+        reservation: BudgetReservation,
+    ) -> ModelUsageLedger:
+        ledger = session.scalar(
+            select(ModelUsageLedger)
+            .where(
+                ModelUsageLedger.id == reservation.reservation_id,
+                ModelUsageLedger.workspace_id == reservation.workspace_id,
+            )
+            .with_for_update()
+        )
+        if ledger is None or ledger.production_run_id != reservation.production_run_id:
+            msg = (
+                f"Budget reservation not found for workspace/run scope: "
+                f"{reservation.reservation_id}"
+            )
+            raise LookupError(msg)
+        return ledger
+
+    def _increment_run_cost(
+        self,
+        session: Session,
+        *,
+        workspace_id: uuid.UUID,
+        production_run_id: uuid.UUID | None,
+        delta_usd: Decimal,
+    ) -> None:
+        if production_run_id is None or delta_usd <= _ZERO_USD:
+            return
+        run = session.scalar(
+            select(ProductionRun)
+            .where(
+                ProductionRun.workspace_id == workspace_id,
+                ProductionRun.id == production_run_id,
+            )
+            .with_for_update()
+        )
+        if run is not None:
+            run.total_cost_usd = Decimal(str(run.total_cost_usd)) + delta_usd
+
     def reserve_in_session(
         self,
         session: Session,
@@ -134,7 +180,8 @@ class BudgetPolicyEnforcer:
 
             if effective_daily_cap <= _ZERO_USD:
                 msg = (
-                    f"Paid inference blocked: effective daily budget is $0.00 for workspace {workspace_id}."
+                    f"Paid inference blocked: effective daily budget is $0.00 "
+                    f"for workspace {workspace_id}."
                 )
                 raise BudgetEnforcementError(msg, context={"workspace_id": str(workspace_id)})
 
@@ -274,31 +321,33 @@ class BudgetPolicyEnforcer:
             output_tokens=usage.output_tokens,
         )
         with session_scope(self._session_factory) as session:
-            ledger = session.scalar(
-                select(ModelUsageLedger)
-                .where(ModelUsageLedger.id == reservation.reservation_id)
-                .with_for_update()
-            )
-            if ledger is None:
-                msg = f"Budget reservation not found: {reservation.reservation_id}"
-                raise LookupError(msg)
+            ledger = self._load_reservation_for_update(session, reservation)
+            if ledger.status == UsageLedgerStatus.SETTLED.value:
+                return Decimal(str(ledger.cost_usd))
+            if ledger.status != UsageLedgerStatus.RESERVED.value:
+                msg = (
+                    f"Cannot settle reservation {reservation.reservation_id} as SETTLED "
+                    f"from terminal status '{ledger.status}'."
+                )
+                raise BudgetEnforcementError(
+                    msg,
+                    context={
+                        "reservation_id": str(reservation.reservation_id),
+                        "status": ledger.status,
+                    },
+                )
+
             ledger.input_tokens = usage.input_tokens
             ledger.output_tokens = usage.output_tokens
             ledger.latency_ms = usage.latency_ms
             ledger.cost_usd = actual_cost
             ledger.status = UsageLedgerStatus.SETTLED.value
-
-            if reservation.production_run_id is not None and actual_cost > _ZERO_USD:
-                run = session.scalar(
-                    select(ProductionRun)
-                    .where(
-                        ProductionRun.workspace_id == reservation.workspace_id,
-                        ProductionRun.id == reservation.production_run_id,
-                    )
-                    .with_for_update()
-                )
-                if run is not None:
-                    run.total_cost_usd = Decimal(str(run.total_cost_usd)) + actual_cost
+            self._increment_run_cost(
+                session,
+                workspace_id=reservation.workspace_id,
+                production_run_id=reservation.production_run_id,
+                delta_usd=actual_cost,
+            )
         return actual_cost
 
     def settle_zero_cost_failure(
@@ -308,13 +357,21 @@ class BudgetPolicyEnforcer:
         latency_ms: int = 0,
     ) -> None:
         with session_scope(self._session_factory) as session:
-            ledger = session.scalar(
-                select(ModelUsageLedger)
-                .where(ModelUsageLedger.id == reservation.reservation_id)
-                .with_for_update()
-            )
-            if ledger is None:
+            ledger = self._load_reservation_for_update(session, reservation)
+            if ledger.status == UsageLedgerStatus.FAILED_ZERO_COST.value:
                 return
+            if ledger.status != UsageLedgerStatus.RESERVED.value:
+                msg = (
+                    f"Cannot release reservation {reservation.reservation_id} as FAILED_ZERO_COST "
+                    f"from terminal status '{ledger.status}'."
+                )
+                raise BudgetEnforcementError(
+                    msg,
+                    context={
+                        "reservation_id": str(reservation.reservation_id),
+                        "status": ledger.status,
+                    },
+                )
             ledger.latency_ms = max(0, latency_ms)
             ledger.cost_usd = _ZERO_USD
             ledger.status = UsageLedgerStatus.FAILED_ZERO_COST.value
@@ -326,18 +383,66 @@ class BudgetPolicyEnforcer:
         latency_ms: int = 0,
     ) -> Decimal:
         with session_scope(self._session_factory) as session:
-            ledger = session.scalar(
-                select(ModelUsageLedger)
-                .where(ModelUsageLedger.id == reservation.reservation_id)
-                .with_for_update()
-            )
-            if ledger is None:
-                msg = f"Budget reservation not found: {reservation.reservation_id}"
-                raise LookupError(msg)
+            ledger = self._load_reservation_for_update(session, reservation)
+            if ledger.status == UsageLedgerStatus.TIMEOUT_UNRECONCILED.value:
+                return Decimal(str(ledger.cost_usd))
+            if ledger.status != UsageLedgerStatus.RESERVED.value:
+                msg = (
+                    f"Cannot mark reservation {reservation.reservation_id} as TIMEOUT_UNRECONCILED "
+                    f"from terminal status '{ledger.status}'."
+                )
+                raise BudgetEnforcementError(
+                    msg,
+                    context={
+                        "reservation_id": str(reservation.reservation_id),
+                        "status": ledger.status,
+                    },
+                )
+            locked_cost = Decimal(str(ledger.reserved_cost_usd))
             ledger.latency_ms = max(0, latency_ms)
-            ledger.cost_usd = reservation.reserved_cost_usd
+            ledger.cost_usd = locked_cost
             ledger.status = UsageLedgerStatus.TIMEOUT_UNRECONCILED.value
-        return reservation.reserved_cost_usd
+            self._increment_run_cost(
+                session,
+                workspace_id=reservation.workspace_id,
+                production_run_id=reservation.production_run_id,
+                delta_usd=locked_cost,
+            )
+        return locked_cost
+
+    def reconcile_stale_reservations(self, *, max_age_seconds: int = 600) -> int:
+        """Conservatively lock orphaned RESERVED holds older than `max_age_seconds`."""
+        if max_age_seconds < 1:
+            msg = f"max_age_seconds must be >= 1, got {max_age_seconds}."
+            raise ValueError(msg)
+
+        reconciled = 0
+        with session_scope(self._session_factory) as session:
+            db_now = session.scalar(select(func.clock_timestamp()))
+            if not isinstance(db_now, datetime):
+                msg = "PostgreSQL did not return a valid datetime for clock_timestamp()."
+                raise RuntimeError(msg)
+            cutoff = db_now - timedelta(seconds=max_age_seconds)
+            stmt = (
+                select(ModelUsageLedger)
+                .where(
+                    ModelUsageLedger.status == UsageLedgerStatus.RESERVED.value,
+                    ModelUsageLedger.created_at <= cutoff,
+                )
+                .with_for_update(skip_locked=True)
+            )
+            for ledger in session.scalars(stmt):
+                locked_cost = Decimal(str(ledger.reserved_cost_usd))
+                ledger.cost_usd = locked_cost
+                ledger.status = UsageLedgerStatus.TIMEOUT_UNRECONCILED.value
+                self._increment_run_cost(
+                    session,
+                    workspace_id=ledger.workspace_id,
+                    production_run_id=ledger.production_run_id,
+                    delta_usd=locked_cost,
+                )
+                reconciled += 1
+        return reconciled
 
 
 @dataclass
@@ -372,6 +477,20 @@ class InMemoryBudgetPolicyEnforcer:
         if entry.status in {UsageLedgerStatus.RESERVED, UsageLedgerStatus.TIMEOUT_UNRECONCILED}:
             return entry.reserved_cost_usd
         return _ZERO_USD
+
+    def _get_entry_locked(self, reservation: BudgetReservation) -> _MemoryLedgerEntry:
+        entry = self._entries.get(reservation.reservation_id)
+        if (
+            entry is None
+            or entry.workspace_id != reservation.workspace_id
+            or entry.production_run_id != reservation.production_run_id
+        ):
+            msg = (
+                f"Budget reservation not found for workspace/run scope: "
+                f"{reservation.reservation_id}"
+            )
+            raise LookupError(msg)
+        return entry
 
     def total_committed_usd(self, workspace_id: uuid.UUID) -> Decimal:
         with self._lock:
@@ -412,7 +531,10 @@ class InMemoryBudgetPolicyEnforcer:
                 if self._daily_budget_usd <= _ZERO_USD:
                     msg = "Paid inference blocked: daily budget is $0.00."
                     raise BudgetEnforcementError(msg)
-                if self._per_job_max_cost_usd <= _ZERO_USD or worst_case_cost > self._per_job_max_cost_usd:
+                if (
+                    self._per_job_max_cost_usd <= _ZERO_USD
+                    or worst_case_cost > self._per_job_max_cost_usd
+                ):
                     msg = (
                         f"Paid call worst-case cost (${worst_case_cost}) exceeds per-job cap "
                         f"(${self._per_job_max_cost_usd})."
@@ -485,7 +607,15 @@ class InMemoryBudgetPolicyEnforcer:
             output_tokens=usage.output_tokens,
         )
         with self._lock:
-            entry = self._entries[reservation.reservation_id]
+            entry = self._get_entry_locked(reservation)
+            if entry.status == UsageLedgerStatus.SETTLED:
+                return entry.cost_usd
+            if entry.status != UsageLedgerStatus.RESERVED:
+                msg = (
+                    f"Cannot settle reservation {reservation.reservation_id} as SETTLED "
+                    f"from terminal status '{entry.status.value}'."
+                )
+                raise BudgetEnforcementError(msg)
             entry.cost_usd = actual_cost
             entry.status = UsageLedgerStatus.SETTLED
         return actual_cost
@@ -498,7 +628,15 @@ class InMemoryBudgetPolicyEnforcer:
     ) -> None:
         _ = latency_ms
         with self._lock:
-            entry = self._entries[reservation.reservation_id]
+            entry = self._get_entry_locked(reservation)
+            if entry.status == UsageLedgerStatus.FAILED_ZERO_COST:
+                return
+            if entry.status != UsageLedgerStatus.RESERVED:
+                msg = (
+                    f"Cannot release reservation {reservation.reservation_id} as FAILED_ZERO_COST "
+                    f"from terminal status '{entry.status.value}'."
+                )
+                raise BudgetEnforcementError(msg)
             entry.cost_usd = _ZERO_USD
             entry.status = UsageLedgerStatus.FAILED_ZERO_COST
 
@@ -510,7 +648,15 @@ class InMemoryBudgetPolicyEnforcer:
     ) -> Decimal:
         _ = latency_ms
         with self._lock:
-            entry = self._entries[reservation.reservation_id]
-            entry.cost_usd = reservation.reserved_cost_usd
+            entry = self._get_entry_locked(reservation)
+            if entry.status == UsageLedgerStatus.TIMEOUT_UNRECONCILED:
+                return entry.cost_usd
+            if entry.status != UsageLedgerStatus.RESERVED:
+                msg = (
+                    f"Cannot mark reservation {reservation.reservation_id} as TIMEOUT_UNRECONCILED "
+                    f"from terminal status '{entry.status.value}'."
+                )
+                raise BudgetEnforcementError(msg)
+            entry.cost_usd = entry.reserved_cost_usd
             entry.status = UsageLedgerStatus.TIMEOUT_UNRECONCILED
-        return reservation.reserved_cost_usd
+        return entry.reserved_cost_usd

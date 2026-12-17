@@ -1,4 +1,9 @@
-"""Transactional PostgreSQL 16 job queue with DB-clock leases, fencing tokens, and Unit-of-Work API."""
+"""Transactional PostgreSQL 16 job queue with DB-clock leases, fencing tokens, and Unit-of-Work API.
+
+Canonical lock acquisition order (enforced across all methods to prevent AB-BA deadlocks):
+    1. Worker row (FOR UPDATE when mutating last_heartbeat_at, FOR SHARE when read-only)
+    2. Job row (FOR UPDATE / FOR UPDATE SKIP LOCKED)
+"""
 
 from __future__ import annotations
 
@@ -71,7 +76,7 @@ def build_claim_next_job_query(worker_capabilities: Sequence[str]) -> Select[Any
         select(Job)
         .where(
             Job.status == JobStatus.PENDING.value,
-            Job.available_at <= func.now(),
+            Job.available_at <= func.clock_timestamp(),
             Job.cancelled_at.is_(None),
             Job.required_capabilities.op("<@")(literal(normalized_caps, type_=JSONB)),
         )
@@ -86,6 +91,22 @@ class PostgresJobQueue:
 
     def __init__(self, session_factory: sessionmaker[Session]) -> None:
         self._session_factory = session_factory
+
+    def _lock_worker_in_session(
+        self,
+        session: Session,
+        *,
+        worker_id: uuid.UUID,
+        for_update: bool,
+    ) -> Worker:
+        """Lock Worker row BEFORE any Job row using exact final lock strength (prevents upgrades)."""
+        stmt = select(Worker).where(Worker.id == worker_id)
+        stmt = stmt.with_for_update() if for_update else stmt.with_for_update(read=True)
+        worker = session.scalar(stmt)
+        if worker is None:
+            msg = f"Unregistered worker cannot access jobs: {worker_id}"
+            raise SecurityViolationError(msg, context={"worker_id": str(worker_id)})
+        return worker
 
     def enqueue_job_in_session(
         self,
@@ -200,10 +221,8 @@ class PostgresJobQueue:
         """Claim the highest-priority eligible job for an ONLINE worker using DB clock."""
         _validate_lease_seconds(lease_seconds)
 
-        worker = session.scalar(select(Worker).where(Worker.id == worker_id).with_for_update(read=True))
-        if worker is None:
-            msg = f"Unregistered worker cannot claim jobs: {worker_id}"
-            raise SecurityViolationError(msg, context={"worker_id": str(worker_id)})
+        # Lock Worker FOR UPDATE up front because claiming updates worker.last_heartbeat_at.
+        worker = self._lock_worker_in_session(session, worker_id=worker_id, for_update=True)
         if worker.status == WorkerStatus.QUARANTINED.value:
             msg = f"Quarantined worker cannot claim jobs: {worker_id}"
             raise SecurityViolationError(msg, context={"worker_id": str(worker_id)})
@@ -214,7 +233,6 @@ class PostgresJobQueue:
         if worker_capabilities is None:
             effective_caps = sorted(registered_caps)
         else:
-            # Workers can narrow capabilities but never claim capabilities beyond DB registration.
             effective_caps = sorted(registered_caps.intersection(worker_capabilities))
 
         stmt = build_claim_next_job_query(effective_caps)
@@ -266,10 +284,15 @@ class PostgresJobQueue:
         job_id: uuid.UUID,
         worker_id: uuid.UUID,
         fencing_token: int,
+        lock_worker_for_update: bool = False,
     ) -> tuple[Job, datetime]:
-        """Lock worker (FOR SHARE) and job (FOR UPDATE), then verify active ownership via DB clock."""
-        worker = session.scalar(select(Worker).where(Worker.id == worker_id).with_for_update(read=True))
-        if worker is None or worker.status in {
+        """Lock Worker FIRST, then Job (FOR UPDATE), and verify active ownership via DB clock."""
+        worker = self._lock_worker_in_session(
+            session,
+            worker_id=worker_id,
+            for_update=lock_worker_for_update,
+        )
+        if worker.status in {
             WorkerStatus.QUARANTINED.value,
             WorkerStatus.OFFLINE.value,
         }:
@@ -326,9 +349,10 @@ class PostgresJobQueue:
             job_id=job_id,
             worker_id=worker_id,
             fencing_token=fencing_token,
+            lock_worker_for_update=True,
         )
 
-        worker = session.scalar(select(Worker).where(Worker.id == worker_id))
+        worker = session.get(Worker, worker_id)
         if worker is not None:
             worker.last_heartbeat_at = db_now
 
@@ -366,17 +390,24 @@ class PostgresJobQueue:
                 checkpoint_state=checkpoint_state,
             )
 
-    def _persist_cancellation_committed(self, job_id: uuid.UUID) -> None:
-        """Persist CANCELLED transition in an independent transaction so caller rollback won't undo it."""
+    def _persist_cancellation_after_rollback(self, job_id: uuid.UUID) -> None:
+        """Persist CANCELLED status in a fresh transaction AFTER caller lock is released."""
         with session_scope(self._session_factory) as cancel_session:
             target = cancel_session.scalar(select(Job).where(Job.id == job_id).with_for_update())
-            if target is not None and target.status != JobStatus.SUCCEEDED.value:
+            if (
+                target is not None
+                and target.cancelled_at is not None
+                and target.status
+                not in {
+                    JobStatus.SUCCEEDED.value,
+                    JobStatus.QUARANTINED_DEAD_LETTER.value,
+                    JobStatus.CANCELLED.value,
+                }
+            ):
                 now = _get_db_clock(cancel_session)
                 target.status = JobStatus.CANCELLED.value
                 target.lease_expires_at = None
                 target.completed_at = now
-                if target.cancelled_at is None:
-                    target.cancelled_at = now
 
     def complete_job_in_session(
         self,
@@ -386,29 +417,65 @@ class PostgresJobQueue:
         worker_id: uuid.UUID,
         fencing_token: int,
     ) -> None:
-        """Mark job SUCCEEDED inside caller's Unit-of-Work transaction (idempotent on retry)."""
-        existing = session.scalar(select(Job).where(Job.id == job_id).with_for_update())
-        if existing is None:
+        """Mark job SUCCEEDED inside caller's Unit-of-Work transaction (idempotent on retry).
+
+        Acquires Worker (FOR SHARE) BEFORE Job (FOR UPDATE) to preserve global lock ordering.
+        Never opens nested DB connections while holding locks; callers handling cancellation
+        rollback cleanly and release locks before cancellation state is finalized.
+        """
+        worker = self._lock_worker_in_session(session, worker_id=worker_id, for_update=False)
+        if worker.status in {
+            WorkerStatus.QUARANTINED.value,
+            WorkerStatus.OFFLINE.value,
+        }:
+            msg = f"Worker {worker_id} is revoked or offline and cannot complete job {job_id}."
+            raise SecurityViolationError(
+                msg,
+                context={"job_id": str(job_id), "worker_id": str(worker_id)},
+            )
+
+        job = session.scalar(select(Job).where(Job.id == job_id).with_for_update())
+        if job is None:
             msg = f"Job not found: {job_id}"
             raise LookupError(msg)
 
         if (
-            existing.status == JobStatus.SUCCEEDED.value
-            and existing.leased_by_worker_id == worker_id
-            and existing.fencing_token == fencing_token
+            job.status == JobStatus.SUCCEEDED.value
+            and job.leased_by_worker_id == worker_id
+            and job.fencing_token == fencing_token
         ):
             return
 
-        job, db_now = self.verify_active_lease_in_session(
-            session,
-            job_id=job_id,
-            worker_id=worker_id,
-            fencing_token=fencing_token,
-        )
+        db_now = _get_db_clock(session)
+        lease_expired = job.lease_expires_at is None or job.lease_expires_at <= db_now
+        if (
+            job.leased_by_worker_id != worker_id
+            or job.fencing_token != fencing_token
+            or job.status not in {JobStatus.LEASED.value, JobStatus.RUNNING.value}
+            or lease_expired
+        ):
+            reason = "expired lease" if lease_expired else "stale fencing token or lost lease"
+            msg = (
+                f"Rejected job completion ({reason}) for job {job_id}: "
+                f"submitted_token={fencing_token}, current_token={job.fencing_token}"
+            )
+            raise SecurityViolationError(
+                msg,
+                context={
+                    "job_id": str(job_id),
+                    "worker_id": str(worker_id),
+                    "submitted_token": fencing_token,
+                    "current_token": job.fencing_token,
+                    "lease_expired": lease_expired,
+                },
+            )
+
         if job.cancelled_at is not None:
-            self._persist_cancellation_committed(job_id)
             msg = f"Cannot complete job {job_id}: job was cancelled by operator."
-            raise SecurityViolationError(msg, context={"job_id": str(job_id)})
+            raise SecurityViolationError(
+                msg,
+                context={"job_id": str(job_id), "cancelled": True},
+            )
 
         job.status = JobStatus.SUCCEEDED.value
         job.completed_at = db_now
@@ -422,13 +489,19 @@ class PostgresJobQueue:
         worker_id: uuid.UUID,
         fencing_token: int,
     ) -> None:
-        with session_scope(self._session_factory) as session:
-            self.complete_job_in_session(
-                session,
-                job_id=job_id,
-                worker_id=worker_id,
-                fencing_token=fencing_token,
-            )
+        try:
+            with session_scope(self._session_factory) as session:
+                self.complete_job_in_session(
+                    session,
+                    job_id=job_id,
+                    worker_id=worker_id,
+                    fencing_token=fencing_token,
+                )
+        except SecurityViolationError as exc:
+            if exc.context.get("cancelled") is True:
+                # Outer transaction has rolled back and released the Job row lock.
+                self._persist_cancellation_after_rollback(job_id)
+            raise
 
     def fail_job_in_session(
         self,
@@ -498,7 +571,7 @@ class PostgresJobQueue:
         job_id: uuid.UUID,
         reason: str = "Cancelled by operator",
     ) -> bool:
-        """Cancel a PENDING job immediately, or flag a LEASED/RUNNING job for abort on next heartbeat."""
+        """Cancel a PENDING job immediately, or flag a LEASED/RUNNING job for abort."""
         job = session.scalar(
             select(Job)
             .where(Job.workspace_id == workspace_id, Job.id == job_id)

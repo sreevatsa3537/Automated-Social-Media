@@ -196,7 +196,7 @@ class StoryCharacter(Base):
 
 
 class StoryEpisode(Base):
-    """Single episode record storing outline, validated script draft, and package hash."""
+    """Single episode record storing outline, cast/reveals, validated script draft, and hash."""
 
     __tablename__ = "story_episodes"
 
@@ -215,6 +215,12 @@ class StoryEpisode(Base):
     hook_premise: Mapped[str] = mapped_column(Text, nullable=False)
     cliffhanger_hook: Mapped[str] = mapped_column(
         Text, nullable=False, default="", server_default=text("''")
+    )
+    featured_characters_json: Mapped[list[str]] = mapped_column(
+        JSONB, nullable=False, default=list, server_default=text("'[]'::jsonb")
+    )
+    facts_to_reveal_json: Mapped[list[str]] = mapped_column(
+        JSONB, nullable=False, default=list, server_default=text("'[]'::jsonb")
     )
     status: Mapped[str] = mapped_column(
         String(32),
@@ -313,7 +319,10 @@ class StoryFact(Base):
 
 
 class CharacterKnowledgeState(Base):
-    """Epistemic matrix recording what each character knows/suspects as of a given episode."""
+    """Epistemic matrix recording what each character knows/suspects as of a given episode.
+
+    `learned_in_episode_num == 0` represents pre-series baseline knowledge entering Episode 1.
+    """
 
     __tablename__ = "character_knowledge_states"
 
@@ -369,7 +378,7 @@ class CharacterKnowledgeState(Base):
             "epistemic_state IN ('UNAWARE', 'SUSPECTS', 'KNOWS', 'BELIEVES_FALSEHOOD')",
             name="ck_char_knowledge_state",
         ),
-        CheckConstraint("learned_in_episode_num >= 1", name="ck_char_knowledge_ep_pos"),
+        CheckConstraint("learned_in_episode_num >= 0", name="ck_char_knowledge_ep_nonneg"),
         Index("ix_char_knowledge_series_char", "series_id", "character_id"),
         Index("ix_char_knowledge_series_fact", "series_id", "fact_id"),
     )
