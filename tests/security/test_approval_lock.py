@@ -6,7 +6,6 @@ import uuid
 from datetime import UTC, datetime, timedelta
 
 import pytest
-from pydantic import ValidationError
 
 from media_platform.control.approvals import (
     ApprovalService,
@@ -185,7 +184,7 @@ def test_legacy_v1_rejection_flag_and_non_hex_bundle_hash() -> None:
             allow_legacy_v1=False,
         )
 
-    with pytest.raises(ValidationError):
+    with pytest.raises(SecurityViolationError, match="Invalid SHA-256 hex digest"):
         PublishBundle(
             workspace_id=uuid.uuid4(),
             channel_id=uuid.uuid4(),
