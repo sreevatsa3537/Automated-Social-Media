@@ -2,13 +2,27 @@
 
 from __future__ import annotations
 
+import contextlib
 import json
+import os
 import uuid
 from pathlib import Path
 from typing import Any
 
 from media_platform.core.config import safe_resolve_path
 from media_platform.ports.storage import validate_sha256_hex
+
+
+def _fsync_directory_best_effort(dir_path: Path) -> None:
+    """Flush directory entry metadata on POSIX hosts (no-op on Windows)."""
+    if os.name == "nt":
+        return
+    with contextlib.suppress(OSError):
+        fd = os.open(str(dir_path), os.O_RDONLY)
+        try:
+            os.fsync(fd)
+        finally:
+            os.close(fd)
 
 
 class FileLLMCache:
@@ -36,12 +50,14 @@ class FileLLMCache:
         path = self._entry_path(cache_key)
         path.parent.mkdir(parents=True, exist_ok=True)
         tmp = path.with_name(f".{path.name}.{uuid.uuid4().hex[:12]}.tmp")
+        encoded = json.dumps(payload, sort_keys=True, ensure_ascii=True).encode("utf-8")
         try:
-            tmp.write_text(
-                json.dumps(payload, sort_keys=True, ensure_ascii=True),
-                encoding="utf-8",
-            )
+            with tmp.open("wb") as fh:
+                fh.write(encoded)
+                fh.flush()
+                os.fsync(fh.fileno())
             tmp.replace(path)
+            _fsync_directory_best_effort(path.parent)
         finally:
             tmp.unlink(missing_ok=True)
         return path
