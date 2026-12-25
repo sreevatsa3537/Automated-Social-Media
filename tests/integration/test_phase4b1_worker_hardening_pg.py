@@ -217,20 +217,16 @@ def test_package_to_production_run_strict_binding_rejects_all_mismatches(
             lease_expires_at=datetime.now(UTC) + timedelta(seconds=120),
         )
 
-    # 1. Valid matching package (persisted == payload) succeeds
     loaded = worker._load_package_for_job(_lease(ws1, run1_id, valid_pkg))
     assert loaded.canonical_sha256() == valid_pkg.canonical_sha256()
 
-    # 2. Missing ProductionRun fails closed
     with pytest.raises(ValidationGateError, match="not found in workspace"):
         worker._load_package_for_job(_lease(ws1, uuid.uuid4(), valid_pkg))
 
-    # 3. Payload/persisted package digest mismatch fails closed (never silently renders conflict)
     conflicting_pkg = _sample_package(ws1, ch1a, engine_type="FICTION", title="Tampered Payload")
     with pytest.raises(SecurityViolationError, match="Conflicting ProductionPackageV1 digest"):
         worker._load_package_for_job(_lease(ws1, run1_id, conflicting_pkg))
 
-    # 4. Run without persisted package: cross-workspace, wrong-channel, and engine-type mismatches
     run_unpersisted = runs.create_run(
         workspace_id=ws1, channel_id=ch1a, engine_type="FICTION", actor="sched"
     ).production_run_id
@@ -265,7 +261,6 @@ def test_cooperative_cancellation_during_ffmpeg_and_racing_with_commit(
         session.flush()
         session.add(Channel(id=ch_id, workspace_id=ws_id, slug="thriller", name="Thriller"))
 
-    # --- Case A: Operator cancels while real FFmpeg render is executing ---
     run_a = runs.create_run(
         workspace_id=ws_id, channel_id=ch_id, engine_type="FICTION", actor="sched"
     ).production_run_id
@@ -323,7 +318,6 @@ def test_cooperative_cancellation_during_ffmpeg_and_racing_with_commit(
         assert job_a_row is not None and job_a_row.status == JobStatus.CANCELLED.value
         assert arts_a == []
 
-    # --- Case B: Operator cancels AFTER render finishes but BEFORE commit (races completion) ---
     run_b = runs.create_run(
         workspace_id=ws_id, channel_id=ch_id, engine_type="FICTION", actor="sched"
     ).production_run_id
@@ -392,7 +386,6 @@ def test_storage_orphan_gc_preserves_shared_and_active_objects_and_cleans_orphan
         session.flush()
         session.add(Channel(id=ch_id, workspace_id=ws_id, slug="thriller", name="Thriller"))
 
-    # 1. Run 1 succeeds and commits its Artifact rows (with complete referenced_object_keys)
     run1_id = runs.create_run(
         workspace_id=ws_id, channel_id=ch_id, engine_type="FICTION", actor="sched"
     ).production_run_id
@@ -415,7 +408,6 @@ def test_storage_orphan_gc_preserves_shared_and_active_objects_and_cleans_orphan
     out1 = worker.run_once()
     assert out1 is not None and out1.outcome == "SUCCEEDED"
 
-    # 2. Upload an unreferenced orphan object (simulating a failed/stale attempt's unique output)
     orphan_file = tmp_path / "orphan_unique.bin"
     orphan_file.write_bytes(b"failed-attempt-unique-orphan-bytes-" + uuid.uuid4().bytes)
     orphan_sha = hashlib.sha256(orphan_file.read_bytes()).hexdigest()
@@ -428,7 +420,6 @@ def test_storage_orphan_gc_preserves_shared_and_active_objects_and_cleans_orphan
     storage.upload_file_verified(orphan_file, orphan_key, content_type="video/mp4", immutable=True)
     assert storage.exists(orphan_key) is True
 
-    # 3. While another job is actively LEASED/RUNNING, GC MUST defer and delete nothing
     run2_id = runs.create_run(
         workspace_id=ws_id, channel_id=ch_id, engine_type="FICTION", actor="sched"
     ).production_run_id
@@ -448,7 +439,6 @@ def test_storage_orphan_gc_preserves_shared_and_active_objects_and_cleans_orphan
     assert deferred.deleted_keys == ()
     assert storage.exists(orphan_key) is True
 
-    # Cancel active job so workspace is idle
     queue.cancel_job(workspace_id=ws_id, job_id=active_lease.job_id, reason="done testing")
     queue.heartbeat_job(
         job_id=active_lease.job_id,
@@ -456,7 +446,6 @@ def test_storage_orphan_gc_preserves_shared_and_active_objects_and_cleans_orphan
         fencing_token=active_lease.fencing_token,
     )
 
-    # 4. Dry-run detects orphan without deleting; real sweep deletes ONLY orphan, preserves Run 1
     dry = gc.sweep_workspace(workspace_id=ws_id, dry_run=True)
     assert orphan_key in dry.orphan_keys
     assert dry.deleted_keys == ()
@@ -467,7 +456,6 @@ def test_storage_orphan_gc_preserves_shared_and_active_objects_and_cleans_orphan
     assert swept.deleted_keys == (orphan_key,)
     assert storage.exists(orphan_key) is False
 
-    # Every single object referenced by committed Run 1 MUST still exist in S3/Silo
     with session_scope(pg_session_factory) as session:
         ref_keys = gc.collect_referenced_keys_in_session(session, workspace_id=ws_id)
         gc_audits = list(
@@ -483,7 +471,6 @@ def test_storage_orphan_gc_preserves_shared_and_active_objects_and_cleans_orphan
         assert storage.exists(live_key) is True
     assert len(gc_audits) == 1
 
-    # 5. Repeated GC sweep is idempotent (0 deletions)
     repeat = gc.sweep_workspace(workspace_id=ws_id, dry_run=False)
     assert repeat.deleted_keys == ()
     assert repeat.orphan_keys == ()

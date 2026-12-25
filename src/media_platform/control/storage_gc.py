@@ -146,7 +146,6 @@ class ArtifactGarbageCollector:
         deleted: list[str] = []
 
         if not dry_run and orphans:
-            # Re-verify PostgreSQL references & active jobs right before deleting to minimize race window
             with session_scope(self._session_factory) as session:
                 live_active = int(
                     session.scalar(
