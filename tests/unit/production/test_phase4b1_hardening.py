@@ -94,32 +94,27 @@ def test_duration_policy_preflight_post_tts_boundary_destination_and_manual_plan
         destination_max_durations_sec={"tight_slot": 6.0},
     )
 
-    # 1. Valid maximum-duration boundary equality (2 scenes x 5.0s == 10.0s)
     planner = ScenePlanner(duration_policy=policy)
     boundary_pkg = _build_pkg(num_scenes=2, min_dur=5.0)
     plan = planner.plan(boundary_pkg)
     slots, _, _, _ = resolve_scene_timings(
         plan,
-        [4.75, 4.75],  # + 0.25 tail pad == exactly 5.0s each, total == 10.0s
+        [4.75, 4.75],
         duration_policy=policy,
     )
     assert slots == [5.0, 5.0]
 
-    # 2. Destination-specific limit rejects 10.0s package under "tight_slot" (6.0s cap)
     with pytest.raises(ValidationGateError, match="preflight"):
         planner.plan(boundary_pkg, destination="tight_slot")
 
-    # 3. Preflight rejects estimated total duration overflow BEFORE TTS
-    long_pkg = _build_pkg(num_scenes=3, min_dur=4.0)  # 12.0s > 10.0s
+    long_pkg = _build_pkg(num_scenes=3, min_dur=4.0)
     with pytest.raises(ValidationGateError, match="estimated total duration"):
         planner.plan(long_pkg)
 
-    # 4. Preflight rejects scene count overflow
     many_scenes_pkg = _build_pkg(num_scenes=5, min_dur=1.5)
     with pytest.raises(ValidationGateError, match="max_scene_count"):
         planner.plan(many_scenes_pkg)
 
-    # 5. Actual post-TTS overflow rejected even when preflight passed (and manual SceneBuildPlan)
     manual_plan = SceneBuildPlan(
         workspace_id=uuid.uuid4(),
         channel_id=uuid.uuid4(),
@@ -156,7 +151,7 @@ def test_duration_policy_preflight_post_tts_boundary_destination_and_manual_plan
     with pytest.raises(ValidationGateError, match="actual total duration"):
         resolve_scene_timings(
             manual_plan,
-            [4.5, 4.5],  # +0.25 pad -> 4.75 + 4.75 = 9.5 (ok) vs tight_slot (6.0)
+            [4.5, 4.5],
             duration_policy=policy,
             destination="tight_slot",
         )
@@ -191,6 +186,7 @@ def test_pipeline_stops_before_visuals_on_post_tts_duration_overflow_and_on_canc
         bgm=SyntheticBGMAdapter(),
         storage=store,
         duration_policy=strict_policy,
+        allow_placeholder_visuals=True,
     )
     with pytest.raises(ValidationGateError, match="after TTS"):
         pipeline.produce_package(
@@ -200,7 +196,6 @@ def test_pipeline_stops_before_visuals_on_post_tts_duration_overflow_and_on_canc
         )
     assert visual_calls == 0
 
-    # Cooperative cancellation between stages stops immediately before visuals
     token = CancellationToken()
 
     class _CancellingAligner(ProportionalAlignmentAdapter):
@@ -215,6 +210,7 @@ def test_pipeline_stops_before_visuals_on_post_tts_duration_overflow_and_on_canc
         visuals=_CountingVisuals(),
         bgm=SyntheticBGMAdapter(),
         storage=store,
+        allow_placeholder_visuals=True,
     )
     with pytest.raises(ProductionCancelledError, match="operator cancelled after alignment"):
         cancel_pipeline.produce_package(
@@ -258,7 +254,6 @@ def test_deterministic_artifact_id_stability_and_separation() -> None:
     )
     assert id_a == id_a_retry
 
-    # Different hash (rework revision), run, or workspace MUST produce distinct IDs
     assert id_a != derive_deterministic_artifact_id(
         workspace_id=ws1, production_run_id=run1, role="final_video", slot="final", sha256_hash=h2
     )
@@ -269,13 +264,11 @@ def test_deterministic_artifact_id_stability_and_separation() -> None:
         workspace_id=ws2, production_run_id=run1, role="final_video", slot="final", sha256_hash=h1
     )
 
-    # Confirm V1 and V2 schema versions remain distinct
     assert AssetManifestV1.model_fields["manifest_schema_version"].default == "1.0"
     assert AssetManifestV2.model_fields["manifest_schema_version"].default == "2.0"
 
 
 def test_worker_run_forever_is_memory_bounded_across_many_jobs(tmp_path: Path) -> None:
-    # Build a lightweight worker instance with stubbed run_once to simulate 500 continuous jobs
     worker = MediaRenderWorker(
         worker_id=uuid.uuid4(),
         bearer_token=SecretStr("a" * 40),
@@ -320,7 +313,6 @@ def test_worker_run_forever_is_memory_bounded_across_many_jobs(tmp_path: Path) -
 def test_local_worker_cli_enforces_paired_credentials_and_capability_trust() -> None:
     mod = _load_worker_cli_module()
 
-    # Supplying only one of --worker-id or --worker-token fails closed
     with pytest.raises(ValidationGateError, match="must be provided together"):
         mod.validate_worker_cli_credentials(
             worker_id_raw=str(uuid.uuid4()),
@@ -365,7 +357,6 @@ def test_local_worker_cli_enforces_paired_credentials_and_capability_trust() -> 
         def update_capabilities(self, **kwargs: Any) -> None:
             self.promoted_caps.append(list(kwargs["capabilities"]))
 
-    # Default local registration does NOT promote probed capabilities
     fake_reg = _FakeRegistry()
     mod.register_or_resolve_local_worker(
         worker_registry=fake_reg,
@@ -376,7 +367,6 @@ def test_local_worker_cli_enforces_paired_credentials_and_capability_trust() -> 
     assert fake_reg.registered_caps == [[]]
     assert fake_reg.promoted_caps == []
 
-    # Opt-in --trust-local-probe is forbidden outside development
     with pytest.raises(SecurityViolationError, match="strictly forbidden"):
         mod.register_or_resolve_local_worker(
             worker_registry=fake_reg,
@@ -385,7 +375,6 @@ def test_local_worker_cli_enforces_paired_credentials_and_capability_trust() -> 
             trust_local_probe=True,
         )
 
-    # Opt-in --trust-local-probe in development registers empty then explicitly promotes
     fake_reg2 = _FakeRegistry()
     mod.register_or_resolve_local_worker(
         worker_registry=fake_reg2,

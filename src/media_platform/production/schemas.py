@@ -11,7 +11,9 @@ from typing import Literal
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from media_platform.contracts.asset_manifest import AssetManifestV2
+from media_platform.ports.media import SceneVisualResult
 from media_platform.ports.storage import ArtifactRef, validate_sha256_hex
+from media_platform.production.visual_validation import VisualValidationSummary
 
 
 class PlannedScene(BaseModel):
@@ -162,6 +164,10 @@ class ProductionResult(BaseModel):
     qa_report_sha256: str = Field(min_length=64, max_length=64)
     render_result: RenderResult
     uploaded_input_refs: tuple[ArtifactRef, ...]
+    visual_validation: VisualValidationSummary | None = None
+    contact_sheet_path: Path | None = None
+    contact_sheet_ref: ArtifactRef | None = None
+    scene_visual_results: tuple[SceneVisualResult, ...] = Field(default_factory=tuple)
 
     def all_uploaded_object_keys(self) -> list[str]:
         """Return deduplicated sorted object keys uploaded during this production attempt."""
@@ -173,4 +179,6 @@ class ProductionResult(BaseModel):
             self.mixed_audio_ref.object_key,
             *(ref.object_key for ref in self.uploaded_input_refs),
         }
+        if self.contact_sheet_ref is not None:
+            keys.add(self.contact_sheet_ref.object_key)
         return sorted(keys)

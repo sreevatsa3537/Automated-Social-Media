@@ -1,5 +1,11 @@
 """Phase 4B single-laptop media render worker CLI entrypoint.
 
+Visual production policy:
+- Production worker ALWAYS uses a real visual provider (`pexels`, `veo`, `fal`, or `local_footage`)
+  resolved from `--visuals` / `VISUAL_PROVIDER` and enforces `allow_placeholder_visuals=False` +
+  `require_video_visuals=True`.
+- Synthetic geometric placeholders are NEVER selected or silently fallen back to by this CLI.
+
 Capability trust model:
 - Local auto-registration ALWAYS registers with empty verified `capabilities=[]` and reports
   probed capabilities strictly as `declared_capabilities` via worker heartbeat.
@@ -9,7 +15,7 @@ Capability trust model:
   registering a duplicate worker.
 
 Usage:
-    uv run --active python scripts/run_media_worker.py --once --trust-local-probe
+    uv run --active python scripts/run_media_worker.py --once --visuals pexels --trust-local-probe
     uv run --active python scripts/run_media_worker.py --worker-id <UUID> --worker-token <TOKEN>
 """
 
@@ -32,12 +38,13 @@ from media_platform.adapters.media import (
     ProportionalAlignmentAdapter,
     SyntheticBGMAdapter,
     SyntheticTTSAdapter,
-    SyntheticVisualAdapter,
+    build_visual_adapter,
 )
 from media_platform.control.workers import WorkerRegistryService
 from media_platform.core.errors import SecurityViolationError, ValidationGateError
 from media_platform.core.logging import get_logger
-from media_platform.ports.media import ForcedAlignmentPort, TTSProviderPort
+from media_platform.core.visual_config import VisualProviderSettings
+from media_platform.ports.media import ForcedAlignmentPort, TTSProviderPort, VisualGeneratorPort
 from media_platform.production import MediaProductionPipeline
 from media_platform.runtime import PlatformContainer
 from media_platform.worker import MediaRenderWorker, WorkerHardwareProbe, probe_worker_hardware
@@ -91,7 +98,6 @@ def register_or_resolve_local_worker(
         wid, tok = existing
         return wid, tok, False
 
-    # Preserve capability trust boundary: register with empty verified capabilities first.
     reg = worker_registry.register_worker(
         hostname=probe.hostname,
         os_platform=probe.os_platform,
@@ -142,6 +148,27 @@ def _build_alignment_adapter(args: argparse.Namespace) -> ForcedAlignmentPort:
     return ProportionalAlignmentAdapter()
 
 
+def _build_production_visual_adapter(
+    args: argparse.Namespace,
+    *,
+    app_env: str,
+    allow_paid_inference: bool,
+) -> VisualGeneratorPort:
+    base_cfg = VisualProviderSettings()
+    overrides: dict[str, object] = {"allow_paid_inference": allow_paid_inference}
+    if args.visual_model:
+        overrides["visual_model"] = str(args.visual_model)
+    if args.visual_local_dir:
+        overrides["visual_local_dir"] = Path(args.visual_local_dir)
+    visual_cfg = base_cfg.model_copy(update=overrides)
+    return build_visual_adapter(
+        provider=str(args.visuals) if args.visuals else None,
+        settings=visual_cfg,
+        app_env=app_env,
+        allow_synthetic=False,
+    )
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Run local Phase 4B MediaRenderWorker.")
     parser.add_argument("--worker-id", default=os.environ.get("WORKER_ID", ""))
@@ -159,6 +186,14 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument("--lease-seconds", type=int, default=180)
     parser.add_argument("--min-free-disk-gb", type=float, default=2.0)
     parser.add_argument("--no-qsv", action="store_true", help="Force libx264 instead of h264_qsv.")
+    parser.add_argument(
+        "--visuals",
+        choices=("pexels", "veo", "fal", "local_footage"),
+        default="",
+        help="Real visual footage provider (or set VISUAL_PROVIDER env var; never synthetic).",
+    )
+    parser.add_argument("--visual-model", default="", help="Optional model ID for veo/fal.")
+    parser.add_argument("--visual-local-dir", default="", help="Directory for local_footage.")
     parser.add_argument("--tts", choices=("synthetic", "piper", "kokoro"), default="synthetic")
     parser.add_argument("--piper-model", default="")
     parser.add_argument("--kokoro-model", default="")
@@ -186,6 +221,12 @@ def main(argv: Sequence[str] | None = None) -> int:
         scratch_dir = container.settings.scratch_dir.resolve()
         probe = probe_worker_hardware(scratch_dir=scratch_dir, test_qsv_live=not args.no_qsv)
 
+        visual_adapter = _build_production_visual_adapter(
+            args,
+            app_env=container.settings.app_env,
+            allow_paid_inference=container.settings.allow_paid_inference,
+        )
+
         worker_id, bearer_token, newly_registered = register_or_resolve_local_worker(
             worker_registry=container.worker_registry,
             probe=probe,
@@ -205,9 +246,11 @@ def main(argv: Sequence[str] | None = None) -> int:
         pipeline = MediaProductionPipeline(
             tts=_build_tts_adapter(args),
             aligner=_build_alignment_adapter(args),
-            visuals=SyntheticVisualAdapter(),
+            visuals=visual_adapter,
             bgm=SyntheticBGMAdapter(),
             storage=container.storage,
+            allow_placeholder_visuals=False,
+            require_video_visuals=True,
         )
         worker = MediaRenderWorker(
             worker_id=worker_id,

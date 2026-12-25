@@ -22,9 +22,13 @@ from media_platform.core.logging import bind_log_context, get_logger
 from media_platform.ports.media import (
     BGMProviderPort,
     ForcedAlignmentPort,
+    SceneVisualPromptSpec,
+    SceneVisualResult,
     TTSProviderPort,
     VisualGeneratorPort,
+    VisualMediaType,
     WordTiming,
+    build_scene_visual_prompt,
 )
 from media_platform.ports.storage import (
     ArtifactRef,
@@ -39,6 +43,10 @@ from media_platform.production.qa import TechnicalQAGate
 from media_platform.production.renderer import FFmpegRenderer
 from media_platform.production.schemas import ProductionResult
 from media_platform.production.subtitles import compile_ass_subtitles
+from media_platform.production.visual_validation import (
+    VisualAssetValidator,
+    generate_visual_contact_sheet,
+)
 
 logger = get_logger(__name__)
 
@@ -74,6 +82,9 @@ class MediaProductionPipeline:
         renderer: FFmpegRenderer | None = None,
         qa_gate: TechnicalQAGate | None = None,
         duration_policy: ProductionDurationPolicy | None = None,
+        visual_validator: VisualAssetValidator | None = None,
+        allow_placeholder_visuals: bool = False,
+        require_video_visuals: bool = False,
         platform_git_sha: str = "devlocal",
     ) -> None:
         self._tts = tts
@@ -90,6 +101,12 @@ class MediaProductionPipeline:
         self._audio_mixer = audio_mixer or FFmpegAudioMixer()
         self._renderer = renderer or FFmpegRenderer()
         self._qa_gate = qa_gate or TechnicalQAGate()
+        self._allow_placeholder_visuals = allow_placeholder_visuals
+        self._require_video_visuals = require_video_visuals
+        self._visual_validator = visual_validator or VisualAssetValidator(
+            allow_placeholder_visuals=allow_placeholder_visuals,
+            require_video_footage=require_video_visuals,
+        )
         self._platform_git_sha = platform_git_sha.strip() or "devlocal"
 
     @property
@@ -161,7 +178,7 @@ class MediaProductionPipeline:
         destination: str | None = None,
         cancellation_token: CancellationToken | None = None,
     ) -> ProductionResult:
-        """Execute all deterministic stages with cancellation checkpoints and AssetManifestV2."""
+        """Execute all deterministic stages with visual validation, contact sheet & manifest v2."""
         work_dir.mkdir(parents=True, exist_ok=True)
         resolved_work = work_dir.resolve()
         ws_id = package.workspace_id
@@ -372,12 +389,25 @@ class MediaProductionPipeline:
                 )
             )
 
-            # 4. Generate scene visuals
-            scene_image_paths: list[Path] = []
+            # 4. Generate or retrieve scene-specific visuals & validate strictly BEFORE render
+            scene_asset_paths: list[Path] = []
+            scene_media_types: list[VisualMediaType] = []
+            scene_visual_results: list[SceneVisualResult] = []
+            prompt_specs: list[SceneVisualPromptSpec] = []
             visual_shas: list[str] = []
-            for scene in plan.scenes:
+
+            for scene, clip_dur in zip(plan.scenes, clip_durations, strict=True):
                 _check_cancel(cancellation_token, f"visual_scene_{scene.scene_index}")
-                img_path = safe_resolve_path(
+                spec = build_scene_visual_prompt(
+                    scene_index=scene.scene_index,
+                    visual_prompt=scene.visual_prompt,
+                    narration_text=scene.narration_text,
+                    camera_motion=scene.camera_motion,
+                    target_duration_sec=clip_dur,
+                    scene_context=package.hook_text,
+                )
+                prompt_specs.append(spec)
+                requested_out = safe_resolve_path(
                     resolved_work, f"visuals/scene_{scene.scene_index:02d}.png"
                 )
                 vis_res = self._visuals.generate_scene_visual(
@@ -385,17 +415,51 @@ class MediaProductionPipeline:
                     visual_prompt=scene.visual_prompt,
                     width=plan.width,
                     height=plan.height,
-                    output_path=img_path,
+                    output_path=requested_out,
+                    narration_text=scene.narration_text,
+                    camera_motion=scene.camera_motion,
+                    target_duration_sec=clip_dur,
+                    scene_context=package.hook_text,
                 )
                 _check_cancel(cancellation_token, f"visual_post_scene_{scene.scene_index}")
-                scene_image_paths.append(vis_res.image_path)
+                scene_visual_results.append(vis_res)
+                scene_asset_paths.append(vis_res.asset_path)
+                scene_media_types.append(vis_res.media_type)
 
+            # Validate ALL scene visual assets strictly BEFORE uploads & FFmpeg composition
+            visual_validation = self._visual_validator.validate_scene_assets(
+                visual_results=scene_visual_results,
+                prompt_specs=prompt_specs,
+                cancellation_token=cancellation_token,
+                strict=True,
+            )
+
+            # Generate visual contact sheet from the exact validated footage
+            contact_sheet_path = safe_resolve_path(resolved_work, "output/visual_contact_sheet.png")
+            generate_visual_contact_sheet(
+                visual_results=scene_visual_results,
+                output_path=contact_sheet_path,
+                cancellation_token=cancellation_token,
+            )
+            contact_sheet_ref = self._upload_content_addressed_verified(
+                workspace_id=ws_id,
+                local_path=contact_sheet_path,
+                artifact_type="contact_sheet",
+                extension="png",
+                content_type="image/png",
+            )
+
+            for vis_res in scene_visual_results:
+                ext = vis_res.asset_path.suffix.lstrip(".").lower() or (
+                    "mp4" if vis_res.media_type == "video" else "png"
+                )
+                content_type = "video/mp4" if vis_res.media_type == "video" else "image/png"
                 vis_ref = self._upload_content_addressed_verified(
                     workspace_id=ws_id,
-                    local_path=vis_res.image_path,
+                    local_path=vis_res.asset_path,
                     artifact_type="scene_visual",
-                    extension="png",
-                    content_type="image/png",
+                    extension=ext,
+                    content_type=content_type,
                     expected_dto_sha256=vis_res.sha256_hash,
                 )
                 uploaded_refs.append(vis_ref)
@@ -407,7 +471,7 @@ class MediaProductionPipeline:
                             workspace_id=ws_id,
                             production_run_id=production_run_id,
                             role="scene_visual",
-                            slot=f"scene_{scene.scene_index:02d}",
+                            slot=f"scene_{vis_res.scene_index:02d}",
                             sha256_hash=vis_ref.sha256_hash,
                         ),
                         object_key=vis_ref.object_key,
@@ -505,7 +569,8 @@ class MediaProductionPipeline:
             final_mp4_path = safe_resolve_path(resolved_work, "output/final_short.mp4")
             render_res = self._renderer.render(
                 plan=plan,
-                scene_image_paths=scene_image_paths,
+                scene_image_paths=scene_asset_paths,
+                scene_media_types=scene_media_types,
                 clip_durations=clip_durations,
                 transition_durations=eff_transitions,
                 xfade_offsets=xfade_offsets,
@@ -638,6 +703,7 @@ class MediaProductionPipeline:
                 final_video_sha256=final_video_ref.sha256_hash,
                 mixed_audio_sha256=mixed_audio_ref.sha256_hash,
                 manifest_sha256=manifest_sha,
+                contact_sheet_key=contact_sheet_ref.object_key,
                 av_sync_delta_ms=qa_report.av_sync_delta_ms,
                 integrated_lufs=qa_report.integrated_lufs,
             )
@@ -657,4 +723,8 @@ class MediaProductionPipeline:
                 qa_report_sha256=qa_report_ref.sha256_hash,
                 render_result=render_res,
                 uploaded_input_refs=tuple(uploaded_refs),
+                visual_validation=visual_validation,
+                contact_sheet_path=contact_sheet_path,
+                contact_sheet_ref=contact_sheet_ref,
+                scene_visual_results=tuple(scene_visual_results),
             )

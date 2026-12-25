@@ -117,7 +117,6 @@ def test_worker_end_to_end_render_s3_commit_cleanup_and_approval_handoff(
     approvals = ApprovalService(signing_key=_APPROVAL_KEY, authorized_reviewers={"owner"})
     runs = ProductionRunLifecycleService(pg_session_factory, approval_service=approvals)
 
-    # 1. Register worker with initial empty capabilities, probe host, promote verified ffmpeg_cpu
     reg = registry.register_worker(
         hostname="ci-render-worker",
         os_platform="linux",
@@ -133,6 +132,7 @@ def test_worker_end_to_end_render_s3_commit_cleanup_and_approval_handoff(
         visuals=SyntheticVisualAdapter(),
         bgm=SyntheticBGMAdapter(),
         storage=storage,
+        allow_placeholder_visuals=True,
         platform_git_sha="phase4b-ci",
     )
     scratch_root = tmp_path / "worker_scratch"
@@ -153,7 +153,6 @@ def test_worker_end_to_end_render_s3_commit_cleanup_and_approval_handoff(
     probe = worker.report_hardware_probe()
     assert "ffmpeg_cpu" in probe.declared_capabilities
 
-    # Unverified declared capability cannot claim ffmpeg_cpu job until Control Plane promotes it
     ws_id = uuid.uuid4()
     ch_id = uuid.uuid4()
     with session_scope(pg_session_factory) as session:
@@ -186,10 +185,8 @@ def test_worker_end_to_end_render_s3_commit_cleanup_and_approval_handoff(
         required_capabilities=["ffmpeg_cpu"],
     )
 
-    # Worker has not been promoted yet -> cannot claim
     assert worker.run_once() is None
 
-    # Control Plane verifies probe and grants ffmpeg_cpu -> worker claims, renders, uploads, commits
     registry.update_capabilities(worker_id=wid, capabilities=["ffmpeg_cpu"], actor="operator")
     outcome = worker.run_once()
     assert outcome is not None
@@ -198,10 +195,8 @@ def test_worker_end_to_end_render_s3_commit_cleanup_and_approval_handoff(
     assert outcome.final_video_artifact_id is not None
     assert outcome.final_video_sha256 is not None
 
-    # Scratch attempt directory MUST be cleaned up after completion
     assert list(scratch_root.iterdir()) == []
 
-    # Verify PostgreSQL state: Job SUCCEEDED, ProductionRun AWAITING_APPROVAL, 3 Artifacts stored
     with session_scope(pg_session_factory) as session:
         job_row = session.get(Job, job_id)
         run_row = session.get(ProductionRun, run_id)
@@ -220,7 +215,6 @@ def test_worker_end_to_end_render_s3_commit_cleanup_and_approval_handoff(
         video_key = str(video_artifact.provenance_metadata["object_key"])
         assert storage.exists(video_key)
 
-    # Verify seamless handoff into Phase 5 cryptographic approval flow
     bundle = PublishBundle(
         workspace_id=ws_id,
         channel_id=ch_id,
@@ -295,7 +289,6 @@ def test_worker_stale_lease_rolls_back_artifacts_and_cleans_scratch(
     leased = queue.claim_next_job(worker_id=reg.worker.worker_id, lease_seconds=60)
     assert leased is not None and leased.job_id == job_id
 
-    # Expire the lease in PostgreSQL before the worker attempts to execute/commit
     with session_scope(pg_session_factory) as session:
         session.execute(
             text("UPDATE jobs SET lease_expires_at = NOW() - interval '10 seconds' WHERE id = :j"),
@@ -308,6 +301,7 @@ def test_worker_stale_lease_rolls_back_artifacts_and_cleans_scratch(
         visuals=SyntheticVisualAdapter(),
         bgm=SyntheticBGMAdapter(),
         storage=storage,
+        allow_placeholder_visuals=True,
         platform_git_sha="phase4b-stale",
     )
     scratch_root = tmp_path / "stale_scratch"
@@ -330,7 +324,6 @@ def test_worker_stale_lease_rolls_back_artifacts_and_cleans_scratch(
     assert outcome.outcome == "LEASE_LOST"
     assert list(scratch_root.iterdir()) == []
 
-    # Zero Artifact rows committed and run did NOT advance to AWAITING_APPROVAL
     with session_scope(pg_session_factory) as session:
         artifacts = list(
             session.scalars(select(Artifact).where(Artifact.production_run_id == run_id))

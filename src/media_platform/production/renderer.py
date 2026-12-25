@@ -1,4 +1,4 @@
-"""Deterministic 9:16 FFmpeg video renderer with zoompan, xfade, ASS subtitles, and QSV fallback.
+"""Deterministic 9:16 FFmpeg video renderer supporting real video clips and still-image inputs.
 
 Security invariants:
 - `shell=False` strictly enforced on all subprocess invocations (`ruff S602/S605`).
@@ -18,6 +18,7 @@ from typing import Literal
 
 from media_platform.core.errors import SecurityViolationError, ValidationGateError
 from media_platform.core.logging import get_logger
+from media_platform.ports.media import VisualMediaType
 from media_platform.production.cancellation import (
     CancellationToken,
     run_cancellable_subprocess,
@@ -93,6 +94,22 @@ def _zoompan_expr(
     )
 
 
+def _video_clip_expr(
+    *,
+    clip_duration: float,
+    width: int,
+    height: int,
+    fps: int,
+) -> str:
+    """Normalize a live-action video clip to exact duration, 9:16 crop, and constant FPS."""
+    return (
+        f"trim=0:{clip_duration:.4f},setpts=PTS-STARTPTS,"
+        f"scale={width}:{height}:force_original_aspect_ratio=increase,"
+        f"crop={width}:{height},"
+        f"fps={fps},settb=AVTB,format=yuv420p,setsar=1,setpts=PTS-STARTPTS"
+    )
+
+
 def build_render_filtergraph(
     *,
     scenes: Sequence[PlannedScene],
@@ -103,8 +120,9 @@ def build_render_filtergraph(
     height: int,
     fps: int,
     ass_filename: str,
+    scene_media_types: Sequence[VisualMediaType] | None = None,
 ) -> str:
-    """Build deterministic FFmpeg filter_complex chaining zoompan, xfade/concat, and ASS burn-in."""
+    """Build deterministic FFmpeg filter_complex chaining video clips/zoompan, xfade, and ASS."""
     if not scenes:
         msg = "Cannot build render filtergraph with zero scenes."
         raise ValidationGateError(msg)
@@ -118,17 +136,34 @@ def build_render_filtergraph(
         msg = f"Unsafe ASS filename in filtergraph: '{ass_filename}'."
         raise SecurityViolationError(msg)
 
+    media_types: list[VisualMediaType] = (
+        list(scene_media_types) if scene_media_types is not None else ["image"] * len(scenes)
+    )
+    if len(media_types) != len(scenes):
+        msg = f"Expected {len(scenes)} scene_media_types, got {len(media_types)}."
+        raise ValidationGateError(msg)
+
     segments: list[str] = []
-    for idx, (scene, clip_dur) in enumerate(zip(scenes, clip_durations, strict=True)):
-        frames = max(1, round(clip_dur * fps))
-        zp = _zoompan_expr(
-            camera_motion=scene.camera_motion,
-            frames=frames,
-            width=width,
-            height=height,
-            fps=fps,
-        )
-        segments.append(f"[{idx}:v]{zp}[v{idx}]")
+    for idx, (scene, clip_dur, mtype) in enumerate(
+        zip(scenes, clip_durations, media_types, strict=True)
+    ):
+        if mtype == "video":
+            expr = _video_clip_expr(
+                clip_duration=clip_dur,
+                width=width,
+                height=height,
+                fps=fps,
+            )
+        else:
+            frames = max(1, round(clip_dur * fps))
+            expr = _zoompan_expr(
+                camera_motion=scene.camera_motion,
+                frames=frames,
+                width=width,
+                height=height,
+                fps=fps,
+            )
+        segments.append(f"[{idx}:v]{expr}[v{idx}]")
 
     current_label = "v0"
     for idx in range(1, len(scenes)):
@@ -191,6 +226,7 @@ class FFmpegRenderer:
         self,
         *,
         scene_image_paths: Sequence[Path],
+        scene_media_types: Sequence[VisualMediaType],
         mixed_audio_path: Path,
         filtergraph: str,
         encoder: VideoEncoderName,
@@ -198,8 +234,11 @@ class FFmpegRenderer:
         output_path: Path,
     ) -> list[str]:
         cmd: list[str] = [self._ffmpeg_bin, "-hide_banner", "-y"]
-        for img_path in scene_image_paths:
-            cmd.extend(["-i", str(img_path.resolve())])
+        for asset_path, mtype in zip(scene_image_paths, scene_media_types, strict=True):
+            if mtype == "video":
+                cmd.extend(["-stream_loop", "-1", "-i", str(asset_path.resolve())])
+            else:
+                cmd.extend(["-i", str(asset_path.resolve())])
         audio_input_idx = len(scene_image_paths)
         cmd.extend(["-i", str(mixed_audio_path.resolve())])
 
@@ -274,15 +313,25 @@ class FFmpegRenderer:
         work_dir: Path,
         output_mp4_path: Path,
         prefer_qsv: bool = True,
+        scene_media_types: Sequence[VisualMediaType] | None = None,
         cancellation_token: CancellationToken | None = None,
     ) -> RenderResult:
         """Render the final 9:16 MP4 atomically, trying h264_qsv first if requested."""
         if len(scene_image_paths) != len(plan.scenes):
-            msg = f"Expected {len(plan.scenes)} scene images, got {len(scene_image_paths)}."
+            msg = f"Expected {len(plan.scenes)} scene visuals, got {len(scene_image_paths)}."
             raise ValidationGateError(msg)
-        for img in scene_image_paths:
-            if not img.is_file():
-                msg = f"Missing scene visual file: {img}"
+        media_types: list[VisualMediaType] = (
+            list(scene_media_types)
+            if scene_media_types is not None
+            else ["image"] * len(plan.scenes)
+        )
+        if len(media_types) != len(plan.scenes):
+            msg = f"Expected {len(plan.scenes)} scene_media_types, got {len(media_types)}."
+            raise ValidationGateError(msg)
+
+        for asset in scene_image_paths:
+            if not asset.is_file():
+                msg = f"Missing scene visual file: {asset}"
                 raise FileNotFoundError(msg)
         if not mixed_audio_path.is_file():
             msg = f"Missing mixed audio file: {mixed_audio_path}"
@@ -308,6 +357,7 @@ class FFmpegRenderer:
             height=plan.height,
             fps=plan.fps,
             ass_filename=ass_filename,
+            scene_media_types=media_types,
         )
         fg_sha = hashlib.sha256(filtergraph.encode("utf-8")).hexdigest()
 
@@ -328,6 +378,7 @@ class FFmpegRenderer:
                 tmp_mp4.unlink(missing_ok=True)
                 cmd = self._build_encode_command(
                     scene_image_paths=scene_image_paths,
+                    scene_media_types=media_types,
                     mixed_audio_path=mixed_audio_path,
                     filtergraph=filtergraph,
                     encoder=encoder,

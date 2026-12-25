@@ -1,4 +1,4 @@
-"""Phase 4 Production Plane: deterministic media planning, subtitles, mixing, render, and QA."""
+"""Phase 4 Production Plane: deterministic media planning, validation, mixing, render, and QA."""
 
 from media_platform.production.audio import (
     FFmpegAudioMixer,
@@ -51,6 +51,13 @@ from media_platform.production.subtitles import (
     format_ass_timestamp,
     sanitize_ass_text,
 )
+from media_platform.production.visual_validation import (
+    SceneVisualValidationReport,
+    VisualAssetValidator,
+    VisualValidationSummary,
+    evaluate_semantic_relevance,
+    generate_visual_contact_sheet,
+)
 
 __all__ = [
     "DEFAULT_DURATION_POLICY",
@@ -72,14 +79,19 @@ __all__ = [
     "RenderResult",
     "SceneBuildPlan",
     "ScenePlanner",
+    "SceneVisualValidationReport",
     "TechnicalQAGate",
     "TechnicalQAReport",
+    "VisualAssetValidator",
+    "VisualValidationSummary",
     "build_padded_voice_track",
     "build_render_filtergraph",
     "compile_ass_subtitles",
     "compute_xfade_offsets",
     "detect_ffmpeg_version",
+    "evaluate_semantic_relevance",
     "format_ass_timestamp",
+    "generate_visual_contact_sheet",
     "parse_blackdetect_total_sec",
     "parse_ebur128_integrated_lufs",
     "parse_ffprobe_streams",
