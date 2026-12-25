@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import itertools
 import json
 import uuid
 from decimal import Decimal
@@ -31,7 +32,7 @@ def test_production_run_valid_happy_path_transitions() -> None:
         ProductionRunStatus.APPROVED,
         ProductionRunStatus.PUBLISHED,
     ]
-    for src, dst in zip(path, path[1:], strict=False):
+    for src, dst in itertools.pairwise(path):
         assert is_run_transition_allowed(src, dst) is True
         validate_run_transition(src, dst)
 
