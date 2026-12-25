@@ -8,7 +8,10 @@ from media_platform.adapters.media.synthetic import (
     SyntheticTTSAdapter,
     SyntheticVisualAdapter,
 )
-from media_platform.adapters.media.whisper_aligner import FasterWhisperAlignmentAdapter
+from media_platform.adapters.media.whisper_aligner import (
+    FasterWhisperAlignmentAdapter,
+    align_asr_words_to_transcript,
+)
 
 __all__ = [
     "FasterWhisperAlignmentAdapter",
@@ -18,4 +21,5 @@ __all__ = [
     "SyntheticBGMAdapter",
     "SyntheticTTSAdapter",
     "SyntheticVisualAdapter",
+    "align_asr_words_to_transcript",
 ]
