@@ -17,21 +17,27 @@ from media_platform.worker import (
 )
 
 
-def test_parse_ffmpeg_filter_and_encoder_names_ignore_description_text() -> None:
+def test_parse_ffmpeg_filter_and_encoder_names_handle_ffmpeg_5_6_7_and_ignore_descriptions() -> None:
     filters_out = (
+        "  T. = Timeline support\n"
+        "  .S = Slice threading\n"
         " ... zoompan           V->V       Apply Zoom & Pan.\n"
         " T.. sidechaincompress AA->A      Sidechain compressor.\n"
-        " ... otherfilter       V->V       mentions xfade and loudnorm in description\n"
+        " ..  xfade             VV->V      Cross fade (FFmpeg 6/7 2-char flags).\n"
+        " T.  loudnorm          A->A       Loudnorm (FFmpeg 6/7 2-char flags).\n"
+        " ... otherfilter       V->V       mentions ass and blackdetect in description\n"
     )
     encoders_out = (
-        " V..... libx264              H.264 / AVC\n"
+        " V..... = Video\n"
+        " V....D libx264              H.264 / AVC\n"
         " V..... fake_enc             mentions h264_qsv in description\n"
     )
     filters = parse_ffmpeg_filter_names(filters_out)
     encoders = parse_ffmpeg_encoder_names(encoders_out)
 
-    assert filters == {"zoompan", "sidechaincompress", "otherfilter"}
-    assert "xfade" not in filters
+    assert filters == {"zoompan", "sidechaincompress", "xfade", "loudnorm", "otherfilter"}
+    assert "ass" not in filters
+    assert "blackdetect" not in filters
     assert encoders == {"libx264", "fake_enc"}
     assert "h264_qsv" not in encoders
 
@@ -44,16 +50,16 @@ def test_probe_worker_hardware_detects_cpu_qsv_and_piper_safely(
         return f"/usr/bin/{binary}" if binary in {"ffmpeg", "ffprobe", "piper"} else None
 
     fake_filters = (
-        " ... zoompan           V->V       Zoom.\n"
-        " ... xfade             VV->V      Xfade.\n"
-        " T.. sidechaincompress AA->A      Sidechain.\n"
-        " ... loudnorm          A->A       Loudnorm.\n"
-        " ... ass               V->V       ASS.\n"
-        " ... blackdetect       V->V       Black.\n"
-        " ... silencedetect     A->A       Silence.\n"
+        " ..  zoompan           V->V       Zoom.\n"
+        " ..  xfade             VV->V      Xfade.\n"
+        " T.  sidechaincompress AA->A      Sidechain.\n"
+        " ..  loudnorm          A->A       Loudnorm.\n"
+        " ..  ass               V->V       ASS.\n"
+        " ..  blackdetect       V->V       Black.\n"
+        " ..  silencedetect     A->A       Silence.\n"
     )
     fake_encoders = (
-        " V..... libx264              H.264 / AVC\n"
+        " V....D libx264              H.264 / AVC\n"
         " V..... h264_qsv             Intel QSV H.264\n"
     )
 

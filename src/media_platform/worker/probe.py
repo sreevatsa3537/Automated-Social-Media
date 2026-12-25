@@ -10,6 +10,7 @@ from __future__ import annotations
 import importlib.util
 import os
 import platform
+import re
 import shutil
 import socket
 import subprocess
@@ -29,6 +30,11 @@ REQUIRED_FFMPEG_FILTERS = (
     "blackdetect",
     "silencedetect",
 )
+
+# FFmpeg 6/7 uses 2-char filter flags (`..`, `T.`, `.S`, `TS`), while FFmpeg 4/5 uses 3-char (`TSC`).
+_FILTER_FLAGS_RE = re.compile(r"^[TSC.]{2,4}$")
+_FILTER_IO_RE = re.compile(r"^[AVN|]+->[AVN|]+$")
+_ENCODER_FLAGS_RE = re.compile(r"^[VAS][A-Z.]{4,7}$")
 
 
 class WorkerHardwareProbe(BaseModel):
@@ -66,21 +72,25 @@ def _run_probe_cmd(args: list[str], *, timeout_sec: int = 15) -> tuple[int, str,
 
 
 def parse_ffmpeg_filter_names(filters_output: str) -> set[str]:
-    """Parse exact filter tokens from `ffmpeg -hide_banner -filters` (column 2)."""
+    """Parse exact filter tokens from `ffmpeg -hide_banner -filters` across FFmpeg 4/5/6/7+."""
     found: set[str] = set()
     for line in filters_output.splitlines():
         parts = line.strip().split()
-        if len(parts) >= 3 and len(parts[0]) == 3 and "->" in parts[2]:
+        if (
+            len(parts) >= 3
+            and _FILTER_FLAGS_RE.match(parts[0])
+            and _FILTER_IO_RE.match(parts[2])
+        ):
             found.add(parts[1].strip())
     return found
 
 
 def parse_ffmpeg_encoder_names(encoders_output: str) -> set[str]:
-    """Parse exact encoder tokens from `ffmpeg -hide_banner -encoders` (column 2)."""
+    """Parse exact encoder tokens from `ffmpeg -hide_banner -encoders` across FFmpeg versions."""
     found: set[str] = set()
     for line in encoders_output.splitlines():
         parts = line.strip().split()
-        if len(parts) >= 2 and len(parts[0]) == 6 and parts[0][0] in {"V", "A", "S"}:
+        if len(parts) >= 2 and _ENCODER_FLAGS_RE.match(parts[0]) and parts[1] != "=":
             found.add(parts[1].strip())
     return found
 
