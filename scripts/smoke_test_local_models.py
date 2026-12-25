@@ -4,8 +4,12 @@ Kept outside `tests/integration/` so mandatory CI remains fast, deterministic, a
 without downloading multi-hundred-MB model weights.
 
 Usage:
-    uv run --active python scripts/smoke_test_local_models.py --piper-model ./.cache/models/en_US-lessac-medium.onnx
-    uv run --active python scripts/smoke_test_local_models.py --kokoro-model ./.cache/models/kokoro-v1.0.onnx --kokoro-voices ./.cache/models/voices-v1.0.bin --whisper-model base.en
+    uv run --active python scripts/smoke_test_local_models.py \
+        --piper-model ./.cache/models/en_US-lessac-medium.onnx
+    uv run --active python scripts/smoke_test_local_models.py \
+        --kokoro-model ./.cache/models/kokoro-v1.0.onnx \
+        --kokoro-voices ./.cache/models/voices-v1.0.bin \
+        --whisper-model base.en
 """
 
 from __future__ import annotations
