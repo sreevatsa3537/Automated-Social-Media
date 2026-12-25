@@ -143,6 +143,7 @@ def _make_worker(
         visuals=SyntheticVisualAdapter(),
         bgm=SyntheticBGMAdapter(),
         storage=storage,
+        allow_placeholder_visuals=True,
         platform_git_sha="phase4b1-pg",
     )
     return MediaRenderWorker(
@@ -296,6 +297,7 @@ def test_cooperative_cancellation_during_ffmpeg_and_racing_with_commit(
         bgm=SyntheticBGMAdapter(),
         storage=storage,
         renderer=_CancelOnRenderFFmpeg(),
+        allow_placeholder_visuals=True,
         platform_git_sha="phase4b1-cancel",
     )
     scratch_a = tmp_path / "scratch_a"
@@ -345,6 +347,7 @@ def test_cooperative_cancellation_during_ffmpeg_and_racing_with_commit(
         visuals=SyntheticVisualAdapter(),
         bgm=SyntheticBGMAdapter(),
         storage=storage,
+        allow_placeholder_visuals=True,
         platform_git_sha="phase4b1-race",
     )
     scratch_b = tmp_path / "scratch_b"
