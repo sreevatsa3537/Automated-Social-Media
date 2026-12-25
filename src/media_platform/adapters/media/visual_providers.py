@@ -591,7 +591,7 @@ class GeminiVeoVideoAdapter:
                     provider_name="GeminiVeoVideoAdapter",
                 )
 
-            if "error" in op and op["error"]:
+            if op.get("error"):
                 msg = f"Gemini Veo generation failed: {str(op['error'])[:400]}"
                 raise ValidationGateError(msg)
 
