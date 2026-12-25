@@ -21,9 +21,12 @@ from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.orm import Session, sessionmaker
 
 from media_platform.core.errors import SecurityViolationError, ValidationGateError
+from media_platform.core.logging import bind_log_context, get_logger
 from media_platform.db.models.core import Job, JobStatus, Worker, WorkerStatus
 from media_platform.db.session import session_scope
 from media_platform.ports.queue import HeartbeatResult, LeasedJob, TaskQueuePort
+
+logger = get_logger(__name__)
 
 MIN_LEASE_SECONDS = 5
 MAX_BACKOFF_SECONDS = 300
@@ -145,6 +148,17 @@ class PostgresJobQueue:
         )
         inserted_id = session.scalar(insert_stmt)
         if inserted_id is not None:
+            with bind_log_context(
+                workspace_id=workspace_id,
+                production_run_id=production_run_id,
+                job_id=inserted_id,
+            ):
+                logger.info(
+                    "job_enqueued",
+                    job_type=job_type,
+                    priority=priority,
+                    required_capabilities=normalized_caps,
+                )
             return inserted_id
 
         existing = session.scalar(
@@ -250,6 +264,20 @@ class PostgresJobQueue:
         claimed_job.attempt_count += 1
         worker.last_heartbeat_at = db_now
         session.flush()
+
+        with bind_log_context(
+            workspace_id=claimed_job.workspace_id,
+            production_run_id=claimed_job.production_run_id,
+            job_id=claimed_job.id,
+            worker_id=worker_id,
+            fencing_token=claimed_job.fencing_token,
+        ):
+            logger.info(
+                "job_claimed",
+                job_type=claimed_job.job_type,
+                attempt_count=claimed_job.attempt_count,
+                lease_seconds=lease_seconds,
+            )
 
         return LeasedJob(
             job_id=claimed_job.id,
@@ -361,6 +389,14 @@ class PostgresJobQueue:
             job.lease_expires_at = None
             job.completed_at = db_now
             session.flush()
+            with bind_log_context(
+                workspace_id=job.workspace_id,
+                production_run_id=job.production_run_id,
+                job_id=job.id,
+                worker_id=worker_id,
+                fencing_token=fencing_token,
+            ):
+                logger.info("job_heartbeat_cancelled")
             return HeartbeatResult(lease_expires_at=db_now, should_cancel=True)
 
         new_expiry = db_now + timedelta(seconds=lease_seconds)
@@ -369,6 +405,14 @@ class PostgresJobQueue:
         if checkpoint_state is not None:
             job.checkpoint_state = checkpoint_state
         session.flush()
+        with bind_log_context(
+            workspace_id=job.workspace_id,
+            production_run_id=job.production_run_id,
+            job_id=job.id,
+            worker_id=worker_id,
+            fencing_token=fencing_token,
+        ):
+            logger.debug("job_heartbeat", lease_seconds=lease_seconds)
         return HeartbeatResult(lease_expires_at=new_expiry, should_cancel=False)
 
     def heartbeat_job(
@@ -482,6 +526,15 @@ class PostgresJobQueue:
         job.lease_expires_at = None
         session.flush()
 
+        with bind_log_context(
+            workspace_id=job.workspace_id,
+            production_run_id=job.production_run_id,
+            job_id=job.id,
+            worker_id=worker_id,
+            fencing_token=fencing_token,
+        ):
+            logger.info("job_completed", job_type=job.job_type, attempt_count=job.attempt_count)
+
     def complete_job(
         self,
         *,
@@ -528,19 +581,38 @@ class PostgresJobQueue:
             job.status = JobStatus.CANCELLED.value
             job.completed_at = db_now
             session.flush()
-            return JobStatus.CANCELLED
-
-        if retryable and job.attempt_count < job.max_attempts:
+            next_status = JobStatus.CANCELLED
+            delay_sec = 0.0
+        elif retryable and job.attempt_count < job.max_attempts:
             delay_sec = _compute_jittered_backoff(base_backoff_seconds, job.attempt_count)
             job.status = JobStatus.PENDING.value
             job.available_at = db_now + timedelta(seconds=delay_sec)
             session.flush()
-            return JobStatus.PENDING
+            next_status = JobStatus.PENDING
+        else:
+            delay_sec = 0.0
+            job.status = JobStatus.QUARANTINED_DEAD_LETTER.value
+            job.completed_at = db_now
+            session.flush()
+            next_status = JobStatus.QUARANTINED_DEAD_LETTER
 
-        job.status = JobStatus.QUARANTINED_DEAD_LETTER.value
-        job.completed_at = db_now
-        session.flush()
-        return JobStatus.QUARANTINED_DEAD_LETTER
+        with bind_log_context(
+            workspace_id=job.workspace_id,
+            production_run_id=job.production_run_id,
+            job_id=job.id,
+            worker_id=worker_id,
+            fencing_token=fencing_token,
+        ):
+            logger.warning(
+                "job_failed",
+                job_type=job.job_type,
+                next_status=next_status.value,
+                retryable=retryable,
+                attempt_count=job.attempt_count,
+                backoff_seconds=round(delay_sec, 2),
+                error=error_message[:500],
+            )
+        return next_status
 
     def fail_job(
         self,
@@ -595,6 +667,13 @@ class PostgresJobQueue:
             job.status = JobStatus.CANCELLED.value
             job.completed_at = db_now
         session.flush()
+
+        with bind_log_context(
+            workspace_id=workspace_id,
+            production_run_id=job.production_run_id,
+            job_id=job.id,
+        ):
+            logger.info("job_cancelled", status=job.status, reason=reason[:300])
         return True
 
     def cancel_job(
@@ -641,6 +720,8 @@ class PostgresJobQueue:
                 job.available_at = db_now
             reclaimed += 1
         session.flush()
+        if reclaimed > 0:
+            logger.warning("expired_leases_reclaimed", reclaimed_count=reclaimed)
         return reclaimed
 
     def reclaim_expired_leases(self) -> int:

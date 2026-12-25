@@ -25,6 +25,7 @@ from sqlalchemy.orm import Session
 
 from media_platform.core.config import MIN_SIGNING_KEY_LENGTH
 from media_platform.core.errors import SecurityViolationError
+from media_platform.core.logging import bind_log_context, get_logger
 from media_platform.db.models.core import (
     ApprovalDecision,
     ApprovalRecord,
@@ -33,6 +34,8 @@ from media_platform.db.models.core import (
     ProductionRun,
 )
 from media_platform.ports.storage import validate_sha256_hex
+
+logger = get_logger(__name__)
 
 MIN_SIGNING_KEY_UNIQUE_CHARS = 8
 CURRENT_SIGNATURE_VERSION = "v2"
@@ -405,6 +408,19 @@ class ApprovalService:
             )
         )
         session.flush()
+
+        with bind_log_context(
+            workspace_id=bundle.workspace_id,
+            production_run_id=bundle.production_run_id,
+        ):
+            logger.info(
+                "approval_recorded",
+                approval_id=str(approval_id),
+                decision=decision.value,
+                reviewer_id=actor,
+                signing_key_id=self._signing_key_id,
+                signature_version=CURRENT_SIGNATURE_VERSION,
+            )
         return record
 
     def verify_publish_authorization(
@@ -462,3 +478,14 @@ class ApprovalService:
         if not hmac.compare_digest(record.approved_bundle_sha256.lower(), live_bundle_sha):
             msg = "Publish blocked: publish metadata or channel changed after human approval."
             raise SecurityViolationError(msg, context={"approval_id": str(record.id)})
+
+        with bind_log_context(
+            workspace_id=live_bundle.workspace_id,
+            production_run_id=live_bundle.production_run_id,
+        ):
+            logger.info(
+                "approval_verified",
+                approval_id=str(record.id),
+                reviewer_id=record.reviewer_id,
+                signature_version=version,
+            )
