@@ -110,9 +110,6 @@ def test_scene_planner_rejects_non_contiguous_indices() -> None:
 def test_ass_subtitle_compiler_sanitizes_injections_and_enforces_margin_floor(
     tmp_path: Path,
 ) -> None:
-    assert sanitize_ass_text(r"{\pos(0,0)\fnEvil}Hello\Nworld\x07!") == "Hello world\\x07!"[:12] or (
-        "{" not in sanitize_ass_text(r"{\pos(0,0)}Hello\Nworld")
-    )
     cleaned = sanitize_ass_text("{\\pos(0,0)\\fnEvil}Hello\\Nworld\x00\t{stray}")
     assert cleaned == "Hello world"
     assert format_ass_timestamp(65.234) == "0:01:05.23"

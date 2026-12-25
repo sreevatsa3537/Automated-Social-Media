@@ -159,7 +159,7 @@ class SyntheticTTSAdapter:
             raise ValidationGateError(msg)
 
         duration_sec = round(max(1.2, len(words) / self._wps), 3)
-        total_samples = int(round(duration_sec * _SAMPLE_RATE_HZ))
+        total_samples = round(duration_sec * _SAMPLE_RATE_HZ)
 
         seed = hashlib.sha256(f"{voice_id}:{cleaned}".encode()).digest()
         base_hz = 165.0 + float(seed[0] % 75)
@@ -348,7 +348,7 @@ class SyntheticBGMAdapter:
             raise ValidationGateError(msg)
 
         cleaned_mood = mood.strip().lower() or "dark_tension"
-        total_samples = int(round(duration_sec * _SAMPLE_RATE_HZ))
+        total_samples = round(duration_sec * _SAMPLE_RATE_HZ)
         seed = hashlib.sha256(cleaned_mood.encode("utf-8")).digest()
         drone_hz = 55.0 + float(seed[0] % 35)
         fifth_hz = drone_hz * 1.5

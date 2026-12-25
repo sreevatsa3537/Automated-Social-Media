@@ -174,7 +174,8 @@ class TechnicalQAGate:
 
         if width != expected_width or height != expected_height:
             failures.append(
-                f"Resolution mismatch: got {width}x{height}, expected {expected_width}x{expected_height}."
+                f"Resolution mismatch: got {width}x{height}, "
+                f"expected {expected_width}x{expected_height}."
             )
         if abs(fps - float(expected_fps)) > 0.5:
             failures.append(f"FPS out of tolerance: got {fps}, expected {expected_fps} +/- 0.5.")
@@ -188,7 +189,8 @@ class TechnicalQAGate:
             failures.append("Non-positive stream duration detected.")
         elif av_delta_ms >= self._max_av_sync_delta_ms:
             failures.append(
-                f"A/V sync delta {av_delta_ms:.2f}ms exceeds limit (< {self._max_av_sync_delta_ms}ms)."
+                f"A/V sync delta {av_delta_ms:.2f}ms exceeds limit "
+                f"(< {self._max_av_sync_delta_ms}ms)."
             )
 
         if integrated_lufs is None:
@@ -202,7 +204,8 @@ class TechnicalQAGate:
                 )
             elif lufs_diff > 1.0:
                 warnings.append(
-                    f"Integrated loudness {integrated_lufs:.2f} LUFS slightly drifted from {target_lufs:.1f}."
+                    f"Integrated loudness {integrated_lufs:.2f} LUFS slightly drifted "
+                    f"from {target_lufs:.1f}."
                 )
 
         if black_total_sec > self._max_black_sec:
