@@ -10,6 +10,8 @@ import pytest
 from pydantic import SecretStr
 
 from media_platform.control.workers import (
+    ALLOWED_WORKER_STATUS_TRANSITIONS,
+    PERMANENTLY_REVOKED_TOKEN_HASH,
     RegisteredWorker,
     WorkerSnapshot,
     generate_worker_token,
@@ -19,7 +21,7 @@ from media_platform.control.workers import (
 )
 from media_platform.core.errors import SecurityViolationError, ValidationGateError
 from media_platform.core.logging import REDACTED, bind_log_context, configure_logging, get_logger
-from media_platform.db.models.core import WorkerStatus
+from media_platform.db.models.core import Worker, WorkerStatus
 
 
 def test_worker_token_generation_hashing_and_constant_time_verification() -> None:
@@ -39,14 +41,24 @@ def test_worker_token_generation_hashing_and_constant_time_verification() -> Non
     assert verify_worker_token(cred_b, digest_1) is False
     assert verify_worker_token(f" {cred_a} ", digest_1) is False
     assert verify_worker_token("", digest_1) is False
+    assert verify_worker_token(cred_a, PERMANENTLY_REVOKED_TOKEN_HASH) is False
     assert verify_worker_token(cred_a, "sha256$invalid") is False
     assert verify_worker_token(cred_a, "scrypt$16384$8$1$not-hex$not-hex") is False
+    # Excessive memory/work factor rejected fail-closed
+    oversized = f"scrypt$131072$16$4${'ab' * 16}${'cd' * 32}"
+    assert verify_worker_token(cred_a, oversized) is False
 
     with pytest.raises(SecurityViolationError, match="at least 32 characters"):
         hash_worker_token("short-value")
 
     with pytest.raises(SecurityViolationError, match="whitespace"):
         hash_worker_token(f" {cred_a}")
+
+
+def test_worker_status_transition_policy_forbids_direct_unquarantine() -> None:
+    assert ALLOWED_WORKER_STATUS_TRANSITIONS[WorkerStatus.QUARANTINED] == frozenset()
+    assert WorkerStatus.QUARANTINED in ALLOWED_WORKER_STATUS_TRANSITIONS[WorkerStatus.ONLINE]
+    assert WorkerStatus.QUARANTINED in ALLOWED_WORKER_STATUS_TRANSITIONS[WorkerStatus.OFFLINE]
 
 
 def test_normalize_capabilities_deduplicates_lowercases_and_blocks_invalid() -> None:
@@ -56,6 +68,32 @@ def test_normalize_capabilities_deduplicates_lowercases_and_blocks_invalid() -> 
     for bad in ("", "   ", "bad space", "../escape", "ffmpeg;rm -rf /"):
         with pytest.raises(ValidationGateError, match="Invalid worker capability"):
             normalize_capabilities([bad])
+
+
+def test_worker_snapshot_separates_verified_and_declared_capabilities() -> None:
+    now = datetime.now(UTC)
+    orm_worker = Worker(
+        id=uuid.uuid4(),
+        hostname="yoga-pro-7",
+        os_platform="windows-11",
+        app_version="0.1.0",
+        protocol_version="1.0",
+        capabilities=["kokoro_onnx"],
+        hardware_specs={
+            "capability_report": {
+                "declared_capabilities": ["ffmpeg_qsv", "kokoro_onnx"],
+                "probe_version": "probe-1.0",
+            }
+        },
+        status=WorkerStatus.ONLINE.value,
+        token_hash=PERMANENTLY_REVOKED_TOKEN_HASH,
+        last_heartbeat_at=now,
+        created_at=now,
+    )
+    snap = WorkerSnapshot.from_orm_worker(orm_worker)
+    assert snap.capabilities == ("kokoro_onnx",)
+    assert snap.declared_capabilities == ("ffmpeg_qsv", "kokoro_onnx")
+    assert snap.capability_probe_version == "probe-1.0"
 
 
 def test_registered_worker_redacts_bearer_token_in_repr_and_structured_logs(
