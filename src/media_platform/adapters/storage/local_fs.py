@@ -122,7 +122,6 @@ class LocalObjectStorageAdapter:
 
             if immutable:
                 try:
-                    # Atomic OS-level create-only hardlink: never overwrites an existing object.
                     _long_path(dest).hardlink_to(_long_path(tmp_path))
                 except FileExistsError as exc:
                     if dest.is_symlink():
@@ -206,6 +205,25 @@ class LocalObjectStorageAdapter:
 
     def exists(self, object_key: str) -> bool:
         return _long_path(self._resolve_object_path(object_key)).is_file()
+
+    def list_object_keys(self, prefix: str = "") -> list[str]:
+        if not self._root_dir.exists():
+            return []
+        clean_prefix = prefix.lstrip("/")
+        if ".." in clean_prefix.split("/") or "\\" in clean_prefix:
+            msg = f"Unsafe prefix rejected in list_object_keys: '{prefix}'"
+            raise SecurityViolationError(msg)
+
+        keys: list[str] = []
+        for path in self._root_dir.rglob("*"):
+            if path.is_symlink() or not path.is_file():
+                continue
+            if path.name.startswith(".") and path.name.endswith(".tmp"):
+                continue
+            rel = path.relative_to(self._root_dir).as_posix()
+            if not clean_prefix or rel.startswith(clean_prefix):
+                keys.append(rel)
+        return sorted(keys)
 
     def delete_object(self, object_key: str) -> None:
         _long_path(self._resolve_object_path(object_key)).unlink(missing_ok=True)
