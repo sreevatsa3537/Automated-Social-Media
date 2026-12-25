@@ -83,8 +83,9 @@ def run_cancellable_subprocess(
     """Execute a shell-free subprocess while polling for cooperative cancellation and timeout.
 
     - Strictly enforces `shell=False` and rejects NUL bytes in arguments.
-    - Drains stdout and stderr in daemon reader threads so verbose FFmpeg logs cannot deadlock pipes.
-    - Terminates and reaps the child process cleanly on cancellation or timeout on Windows & Linux.
+    - When `cancellation_token` is provided, uses `Popen` with threaded stdout/stderr draining
+      so active child processes can be terminated promptly on Windows and Linux.
+    - When `cancellation_token` is None, delegates to `subprocess.run(..., shell=False)`.
     """
     if not cmd:
         msg = "Subprocess command must be non-empty."
@@ -100,13 +101,36 @@ def run_cancellable_subprocess(
             raise SecurityViolationError(msg)
         cmd_list.append(arg)
 
-    if cancellation_token is not None:
-        cancellation_token.raise_if_cancelled(stage)
+    resolved_cwd = str(cwd.resolve()) if cwd is not None else None
+
+    if cancellation_token is None:
+        try:
+            return subprocess.run(
+                cmd_list,
+                cwd=resolved_cwd,
+                input=input_text,
+                capture_output=True,
+                text=True,
+                timeout=timeout_sec,
+                shell=False,
+                check=False,
+            )
+        except FileNotFoundError as exc:
+            msg = f"Required executable not found: '{cmd_list[0]}'."
+            raise ValidationGateError(msg, context={"executable": cmd_list[0]}) from exc
+        except subprocess.TimeoutExpired as exc:
+            msg = f"Subprocess '{cmd_list[0]}' timed out after {timeout_sec}s at stage '{stage}'."
+            raise ValidationGateError(
+                msg,
+                context={"executable": cmd_list[0], "stage": stage, "timeout_sec": timeout_sec},
+            ) from exc
+
+    cancellation_token.raise_if_cancelled(stage)
 
     try:
         proc = subprocess.Popen(
             cmd_list,
-            cwd=str(cwd.resolve()) if cwd is not None else None,
+            cwd=resolved_cwd,
             stdin=subprocess.PIPE if input_text is not None else subprocess.DEVNULL,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
@@ -138,7 +162,7 @@ def run_cancellable_subprocess(
             ret = proc.poll()
             if ret is not None:
                 break
-            if cancellation_token is not None and cancellation_token.is_cancelled():
+            if cancellation_token.is_cancelled():
                 _terminate_process_safely(proc)
                 t_out.join(timeout=2.0)
                 t_err.join(timeout=2.0)
@@ -147,7 +171,9 @@ def run_cancellable_subprocess(
                 _terminate_process_safely(proc)
                 t_out.join(timeout=2.0)
                 t_err.join(timeout=2.0)
-                msg = f"Subprocess '{cmd_list[0]}' timed out after {timeout_sec}s at stage '{stage}'."
+                msg = (
+                    f"Subprocess '{cmd_list[0]}' timed out after {timeout_sec}s at stage '{stage}'."
+                )
                 raise ValidationGateError(
                     msg,
                     context={"executable": cmd_list[0], "stage": stage, "timeout_sec": timeout_sec},

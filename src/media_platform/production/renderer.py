@@ -11,7 +11,6 @@ from __future__ import annotations
 
 import hashlib
 import re
-import subprocess
 import uuid
 from collections.abc import Sequence
 from pathlib import Path
@@ -19,6 +18,10 @@ from typing import Literal
 
 from media_platform.core.errors import SecurityViolationError, ValidationGateError
 from media_platform.core.logging import get_logger
+from media_platform.production.cancellation import (
+    CancellationToken,
+    run_cancellable_subprocess,
+)
 from media_platform.production.schemas import PlannedScene, RenderResult, SceneBuildPlan
 
 logger = get_logger(__name__)
@@ -152,20 +155,19 @@ def build_render_filtergraph(
     return ";".join(segments)
 
 
-def detect_ffmpeg_version(*, ffmpeg_bin: str = "ffmpeg", timeout_sec: int = 15) -> str:
+def detect_ffmpeg_version(
+    *,
+    ffmpeg_bin: str = "ffmpeg",
+    timeout_sec: int = 15,
+    cancellation_token: CancellationToken | None = None,
+) -> str:
     """Return the first line of `ffmpeg -version` (bounded to 128 chars)."""
-    try:
-        completed = subprocess.run(
-            [ffmpeg_bin, "-version"],
-            capture_output=True,
-            text=True,
-            timeout=timeout_sec,
-            shell=False,
-            check=False,
-        )
-    except FileNotFoundError as exc:
-        msg = f"FFmpeg binary not found: '{ffmpeg_bin}'."
-        raise ValidationGateError(msg) from exc
+    completed = run_cancellable_subprocess(
+        [ffmpeg_bin, "-version"],
+        timeout_sec=float(timeout_sec),
+        cancellation_token=cancellation_token,
+        stage="ffmpeg_version",
+    )
     first_line = (completed.stdout or completed.stderr).splitlines()
     if completed.returncode != 0 or not first_line:
         msg = f"Failed to detect FFmpeg version (exit={completed.returncode})."
@@ -272,12 +274,11 @@ class FFmpegRenderer:
         work_dir: Path,
         output_mp4_path: Path,
         prefer_qsv: bool = True,
+        cancellation_token: CancellationToken | None = None,
     ) -> RenderResult:
         """Render the final 9:16 MP4 atomically, trying h264_qsv first if requested."""
         if len(scene_image_paths) != len(plan.scenes):
-            msg = (
-                f"Expected {len(plan.scenes)} scene images, got {len(scene_image_paths)}."
-            )
+            msg = f"Expected {len(plan.scenes)} scene images, got {len(scene_image_paths)}."
             raise ValidationGateError(msg)
         for img in scene_image_paths:
             if not img.is_file():
@@ -290,8 +291,14 @@ class FFmpegRenderer:
             msg = f"Missing ASS subtitle file: {ass_subtitle_path}"
             raise FileNotFoundError(msg)
 
+        if cancellation_token is not None:
+            cancellation_token.raise_if_cancelled("render_prepare")
+
         ass_filename = _validate_ass_filename(ass_subtitle_path, work_dir)
-        ffmpeg_version = detect_ffmpeg_version(ffmpeg_bin=self._ffmpeg_bin)
+        ffmpeg_version = detect_ffmpeg_version(
+            ffmpeg_bin=self._ffmpeg_bin,
+            cancellation_token=cancellation_token,
+        )
         filtergraph = build_render_filtergraph(
             scenes=plan.scenes,
             clip_durations=clip_durations,
@@ -316,6 +323,8 @@ class FFmpegRenderer:
         last_stderr = ""
         try:
             for encoder in encoders_to_try:
+                if cancellation_token is not None:
+                    cancellation_token.raise_if_cancelled(f"render_{encoder}")
                 tmp_mp4.unlink(missing_ok=True)
                 cmd = self._build_encode_command(
                     scene_image_paths=scene_image_paths,
@@ -325,14 +334,12 @@ class FFmpegRenderer:
                     fps=plan.fps,
                     output_path=tmp_mp4,
                 )
-                completed = subprocess.run(
+                completed = run_cancellable_subprocess(
                     cmd,
-                    cwd=str(work_dir.resolve()),
-                    capture_output=True,
-                    text=True,
-                    timeout=self._timeout_sec,
-                    shell=False,
-                    check=False,
+                    timeout_sec=float(self._timeout_sec),
+                    cwd=work_dir,
+                    cancellation_token=cancellation_token,
+                    stage=f"render_{encoder}",
                 )
                 if completed.returncode == 0 and tmp_mp4.is_file() and tmp_mp4.stat().st_size > 0:
                     selected_encoder = encoder
