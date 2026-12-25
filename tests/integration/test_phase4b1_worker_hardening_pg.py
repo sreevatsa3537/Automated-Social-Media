@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+import hashlib
 import os
 import threading
 import uuid
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
@@ -36,7 +38,6 @@ from media_platform.db.models.core import (
     Channel,
     Job,
     JobStatus,
-    ProductionRun,
     ProductionRunStatus,
     Workspace,
 )
@@ -205,8 +206,6 @@ def test_package_to_production_run_strict_binding_rejects_all_mismatches(
     )
 
     def _lease(ws_id: uuid.UUID, r_id: uuid.UUID, pkg: ProductionPackageV1 | None) -> LeasedJob:
-        from datetime import UTC, datetime, timedelta
-
         return LeasedJob(
             job_id=uuid.uuid4(),
             workspace_id=ws_id,
@@ -286,7 +285,6 @@ def test_cooperative_cancellation_during_ffmpeg_and_racing_with_commit(
 
     class _CancelOnRenderFFmpeg(FFmpegRenderer):
         def render(self, **kwargs: Any) -> Any:
-            # Cancel job in DB and trigger token shortly after FFmpeg launches
             queue.cancel_job(workspace_id=ws_id, job_id=job_a_id, reason="operator mid-render stop")
 
             def _fire() -> None:
@@ -344,7 +342,6 @@ def test_cooperative_cancellation_during_ffmpeg_and_racing_with_commit(
     class _CancelRightAfterPipeline(MediaProductionPipeline):
         def produce_package(self, **kwargs: Any) -> Any:
             res = super().produce_package(**kwargs)
-            # Simulate operator cancel landing immediately after pipeline returns before UoW commit
             queue.cancel_job(workspace_id=ws_id, job_id=job_b_id, reason="cancel racing commit")
             return res
 
@@ -421,8 +418,6 @@ def test_storage_orphan_gc_preserves_shared_and_active_objects_and_cleans_orphan
     # 2. Upload an unreferenced orphan object (simulating a failed/stale attempt's unique output)
     orphan_file = tmp_path / "orphan_unique.bin"
     orphan_file.write_bytes(b"failed-attempt-unique-orphan-bytes-" + uuid.uuid4().bytes)
-    import hashlib
-
     orphan_sha = hashlib.sha256(orphan_file.read_bytes()).hexdigest()
     orphan_key = build_content_addressed_key(
         workspace_id=ws_id,

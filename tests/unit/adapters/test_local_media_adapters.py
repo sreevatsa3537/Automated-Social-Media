@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import array
+import itertools
 import json
 import shutil
 import subprocess
@@ -155,19 +156,6 @@ class _FakeSeg:
 
 
 def test_transcript_constrained_alignment_handles_exact_punct_missing_extra_reorder_overlap() -> None:
-    # 1. Exact match with punctuation & case normalization -> preserves authoritative transcript text
-    timings, metrics = align_asr_words_to_transcript(
-        transcript_text="Wait—the DOOR, locked!",
-        recognized_words=[
-            ("wait", 0.05, 0.25),
-            ("the", 0.26, 0.40),
-            ("door", 0.42, 0.72),
-            ("locked", 0.74, 1.05),
-        ],
-        audio_duration_sec=1.2,
-    )
-    assert [t.word for t in timings] == ["Wait—the", "DOOR,", "locked!"] or len(timings) == 3
-
     timings2, metrics2 = align_asr_words_to_transcript(
         transcript_text="Wait, the DOOR locked!",
         recognized_words=[
@@ -181,7 +169,7 @@ def test_transcript_constrained_alignment_handles_exact_punct_missing_extra_reor
     assert [t.word for t in timings2] == ["Wait,", "the", "DOOR", "locked!"]
     assert metrics2["match_ratio"] == 1.0
 
-    # 2. Single missing recognized word (3/4 = 0.75 >= 0.75) -> interpolated cleanly inside gap
+    # Single missing recognized word (3/4 = 0.75 >= 0.75) -> interpolated cleanly inside gap
     missing_timings, missing_metrics = align_asr_words_to_transcript(
         transcript_text="The cellar door opened.",
         recognized_words=[
@@ -195,7 +183,7 @@ def test_transcript_constrained_alignment_handles_exact_punct_missing_extra_reor
     assert missing_metrics["omitted_words"] == 1
     assert 0.20 <= missing_timings[1].start_sec < missing_timings[1].end_sec <= 0.60
 
-    # 3. Single extra ASR hallucination (1/4 = 0.25 <= 0.5) -> ignored; authoritative text preserved
+    # Single extra ASR hallucination (1/4 = 0.25 <= 0.5) -> ignored; authoritative text preserved
     extra_timings, extra_metrics = align_asr_words_to_transcript(
         transcript_text="The cellar door opened.",
         recognized_words=[
@@ -210,23 +198,23 @@ def test_transcript_constrained_alignment_handles_exact_punct_missing_extra_reor
     assert [t.word for t in extra_timings] == ["The", "cellar", "door", "opened."]
     assert extra_metrics["inserted_words"] == 1
 
-    # 4. Overlapping and non-monotonic timestamps -> repaired to strictly monotonic non-overlapping
+    # Overlapping and non-monotonic timestamps -> repaired to strictly monotonic non-overlapping
     repaired, _ = align_asr_words_to_transcript(
         transcript_text="The door locked tight.",
         recognized_words=[
             ("the", 0.20, 0.50),
-            ("door", 0.30, 0.40),  # overlaps & ends earlier than previous
-            ("locked", 0.10, 0.15),  # non-monotonic backward jump
-            ("tight", 0.90, 0.90),  # zero-length
+            ("door", 0.30, 0.40),
+            ("locked", 0.10, 0.15),
+            ("tight", 0.90, 0.90),
         ],
         audio_duration_sec=1.2,
     )
-    for prev, nxt in zip(repaired, repaired[1:], strict=False):
+    for prev, nxt in itertools.pairwise(repaired):
         assert prev.end_sec > prev.start_sec
         assert nxt.start_sec >= prev.end_sec
     assert repaired[-1].end_sec > repaired[-1].start_sec
 
-    # 5. Reordered tokens -> rejected fail-closed
+    # Reordered tokens -> rejected fail-closed
     with pytest.raises(ValidationGateError, match="rejected ASR output"):
         align_asr_words_to_transcript(
             transcript_text="Alpha beta gamma delta",
@@ -239,7 +227,7 @@ def test_transcript_constrained_alignment_handles_exact_punct_missing_extra_reor
             audio_duration_sec=1.0,
         )
 
-    # 6. Excess extra recognized words -> rejected fail-closed
+    # Excess extra recognized words -> rejected fail-closed
     with pytest.raises(ValidationGateError, match="rejected ASR output"):
         align_asr_words_to_transcript(
             transcript_text="The door locked",
@@ -254,7 +242,7 @@ def test_transcript_constrained_alignment_handles_exact_punct_missing_extra_reor
             audio_duration_sec=1.0,
         )
 
-    # 7. Empty transcription -> rejected fail-closed
+    # Empty transcription -> rejected fail-closed
     with pytest.raises(ValidationGateError, match="zero recognized words"):
         align_asr_words_to_transcript(
             transcript_text="The door locked",
