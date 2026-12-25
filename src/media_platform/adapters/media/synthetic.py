@@ -1,7 +1,8 @@
-"""Zero-cost deterministic local media adapters for Phase 4A testing and offline rendering.
+"""Zero-cost deterministic local media adapters for automated testing only.
 
-Produces valid 48 kHz mono 16-bit PCM WAV files, word-timed alignment JSON, and 24-bit RGB
-PNG visuals using only the Python standard library (zero external API calls or model weights).
+IMPORTANT: `SyntheticVisualAdapter` generates geometric color-band placeholders (`is_placeholder=True`)
+strictly for deterministic unit/CI tests. Production pipelines and CLIs MUST reject placeholders
+unless explicitly opted in for automated test harnesses.
 """
 
 from __future__ import annotations
@@ -110,7 +111,6 @@ def _write_deterministic_rgb_png(
         pixel = bytes((r, g, b))
         row_pixels = bytearray(pixel * width)
 
-        # Add a crisp vertical architectural light bar for visible zoompan/xfade motion
         bar_end = min(width, stripe_x + stripe_w)
         bar_pixel = bytes(
             (
@@ -166,10 +166,9 @@ class SyntheticTTSAdapter:
         harmonic_hz = base_hz * 2.02
         syllable_hz = 3.2 + (seed[1] % 20) / 10.0
 
-        # Precompute a 1-second periodic tone table and tile across target duration for speed.
         one_sec = array.array("h")
         two_pi = 2.0 * math.pi
-        amp = 8200.0  # ~ -15 dBFS RMS speech-like level
+        amp = 8200.0
         for idx in range(_SAMPLE_RATE_HZ):
             t = idx / float(_SAMPLE_RATE_HZ)
             env = 0.65 + 0.35 * abs(math.sin(two_pi * syllable_hz * t))
@@ -186,7 +185,6 @@ class SyntheticTTSAdapter:
         if rem:
             samples.extend(one_sec[:rem])
 
-        # Apply brief 15 ms fade-in / fade-out to avoid click artifacts.
         fade_samples = min(720, len(samples) // 4)
         for i in range(fade_samples):
             scale = i / float(max(1, fade_samples))
@@ -287,7 +285,7 @@ class ProportionalAlignmentAdapter:
 
 
 class SyntheticVisualAdapter:
-    """Deterministic zero-cost visual adapter writing non-black 9:16 noir PNG scene stills."""
+    """Test-only placeholder visual adapter writing geometric PNG stills (`is_placeholder=True`)."""
 
     def generate_scene_visual(
         self,
@@ -297,7 +295,12 @@ class SyntheticVisualAdapter:
         width: int,
         height: int,
         output_path: Path,
+        narration_text: str = "",
+        camera_motion: str = "static",
+        target_duration_sec: float = 4.0,
+        scene_context: str = "",
     ) -> SceneVisualResult:
+        _ = (narration_text, camera_motion, target_duration_sec, scene_context)
         cleaned = visual_prompt.strip()
         if not cleaned:
             msg = "visual_prompt must be non-empty."
@@ -323,6 +326,7 @@ class SyntheticVisualAdapter:
         return SceneVisualResult(
             scene_index=scene_index,
             image_path=output_path,
+            media_type="image",
             width=width,
             height=height,
             sha256_hash=sha256_hash,
@@ -330,6 +334,10 @@ class SyntheticVisualAdapter:
             model_id="synthetic-noir-png-v1",
             model_version="1.0",
             params_hash=params_hash,
+            prompt_used=cleaned,
+            provider_asset_id=f"synthetic:{scene_index}",
+            is_placeholder=True,
+            provider_metadata={"placeholder": True, "warning": "test_only_geometric_placeholder"},
         )
 
 
@@ -355,7 +363,7 @@ class SyntheticBGMAdapter:
 
         one_sec = array.array("h")
         two_pi = 2.0 * math.pi
-        amp = 3200.0  # Subtle ambient bed (~ -23 dBFS) ready for sidechain ducking
+        amp = 3200.0
         for idx in range(_SAMPLE_RATE_HZ):
             t = idx / float(_SAMPLE_RATE_HZ)
             pulse = 0.7 + 0.3 * math.sin(two_pi * 1.0 * t)

@@ -1,4 +1,4 @@
-"""External integration ports (Python Protocols) decoupling domain logic from vendors."""
+"""External Integration Plane Protocol interfaces (LLM, media, queue, storage)."""
 
 from media_platform.ports.llm import (
     BudgetEnforcerPort,
@@ -6,7 +6,7 @@ from media_platform.ports.llm import (
     LLMProviderPort,
     LLMRequest,
     LLMResponse,
-    LLMUsage,
+    LLMTaskKind,
     ModelProfile,
     ModelProfileRegistry,
     StructuredGenerationResult,
@@ -17,11 +17,14 @@ from media_platform.ports.media import (
     BGMAudioResult,
     BGMProviderPort,
     ForcedAlignmentPort,
+    SceneVisualPromptSpec,
     SceneVisualResult,
     SpeechSynthesisResult,
     TTSProviderPort,
     VisualGeneratorPort,
+    VisualMediaType,
     WordTiming,
+    build_scene_visual_prompt,
 )
 from media_platform.ports.queue import HeartbeatResult, LeasedJob, TaskQueuePort
 from media_platform.ports.storage import (
@@ -46,11 +49,12 @@ __all__ = [
     "LLMProviderPort",
     "LLMRequest",
     "LLMResponse",
-    "LLMUsage",
+    "LLMTaskKind",
     "LeasedJob",
     "ModelProfile",
     "ModelProfileRegistry",
     "ObjectStoragePort",
+    "SceneVisualPromptSpec",
     "SceneVisualResult",
     "SpeechSynthesisResult",
     "StructuredGenerationResult",
@@ -58,8 +62,10 @@ __all__ = [
     "TTSProviderPort",
     "TaskQueuePort",
     "VisualGeneratorPort",
+    "VisualMediaType",
     "WordTiming",
     "build_content_addressed_key",
+    "build_scene_visual_prompt",
     "validate_object_key",
     "validate_sha256_hex",
 ]
