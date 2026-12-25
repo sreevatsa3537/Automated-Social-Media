@@ -21,7 +21,6 @@ import subprocess
 import uuid
 from collections.abc import Sequence
 from pathlib import Path
-from typing import Any
 
 from pydantic import BaseModel, ConfigDict, Field
 
@@ -343,7 +342,6 @@ class VisualAssetValidator:
 
             failures: list[str] = []
 
-            # 1. Explicit placeholder guard (production never accepts SyntheticVisualAdapter)
             is_synth = vis.is_placeholder or vis.source_provider == "local_synthetic_visual"
             if is_synth and not self._allow_placeholder_visuals:
                 msg = (
@@ -360,7 +358,6 @@ class VisualAssetValidator:
                     f"Expected real video footage (media_type='video'), got '{vis.media_type}'."
                 )
 
-            # 2. Existence & readability
             if not vis.asset_path.is_file() or vis.asset_path.stat().st_size < 128:
                 failures.append(f"Visual asset missing or empty on disk: {vis.asset_path.name}.")
                 reports.append(
@@ -381,7 +378,6 @@ class VisualAssetValidator:
                 )
                 continue
 
-            # 3. Stream, resolution, aspect ratio & video duration probe
             width, height, probed_dur = _probe_asset_stream(
                 vis.asset_path,
                 ffprobe_bin=self._ffprobe_bin,
@@ -392,14 +388,14 @@ class VisualAssetValidator:
             aspect = width / float(max(1, height))
             if aspect < 0.25 or aspect > 3.0:
                 failures.append(f"Extreme aspect ratio ({aspect:.2f}) rejected.")
-            if vis.media_type == "video":
-                if probed_dur is None or probed_dur < self._min_video_duration_sec:
-                    failures.append(
-                        f"Video duration ({probed_dur}) below minimum "
-                        f"({self._min_video_duration_sec}s)."
-                    )
+            if vis.media_type == "video" and (
+                probed_dur is None or probed_dur < self._min_video_duration_sec
+            ):
+                failures.append(
+                    f"Video duration ({probed_dur}) below minimum "
+                    f"({self._min_video_duration_sec}s)."
+                )
 
-            # 4. Frame sampling, anti-placeholder texture checks & motion check
             frames = _sample_rgb_frames(
                 vis.asset_path,
                 media_type=vis.media_type,
@@ -443,7 +439,6 @@ class VisualAssetValidator:
                             f"{self._min_video_motion_score})."
                         )
 
-            # 5. Semantic relevance check
             relevance = evaluate_semantic_relevance(spec=spec, visual=vis)
             if not self._allow_placeholder_visuals and relevance < self._min_semantic_relevance:
                 failures.append(
@@ -451,7 +446,6 @@ class VisualAssetValidator:
                     f"threshold ({self._min_semantic_relevance:.2f})."
                 )
 
-            # 6. Cross-scene duplicate checks (only enforced for real footage)
             if not self._allow_placeholder_visuals:
                 if vis.sha256_hash in seen_hashes:
                     cross_failures.append(
@@ -592,7 +586,10 @@ def generate_visual_contact_sheet(
             stage="visual_contact_sheet",
         )
         if res.returncode != 0 or not tmp_out.is_file():
-            msg = f"Failed to generate visual contact sheet (exit={res.returncode}): {res.stderr[-400:]}"
+            msg = (
+                f"Failed to generate visual contact sheet (exit={res.returncode}): "
+                f"{res.stderr[-400:]}"
+            )
             raise ValidationGateError(msg)
         tmp_out.replace(output_path)
     finally:

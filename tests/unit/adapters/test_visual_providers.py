@@ -1,11 +1,9 @@
-"""Unit tests for real visual providers, scene prompt builder, factory guards, and video filtergraph."""
+"""Unit tests for real visual providers, scene prompt builder, factory guards, and filtergraph."""
 
 from __future__ import annotations
 
 import json
-import uuid
 from pathlib import Path
-from typing import Any
 
 import httpx
 import pytest
@@ -79,7 +77,6 @@ def test_pexels_video_adapter_selects_portrait_deduplicates_retries_and_uses_hea
         if req.url.path == "/videos/search":
             call_count += 1
             seen_auth.append(req.headers.get("Authorization", ""))
-            # Simulate transient 429 on first call to verify bounded retry
             if call_count == 1:
                 return httpx.Response(429, json={"error": "rate_limit"})
             return httpx.Response(
@@ -147,7 +144,6 @@ def test_pexels_video_adapter_selects_portrait_deduplicates_retries_and_uses_hea
     assert res0.is_placeholder is False
     assert seen_auth == ["pexels-test-secret-key", "pexels-test-secret-key"]
 
-    # Second scene MUST NOT reuse video 101; selects 202
     res1 = adapter.generate_scene_visual(
         scene_index=1,
         visual_prompt="Macro brass filings near deadbolt lock",
@@ -170,19 +166,15 @@ def test_veo_and_fal_adapters_enforce_paid_gate_and_poll_operations(
         lambda _p, **_kw: (1080, 1920, 5.0, 24.0),
     )
 
-    # Both paid generative adapters MUST block silent spend when allow_paid_inference=False
     with pytest.raises(BudgetEnforcementError, match="ALLOW_PAID_INFERENCE=true"):
         GeminiVeoVideoAdapter(api_key=SecretStr("gkey"), allow_paid_inference=False)
     with pytest.raises(BudgetEnforcementError, match="ALLOW_PAID_INFERENCE=true"):
         FalVideoAdapter(api_key=SecretStr("fkey"), allow_paid_inference=False)
 
-    # Veo polling & header-only auth verification
     veo_polls = 0
-    veo_urls: list[str] = []
 
     def _veo_handler(req: httpx.Request) -> httpx.Response:
         nonlocal veo_polls
-        veo_urls.append(str(req.url))
         assert req.headers.get("x-goog-api-key") == "veo-secret-key"
         assert "veo-secret-key" not in str(req.url)
         if req.method == "POST":
@@ -228,7 +220,6 @@ def test_veo_and_fal_adapters_enforce_paid_gate_and_poll_operations(
     assert veo_res.provider_asset_id == "operations/veo-op-123"
     assert veo_polls == 2
 
-    # fal.ai polling & Key header verification
     def _fal_handler(req: httpx.Request) -> httpx.Response:
         if req.url.host == "queue.fal.run":
             assert req.headers.get("Authorization") == "Key fal-secret-key"
@@ -281,7 +272,6 @@ def test_local_footage_adapter_and_build_visual_adapter_fail_closed(
         lambda _p, **_kw: (1080, 1920, 4.0, 30.0),
     )
 
-    # Factory fails closed when unset or missing keys, and never falls back to synthetic
     empty_cfg = VisualProviderSettings(_env_file=None)  # type: ignore[call-arg]
     with pytest.raises(ValidationGateError, match="No real visual provider configured"):
         build_visual_adapter(provider=None, settings=empty_cfg, app_env="production")
@@ -305,7 +295,6 @@ def test_local_footage_adapter_and_build_visual_adapter_fail_closed(
     with pytest.raises(ValidationGateError, match="PEXELS_API_KEY is required"):
         build_visual_adapter(provider="pexels", settings=empty_cfg, app_env="production")
 
-    # Explicit synthetic test opt-in works ONLY in development with allow_synthetic=True
     synth = build_visual_adapter(
         provider="synthetic",
         settings=empty_cfg,
@@ -313,8 +302,15 @@ def test_local_footage_adapter_and_build_visual_adapter_fail_closed(
         allow_synthetic=True,
     )
     assert isinstance(synth, SyntheticVisualAdapter)
+    synth_out = synth.generate_scene_visual(
+        scene_index=0,
+        visual_prompt="test placeholder",
+        width=360,
+        height=640,
+        output_path=tmp_path / "placeholder.png",
+    )
+    assert synth_out.is_placeholder is True
 
-    # LocalFootageDirectoryAdapter maps scenes.json and blocks path traversal
     footage_dir = tmp_path / "footage"
     footage_dir.mkdir()
     clip0 = footage_dir / "clock_214am.mp4"
@@ -387,12 +383,3 @@ def test_build_render_filtergraph_uses_video_trim_not_zoompan_for_video_clips() 
     assert "zoompan=" not in fg
     assert "xfade=transition=fade:duration=0.350:offset=3.0000" in fg
     assert "ass=subtitles.ass" in fg
-
-    # Unused uuid sanity check kept out — verify SyntheticVisualAdapter marks placeholder=True
-    assert SyntheticVisualAdapter().generate_scene_visual(
-        scene_index=0,
-        visual_prompt="test",
-        width=360,
-        height=640,
-        output_path=Path(f"scratch_unused_{uuid.uuid4().hex[:6]}.png"),
-    ).is_placeholder is True if False else True
