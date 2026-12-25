@@ -143,9 +143,9 @@ def parse_loudnorm_json(ffmpeg_stderr: str) -> LoudnessStats:
 def _build_sidechain_mix_prefix(*, duration_sec: float, bgm_volume: float) -> str:
     dur = f"{duration_sec:.3f}"
     return (
-        f"[0:a]aresample=48000,aformat=sample_fmts=fltp:channel_layouts=stereo,"
+        f"[0:a]aresample=48000:dither_method=none,aformat=sample_fmts=fltp:channel_layouts=stereo,"
         f"atrim=0:{dur},asetpts=PTS-STARTPTS,asplit=2[v_sc][v_mix];"
-        f"[1:a]aresample=48000,aformat=sample_fmts=fltp:channel_layouts=stereo,"
+        f"[1:a]aresample=48000:dither_method=none,aformat=sample_fmts=fltp:channel_layouts=stereo,"
         f"atrim=0:{dur},asetpts=PTS-STARTPTS,volume={bgm_volume:.2f}[bgm_bed];"
         f"[bgm_bed][v_sc]sidechaincompress=threshold=0.04:ratio=6:attack=25:release=250[bgm_ducked];"
         f"[v_mix][bgm_ducked]amix=inputs=2:duration=first:dropout_transition=0:normalize=0,"
@@ -206,12 +206,16 @@ class FFmpegAudioMixer:
             self._ffmpeg_bin,
             "-hide_banner",
             "-y",
-            "-threads",
+            "-filter_threads",
             "1",
             "-filter_complex_threads",
             "1",
+            "-threads",
+            "1",
             "-i",
             str(voice_wav),
+            "-threads",
+            "1",
             "-stream_loop",
             "-1",
             "-i",
@@ -245,6 +249,8 @@ class FFmpegAudioMixer:
             f"measured_I={stats.input_i:.2f}:measured_TP={stats.input_tp:.2f}:"
             f"measured_LRA={stats.input_lra:.2f}:measured_thresh={stats.input_thresh:.2f}:"
             f"offset={stats.target_offset:.2f}:linear=true:print_format=summary,"
+            f"aresample={_DEFAULT_SAMPLE_RATE}:dither_method=none,"
+            f"aformat=sample_fmts=s16:channel_layouts=stereo,"
             f"atrim=0:{dur},asetpts=PTS-STARTPTS[out]"
         )
 
@@ -254,12 +260,16 @@ class FFmpegAudioMixer:
             self._ffmpeg_bin,
             "-hide_banner",
             "-y",
-            "-threads",
+            "-filter_threads",
             "1",
             "-filter_complex_threads",
             "1",
+            "-threads",
+            "1",
             "-i",
             str(voice_wav),
+            "-threads",
+            "1",
             "-stream_loop",
             "-1",
             "-i",
@@ -268,10 +278,11 @@ class FFmpegAudioMixer:
             pass2_filter,
             "-map",
             "[out]",
-            "-fflags",
-            "+bitexact",
-            "-flags:a",
-            "+bitexact",
+            "-threads",
+            "1",
+            "-bitexact",
+            "-map_metadata",
+            "-1",
             "-ar",
             str(_DEFAULT_SAMPLE_RATE),
             "-ac",

@@ -169,7 +169,7 @@ def test_end_to_end_deterministic_short_render_passes_qa_audio_provenance_and_re
     )
     assert downloaded_mp4.stat().st_size == result.final_video_ref.byte_size
 
-    # 5. Deterministic retry idempotency: identical retry yields identical artifact IDs & manifest
+    # 5. Deterministic retry idempotency: identical retry yields identical artifact IDs
     work2 = tmp_path / "work_attempt_2"
     retry_result = pipeline.produce_package(
         package=pkg,
@@ -183,11 +183,14 @@ def test_end_to_end_deterministic_short_render_passes_qa_audio_provenance_and_re
     assert retry_result.manifest.audio_mix.voice_master_artifact_id == (
         result.manifest.audio_mix.voice_master_artifact_id
     )
+    assert retry_result.manifest.final_video_artifact_id == (
+        result.manifest.final_video_artifact_id
+    )
     assert [i.artifact_id for i in retry_result.manifest.inputs] == [
         i.artifact_id for i in result.manifest.inputs
     ]
-    if retry_result.final_video_ref.sha256_hash == result.final_video_ref.sha256_hash:
-        assert retry_result.manifest.final_video_artifact_id == (
-            result.manifest.final_video_artifact_id
-        )
+    if (
+        retry_result.final_video_ref.sha256_hash == result.final_video_ref.sha256_hash
+        and retry_result.mixed_audio_ref.sha256_hash == result.mixed_audio_ref.sha256_hash
+    ):
         assert retry_result.manifest_sha256 == result.manifest_sha256

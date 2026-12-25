@@ -374,6 +374,7 @@ class MediaProductionPipeline:
 
             # 4. Generate scene visuals
             scene_image_paths: list[Path] = []
+            visual_shas: list[str] = []
             for scene in plan.scenes:
                 _check_cancel(cancellation_token, f"visual_scene_{scene.scene_index}")
                 img_path = safe_resolve_path(
@@ -398,6 +399,7 @@ class MediaProductionPipeline:
                     expected_dto_sha256=vis_res.sha256_hash,
                 )
                 uploaded_refs.append(vis_ref)
+                visual_shas.append(vis_ref.sha256_hash)
                 manifest_inputs.append(
                     AssetInputRecord(
                         role="scene_visual",
@@ -472,12 +474,18 @@ class MediaProductionPipeline:
                 expected_dto_sha256=audio_mix_res.sha256_hash,
             )
             uploaded_refs.append(mixed_audio_ref)
+            mixed_audio_provenance_sha = hashlib.sha256(
+                (
+                    f"{voice_master_ref.sha256_hash}:{bgm_ref.sha256_hash}:"
+                    f"{audio_mix_res.filtergraph_sha256}"
+                ).encode("utf-8")
+            ).hexdigest()
             mixed_audio_artifact_id = derive_deterministic_artifact_id(
                 workspace_id=ws_id,
                 production_run_id=production_run_id,
                 role="mixed_audio",
                 slot="master",
-                sha256_hash=mixed_audio_ref.sha256_hash,
+                sha256_hash=mixed_audio_provenance_sha,
             )
             manifest_inputs.append(
                 AssetInputRecord(
@@ -548,12 +556,20 @@ class MediaProductionPipeline:
                 content_type="video/mp4",
                 expected_dto_sha256=render_res.sha256_hash,
             )
+            render_provenance_sha = hashlib.sha256(
+                (
+                    f"{plan.production_package_sha256}:{voice_master_ref.sha256_hash}:"
+                    f"{bgm_ref.sha256_hash}:{ass_ref.sha256_hash}:"
+                    f"{','.join(visual_shas)}:{render_res.filtergraph_sha256}:"
+                    f"{render_res.video_encoder}"
+                ).encode("utf-8")
+            ).hexdigest()
             final_video_artifact_id = derive_deterministic_artifact_id(
                 workspace_id=ws_id,
                 production_run_id=production_run_id,
                 role="final_video",
                 slot="final",
-                sha256_hash=final_video_ref.sha256_hash,
+                sha256_hash=render_provenance_sha,
             )
 
             audio_provenance = AudioMixProvenance(
