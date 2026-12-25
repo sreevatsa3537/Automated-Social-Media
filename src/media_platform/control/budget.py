@@ -24,6 +24,7 @@ from sqlalchemy.orm import Session, sessionmaker
 
 from media_platform.core.config import PlatformSettings
 from media_platform.core.errors import BudgetEnforcementError
+from media_platform.core.logging import bind_log_context, get_logger
 from media_platform.db.models.core import (
     ModelUsageLedger,
     ProductionRun,
@@ -32,6 +33,8 @@ from media_platform.db.models.core import (
 )
 from media_platform.db.session import session_scope
 from media_platform.ports.llm import BudgetReservation, LLMUsage, ModelProfile
+
+logger = get_logger(__name__)
 
 _ZERO_USD = Decimal("0.000000")
 
@@ -271,6 +274,19 @@ class BudgetPolicyEnforcer:
         session.add(ledger)
         session.flush()
 
+        with bind_log_context(
+            workspace_id=workspace_id,
+            production_run_id=production_run_id,
+        ):
+            logger.info(
+                "budget_reserved",
+                reservation_id=str(reservation_id),
+                provider=profile.provider,
+                model_name=profile.model_name,
+                is_paid_tier=profile.is_paid_tier,
+                reserved_cost_usd=str(worst_case_cost),
+            )
+
         return BudgetReservation(
             reservation_id=reservation_id,
             workspace_id=workspace_id,
@@ -348,6 +364,21 @@ class BudgetPolicyEnforcer:
                 production_run_id=reservation.production_run_id,
                 delta_usd=actual_cost,
             )
+
+        with bind_log_context(
+            workspace_id=reservation.workspace_id,
+            production_run_id=reservation.production_run_id,
+        ):
+            logger.info(
+                "budget_settled",
+                reservation_id=str(reservation.reservation_id),
+                provider=profile.provider,
+                model_name=profile.model_name,
+                input_tokens=usage.input_tokens,
+                output_tokens=usage.output_tokens,
+                latency_ms=usage.latency_ms,
+                actual_cost_usd=str(actual_cost),
+            )
         return actual_cost
 
     def settle_zero_cost_failure(
@@ -375,6 +406,16 @@ class BudgetPolicyEnforcer:
             ledger.latency_ms = max(0, latency_ms)
             ledger.cost_usd = _ZERO_USD
             ledger.status = UsageLedgerStatus.FAILED_ZERO_COST.value
+
+        with bind_log_context(
+            workspace_id=reservation.workspace_id,
+            production_run_id=reservation.production_run_id,
+        ):
+            logger.info(
+                "budget_released_zero_cost",
+                reservation_id=str(reservation.reservation_id),
+                latency_ms=max(0, latency_ms),
+            )
 
     def settle_timeout_unreconciled(
         self,
@@ -407,6 +448,17 @@ class BudgetPolicyEnforcer:
                 workspace_id=reservation.workspace_id,
                 production_run_id=reservation.production_run_id,
                 delta_usd=locked_cost,
+            )
+
+        with bind_log_context(
+            workspace_id=reservation.workspace_id,
+            production_run_id=reservation.production_run_id,
+        ):
+            logger.warning(
+                "budget_timeout_locked",
+                reservation_id=str(reservation.reservation_id),
+                locked_cost_usd=str(locked_cost),
+                latency_ms=max(0, latency_ms),
             )
         return locked_cost
 
@@ -442,6 +494,12 @@ class BudgetPolicyEnforcer:
                     delta_usd=locked_cost,
                 )
                 reconciled += 1
+        if reconciled > 0:
+            logger.warning(
+                "stale_budget_reservations_reconciled",
+                reconciled_count=reconciled,
+                max_age_seconds=max_age_seconds,
+            )
         return reconciled
 
 
@@ -584,6 +642,16 @@ class InMemoryBudgetPolicyEnforcer:
                 status=UsageLedgerStatus.RESERVED,
             )
 
+        with bind_log_context(workspace_id=workspace_id, production_run_id=production_run_id):
+            logger.info(
+                "budget_reserved",
+                reservation_id=str(res_id),
+                provider=profile.provider,
+                model_name=profile.model_name,
+                is_paid_tier=profile.is_paid_tier,
+                reserved_cost_usd=str(worst_case_cost),
+            )
+
         return BudgetReservation(
             reservation_id=res_id,
             workspace_id=workspace_id,
@@ -618,6 +686,20 @@ class InMemoryBudgetPolicyEnforcer:
                 raise BudgetEnforcementError(msg)
             entry.cost_usd = actual_cost
             entry.status = UsageLedgerStatus.SETTLED
+
+        with bind_log_context(
+            workspace_id=reservation.workspace_id,
+            production_run_id=reservation.production_run_id,
+        ):
+            logger.info(
+                "budget_settled",
+                reservation_id=str(reservation.reservation_id),
+                provider=profile.provider,
+                model_name=profile.model_name,
+                input_tokens=usage.input_tokens,
+                output_tokens=usage.output_tokens,
+                actual_cost_usd=str(actual_cost),
+            )
         return actual_cost
 
     def settle_zero_cost_failure(
@@ -640,6 +722,15 @@ class InMemoryBudgetPolicyEnforcer:
             entry.cost_usd = _ZERO_USD
             entry.status = UsageLedgerStatus.FAILED_ZERO_COST
 
+        with bind_log_context(
+            workspace_id=reservation.workspace_id,
+            production_run_id=reservation.production_run_id,
+        ):
+            logger.info(
+                "budget_released_zero_cost",
+                reservation_id=str(reservation.reservation_id),
+            )
+
     def settle_timeout_unreconciled(
         self,
         reservation: BudgetReservation,
@@ -659,4 +750,15 @@ class InMemoryBudgetPolicyEnforcer:
                 raise BudgetEnforcementError(msg)
             entry.cost_usd = entry.reserved_cost_usd
             entry.status = UsageLedgerStatus.TIMEOUT_UNRECONCILED
-        return entry.reserved_cost_usd
+            locked = entry.reserved_cost_usd
+
+        with bind_log_context(
+            workspace_id=reservation.workspace_id,
+            production_run_id=reservation.production_run_id,
+        ):
+            logger.warning(
+                "budget_timeout_locked",
+                reservation_id=str(reservation.reservation_id),
+                locked_cost_usd=str(locked),
+            )
+        return locked

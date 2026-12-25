@@ -12,6 +12,7 @@ from media_platform.contracts.production_package import (
     SceneDirective,
 )
 from media_platform.core.errors import ValidationGateError
+from media_platform.core.logging import bind_log_context, get_logger
 from media_platform.db.models.fiction import EpistemicState
 from media_platform.engines.fiction.continuity import (
     DeterministicContinuityValidator,
@@ -27,6 +28,8 @@ from media_platform.engines.fiction.schemas import (
 )
 from media_platform.engines.fiction.story_bible import StoryBibleRepositoryPort
 from media_platform.ports.llm import StructuredLLMGeneratorPort
+
+logger = get_logger(__name__)
 
 MAX_SCRIPT_REVISIONS = 2  # Hard cap per Risk Register R-03
 _ZERO_USD = Decimal("0.000000")
@@ -217,6 +220,17 @@ class FictionEngine:
             channel_id=channel_id,
             arc=res.parsed,
         )
+        with bind_log_context(
+            workspace_id=workspace_id,
+            production_run_id=production_run_id,
+        ):
+            logger.info(
+                "fiction_season_planned",
+                series_id=str(series_id),
+                series_slug=res.parsed.series_slug,
+                num_episodes=len(res.parsed.episodes),
+                total_cost_usd=str(res.total_cost_usd),
+            )
         return series_id, res.parsed, res.total_cost_usd
 
     def generate_episode_package(
@@ -296,6 +310,18 @@ class FictionEngine:
                     draft=draft,
                     production_package_sha256=package_sha,
                 )
+                with bind_log_context(
+                    workspace_id=workspace_id,
+                    production_run_id=production_run_id,
+                ):
+                    logger.info(
+                        "fiction_episode_packaged",
+                        series_id=str(series_id),
+                        episode_number=episode_number,
+                        revisions_used=revision_idx,
+                        package_sha256=package_sha,
+                        total_cost_usd=str(total_cost),
+                    )
                 return FictionEpisodeResult(
                     series_id=series_id,
                     episode_number=episode_number,
@@ -305,6 +331,18 @@ class FictionEngine:
                     continuity_report=report,
                     revisions_used=revision_idx,
                     total_cost_usd=total_cost,
+                )
+
+            with bind_log_context(
+                workspace_id=workspace_id,
+                production_run_id=production_run_id,
+            ):
+                logger.warning(
+                    "fiction_episode_continuity_failed",
+                    series_id=str(series_id),
+                    episode_number=episode_number,
+                    revision_idx=revision_idx,
+                    violation_codes=[v.code for v in report.violations],
                 )
 
             if revision_idx < self._max_revisions:

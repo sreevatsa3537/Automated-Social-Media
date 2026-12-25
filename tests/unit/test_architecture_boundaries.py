@@ -8,14 +8,23 @@ from pathlib import Path
 SRC_ROOT = Path(__file__).resolve().parents[2] / "src" / "media_platform"
 
 FORBIDDEN_IMPORTS: dict[str, set[str]] = {
-    "core": {"adapters", "control", "db", "engines", "production", "web", "worker"},
-    "ports": {"adapters", "control", "db", "engines", "production", "web", "worker"},
-    "contracts": {"adapters", "control", "db", "engines", "production", "web", "worker"},
-    "db": {"adapters", "control", "engines", "production", "web", "worker"},
-    "adapters": {"control", "db", "engines", "production", "web", "worker"},
-    "control": {"adapters", "engines", "production", "web", "worker"},
-    "engines": {"adapters", "production", "web", "worker"},
-    "production": {"adapters", "engines", "web"},
+    "core": {"adapters", "control", "db", "engines", "production", "runtime", "web", "worker"},
+    "ports": {"adapters", "control", "db", "engines", "production", "runtime", "web", "worker"},
+    "contracts": {
+        "adapters",
+        "control",
+        "db",
+        "engines",
+        "production",
+        "runtime",
+        "web",
+        "worker",
+    },
+    "db": {"adapters", "control", "engines", "production", "runtime", "web", "worker"},
+    "adapters": {"control", "db", "engines", "production", "runtime", "web", "worker"},
+    "control": {"adapters", "engines", "production", "runtime", "web", "worker"},
+    "engines": {"adapters", "production", "runtime", "web", "worker"},
+    "production": {"adapters", "engines", "runtime", "web"},
 }
 
 
