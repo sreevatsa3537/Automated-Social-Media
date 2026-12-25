@@ -13,10 +13,9 @@ Strictly forbids synthetic placeholders (`allow_placeholder_visuals=False`,
     scene description, visual-generation request, provider result, stored asset path, and metrics.
 
 Usage:
-    $env:VISUAL_PROVIDER="pexels"; $env:PEXELS_API_KEY="..."; \
-        uv run --active python scripts/run_real_visual_acceptance.py
-    $env:VISUAL_PROVIDER="veo"; $env:GEMINI_API_KEY="..."; $env:ALLOW_PAID_INFERENCE="true"; \
-        uv run --active python scripts/run_real_visual_acceptance.py
+    VISUAL_PROVIDER=pexels PEXELS_API_KEY=... uv run python scripts/run_real_visual_acceptance.py
+    VISUAL_PROVIDER=veo GEMINI_API_KEY=... ALLOW_PAID_INFERENCE=true
+        uv run python scripts/run_real_visual_acceptance.py
 """
 
 from __future__ import annotations

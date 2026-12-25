@@ -112,7 +112,6 @@ def _compute_frame_metrics(frame_bytes: bytes) -> tuple[float, float, float, int
     flat_ratio = flat_pairs / float(max(1, total_pairs))
     edge_energy = edge_sum / float(max(1, total_pairs))
 
-    # Compute 9x8 luminance dHash for cross-scene duplicate/near-duplicate detection
     grid: list[list[float]] = []
     for gy in range(8):
         sy = min(_SAMPLE_H - 1, round((gy + 0.5) * _SAMPLE_H / 8.0))
@@ -163,8 +162,6 @@ def evaluate_semantic_relevance(
     if not expected:
         return 1.0
 
-    # For stock-retrieval or local-directory adapters, score against returned asset metadata
-    # (tags, URL slug, filename) so unrelated clips cannot masquerade via prompt echo.
     meta = visual.provider_metadata
     if visual.source_provider in {"pexels_video", "local_footage_dir"}:
         parts: list[str] = []
@@ -543,7 +540,7 @@ def generate_visual_contact_sheet(
         if vis.media_type == "video":
             cmd.extend(["-i", str(vis.asset_path.resolve())])
             dur = max(0.5, float(vis.duration_sec or 3.0))
-            sample_fps = max(0.3, frames_per_scene / dur)
+            sample_fps = max(0.3, (frames_per_scene + 0.5) / dur)
             filter_parts.append(
                 f"[{idx}:v]fps={sample_fps:.4f},"
                 f"scale={cell_width}:{cell_height}:force_original_aspect_ratio=increase,"

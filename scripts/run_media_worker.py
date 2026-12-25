@@ -16,8 +16,7 @@ Capability trust model:
 
 Usage:
     uv run --active python scripts/run_media_worker.py --once --visuals pexels --trust-local-probe
-    uv run --active python scripts/run_media_worker.py --worker-id <UUID> --worker-token <TOKEN> \
-        --visuals veo
+    uv run --active python scripts/run_media_worker.py --worker-id <UUID> --worker-token <TOKEN>
 """
 
 from __future__ import annotations

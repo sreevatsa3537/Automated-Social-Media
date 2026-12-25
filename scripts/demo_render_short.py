@@ -4,9 +4,8 @@ NEVER falls back to synthetic geometric placeholders. Requires a real configured
 (`--visuals pexels|veo|fal|local_footage` or `VISUAL_PROVIDER` in `.env`).
 
 Usage:
-    $env:VISUAL_PROVIDER="pexels"; $env:PEXELS_API_KEY="..."; uv run python scripts/demo_render_short.py
-    uv run --active python scripts/demo_render_short.py --visuals local_footage \
-        --visual-local-dir ./my_clips
+    VISUAL_PROVIDER=pexels PEXELS_API_KEY=... uv run python scripts/demo_render_short.py
+    uv run --active python scripts/demo_render_short.py --visuals local_footage --visual-local-dir ./clips
 """
 
 from __future__ import annotations
@@ -171,7 +170,8 @@ def main(argv: Sequence[str] | None = None) -> int:
     print(f"A/V Sync Delta  : {qa.av_sync_delta_ms:.2f} ms (limit < 100.0 ms)")
     print(f"Integrated LUFS : {qa.integrated_lufs} LUFS (target -14.0 LUFS)")
     print(f"QA Passed       : {qa.passed}")
-    print(f"Visual Validated: {result.visual_validation.passed if result.visual_validation else False}")
+    vis_ok = result.visual_validation.passed if result.visual_validation else False
+    print(f"Visual Validated: {vis_ok}")
     for vis in result.scene_visual_results:
         print(
             f"  Scene {vis.scene_index}: provider={vis.source_provider} "

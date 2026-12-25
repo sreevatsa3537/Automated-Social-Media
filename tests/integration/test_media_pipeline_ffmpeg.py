@@ -47,20 +47,30 @@ def _sha256_file(path: Path) -> str:
     return h.hexdigest()
 
 
-def _make_animated_video_clip(path: Path, *, lavfi_source: str, duration_sec: float = 3.5) -> None:
+def _make_animated_video_clip(
+    path: Path,
+    *,
+    lavfi_source: str,
+    vf: str | None = None,
+    duration_sec: float = 3.5,
+) -> None:
     """Create a real moving, richly textured H.264 MP4 clip via FFmpeg lavfi for CI verification."""
     path.parent.mkdir(parents=True, exist_ok=True)
-    res = subprocess.run(
+    cmd = [
+        "ffmpeg",
+        "-hide_banner",
+        "-y",
+        "-f",
+        "lavfi",
+        "-i",
+        lavfi_source,
+        "-t",
+        f"{duration_sec:.2f}",
+    ]
+    if vf:
+        cmd.extend(["-vf", vf])
+    cmd.extend(
         [
-            "ffmpeg",
-            "-hide_banner",
-            "-y",
-            "-f",
-            "lavfi",
-            "-i",
-            lavfi_source,
-            "-t",
-            f"{duration_sec:.2f}",
             "-c:v",
             "libx264",
             "-preset",
@@ -68,7 +78,10 @@ def _make_animated_video_clip(path: Path, *, lavfi_source: str, duration_sec: fl
             "-pix_fmt",
             "yuv420p",
             str(path),
-        ],
+        ]
+    )
+    res = subprocess.run(
+        cmd,
         capture_output=True,
         text=True,
         timeout=60,
@@ -140,7 +153,7 @@ def test_end_to_end_deterministic_short_render_passes_qa_audio_provenance_and_re
         visuals=SyntheticVisualAdapter(),
         bgm=SyntheticBGMAdapter(),
         storage=store,
-        allow_placeholder_visuals=True,  # Explicit CI synthetic-placeholder test harness mode
+        allow_placeholder_visuals=True,
         platform_git_sha="phase4b1-ci",
     )
 
@@ -255,14 +268,21 @@ def test_real_video_footage_pipeline_strict_validation_contact_sheet_and_placeho
             prefer_qsv=False,
         )
 
-    # 2. Build 3 distinct moving textured video clips + negative-test defect clips
+    # 2. Build 3 distinct moving, non-black textured video clips + negative-test defect clips
     footage_dir = tmp_path / "real_clips"
     clip_clock = footage_dir / "night_clock.mp4"
     clip_brass = footage_dir / "brass_filings.mp4"
     clip_latch = footage_dir / "cellar_latch.mp4"
     _make_animated_video_clip(clip_clock, lavfi_source="testsrc2=size=540x960:rate=30")
-    _make_animated_video_clip(clip_brass, lavfi_source="mandelbrot=size=540x960:rate=30")
-    _make_animated_video_clip(clip_latch, lavfi_source="life=size=540x960:rate=30:ratio=0.3")
+    _make_animated_video_clip(
+        clip_brass,
+        lavfi_source="mandelbrot=size=540x960:rate=30:outer=normalized_iteration_count",
+        vf="hue=h=180*t",
+    )
+    _make_animated_video_clip(
+        clip_latch,
+        lavfi_source="life=size=540x960:rate=30:ratio=0.45:death_color=0x2a3b55:life_color=0xf2c94c",
+    )
 
     (footage_dir / "scenes.json").write_text(
         json.dumps(
@@ -303,7 +323,7 @@ def test_real_video_footage_pipeline_strict_validation_contact_sheet_and_placeho
     assert res.contact_sheet_path is not None and res.contact_sheet_path.is_file()
     assert res.contact_sheet_path.read_bytes().startswith(b"\x89PNG\r\n\x1a\n")
 
-    # 3. Negative validator tests: solid-color video, frozen static video, spoofed geometric PNG, dup
+    # 3. Negative validator tests: solid-color video, spoofed geometric PNG, duplicate scene clip
     validator = VisualAssetValidator(allow_placeholder_visuals=False, require_video_footage=True)
     spec0 = build_scene_visual_prompt(
         scene_index=0,
@@ -331,7 +351,6 @@ def test_real_video_footage_pipeline_strict_validation_contact_sheet_and_placeho
     with pytest.raises(ValidationGateError, match="Solid-color/blank"):
         validator.validate_scene_assets(visual_results=[solid_vis], prompt_specs=[spec0])
 
-    # Spoofed geometric band PNG pretending not to be a placeholder MUST STILL be caught
     spoof_png = tmp_path / "spoof_band.png"
     synth_res = SyntheticVisualAdapter().generate_scene_visual(
         scene_index=0,
@@ -354,7 +373,6 @@ def test_real_video_footage_pipeline_strict_validation_contact_sheet_and_placeho
     with pytest.raises(ValidationGateError, match="Flat geometric color-band"):
         img_validator.validate_scene_assets(visual_results=[spoof_vis], prompt_specs=[spec0])
 
-    # Duplicate video across two scenes MUST be rejected
     dup0 = res.scene_visual_results[0]
     dup1 = dup0.model_copy(update={"scene_index": 1})
     spec1 = build_scene_visual_prompt(
