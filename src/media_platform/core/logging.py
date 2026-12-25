@@ -42,11 +42,18 @@ NON_SENSITIVE_KEYS = frozenset(
 
 _URL_CREDENTIALS_RE = re.compile(r"([a-zA-Z][a-zA-Z0-9+.-]*://[^:/@\s]+:)([^@\s]+)(@)")
 _BEARER_RE = re.compile(r"(?i)(Bearer\s+)([A-Za-z0-9._~+/=-]+)")
+_BASIC_AUTH_RE = re.compile(r"(?i)(Basic\s+)([A-Za-z0-9+/=]{8,})")
 _HEADER_SECRET_RE = re.compile(r"(?i)((?:x-goog-api-key|x-api-key)\s*[:=]\s*)([^\s,'\";\]]+)")
 _QUERY_SECRET_RE = re.compile(
     r"(?i)((?:X-Amz-Signature|X-Amz-Security-Token|X-Amz-Credential|"
     r"access_token|refresh_token|client_secret|api_key|token|sig|key)=)([^&\s'\"]+)"
 )
+_KV_SECRET_RE = re.compile(
+    r"(?i)(\b(?:password|passwd|secret|client_secret|signing_key|approval_signing_key|"
+    r"worker_token|bearer_token|private_key|s3_secret_access_key|token_hash)\s*[:=]\s*)"
+    r"([^&\s,'\";\]]+)"
+)
+_SCRYPT_HASH_RE = re.compile(r"\bscrypt\$\d+\$\d+\$\d+\$[0-9a-fA-F]+\$[0-9a-fA-F]+\b")
 _KNOWN_API_KEY_RE = re.compile(
     r"\b(?:sk-[A-Za-z0-9_-]{12,}|AIza[A-Za-z0-9_-]{20,}|ya29\.[A-Za-z0-9._-]{16,})\b"
 )
@@ -56,11 +63,14 @@ _CYCLE_SENTINEL = "<circular-reference>"
 
 
 def redact_text(text: str) -> str:
-    """Scrub URL passwords, Bearer/API headers, presigned signatures, and common API/OAuth tokens."""
+    """Scrub URL passwords, Bearer/Basic/API headers, inline secret pairs, and hashes."""
     scrubbed = _URL_CREDENTIALS_RE.sub(rf"\1{REDACTED}\3", text)
     scrubbed = _BEARER_RE.sub(rf"\1{REDACTED}", scrubbed)
+    scrubbed = _BASIC_AUTH_RE.sub(rf"\1{REDACTED}", scrubbed)
     scrubbed = _HEADER_SECRET_RE.sub(rf"\1{REDACTED}", scrubbed)
     scrubbed = _QUERY_SECRET_RE.sub(rf"\1{REDACTED}", scrubbed)
+    scrubbed = _KV_SECRET_RE.sub(rf"\1{REDACTED}", scrubbed)
+    scrubbed = _SCRYPT_HASH_RE.sub(REDACTED, scrubbed)
     return _KNOWN_API_KEY_RE.sub(REDACTED, scrubbed)
 
 
