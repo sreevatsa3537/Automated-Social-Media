@@ -4,12 +4,15 @@ from __future__ import annotations
 
 import json
 import re
-import subprocess
 from pathlib import Path
 from typing import Any
 
 from media_platform.core.errors import ValidationGateError
 from media_platform.core.logging import get_logger
+from media_platform.production.cancellation import (
+    CancellationToken,
+    run_cancellable_subprocess,
+)
 from media_platform.production.schemas import TechnicalQAReport
 
 logger = get_logger(__name__)
@@ -244,11 +247,15 @@ class TechnicalQAGate:
         expected_fps: int = 30,
         target_lufs: float = -14.0,
         strict: bool = True,
+        cancellation_token: CancellationToken | None = None,
     ) -> TechnicalQAReport:
         """Run ffprobe + single-pass FFmpeg QA analysis on `video_path`."""
         if not video_path.is_file():
             msg = f"Cannot run QA on missing video file: {video_path}"
             raise FileNotFoundError(msg)
+
+        if cancellation_token is not None:
+            cancellation_token.raise_if_cancelled("qa_ffprobe")
 
         probe_cmd = [
             self._ffprobe_bin,
@@ -260,18 +267,19 @@ class TechnicalQAGate:
             "-show_streams",
             str(video_path.resolve()),
         ]
-        probe_res = subprocess.run(
+        probe_res = run_cancellable_subprocess(
             probe_cmd,
-            capture_output=True,
-            text=True,
-            timeout=30,
-            shell=False,
-            check=False,
+            timeout_sec=30.0,
+            cancellation_token=cancellation_token,
+            stage="qa_ffprobe",
         )
         if probe_res.returncode != 0:
             msg = f"ffprobe failed (exit={probe_res.returncode}): {probe_res.stderr[-600:]}"
             raise ValidationGateError(msg)
         parsed_probe = parse_ffprobe_streams(probe_res.stdout)
+
+        if cancellation_token is not None:
+            cancellation_token.raise_if_cancelled("qa_ffmpeg_analysis")
 
         analysis_cmd = [
             self._ffmpeg_bin,
@@ -286,13 +294,11 @@ class TechnicalQAGate:
             "null",
             "-",
         ]
-        analysis_res = subprocess.run(
+        analysis_res = run_cancellable_subprocess(
             analysis_cmd,
-            capture_output=True,
-            text=True,
-            timeout=self._timeout_sec,
-            shell=False,
-            check=False,
+            timeout_sec=float(self._timeout_sec),
+            cancellation_token=cancellation_token,
+            stage="qa_ffmpeg_analysis",
         )
         if analysis_res.returncode != 0:
             msg = (

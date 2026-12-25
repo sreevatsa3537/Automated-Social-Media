@@ -5,6 +5,11 @@ from media_platform.production.audio import (
     build_padded_voice_track,
     parse_loudnorm_json,
 )
+from media_platform.production.cancellation import (
+    CancellationToken,
+    ProductionCancelledError,
+    run_cancellable_subprocess,
+)
 from media_platform.production.pipeline import MediaProductionPipeline
 from media_platform.production.planner import (
     DEFAULT_FPS,
@@ -14,6 +19,10 @@ from media_platform.production.planner import (
     ScenePlanner,
     compute_xfade_offsets,
     resolve_scene_timings,
+)
+from media_platform.production.policy import (
+    DEFAULT_DURATION_POLICY,
+    ProductionDurationPolicy,
 )
 from media_platform.production.qa import (
     TechnicalQAGate,
@@ -44,17 +53,21 @@ from media_platform.production.subtitles import (
 )
 
 __all__ = [
+    "DEFAULT_DURATION_POLICY",
     "DEFAULT_FPS",
     "DEFAULT_HEIGHT",
     "DEFAULT_TRANSITION_SEC",
     "DEFAULT_WIDTH",
     "MIN_SUBTITLE_MARGIN_V",
     "AudioMixResult",
+    "CancellationToken",
     "FFmpegAudioMixer",
     "FFmpegRenderer",
     "LoudnessStats",
     "MediaProductionPipeline",
     "PlannedScene",
+    "ProductionCancelledError",
+    "ProductionDurationPolicy",
     "ProductionResult",
     "RenderResult",
     "SceneBuildPlan",
@@ -73,5 +86,6 @@ __all__ = [
     "parse_loudnorm_json",
     "parse_silencedetect_max_sec",
     "resolve_scene_timings",
+    "run_cancellable_subprocess",
     "sanitize_ass_text",
 ]

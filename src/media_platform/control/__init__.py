@@ -1,4 +1,4 @@
-"""Control Plane (KIOSK) - transactional job queue, workers, runs, approvals, and budgets."""
+"""Control Plane (KIOSK) - transactional job queue, workers, runs, approvals, GC, and budgets."""
 
 from media_platform.control.approvals import (
     ApprovalService,
@@ -25,6 +25,10 @@ from media_platform.control.runs import (
     is_run_transition_allowed,
     validate_run_transition,
 )
+from media_platform.control.storage_gc import (
+    ArtifactGarbageCollector,
+    GarbageCollectionReport,
+)
 from media_platform.control.workers import (
     ALLOWED_WORKER_STATUS_TRANSITIONS,
     MIN_WORKER_TOKEN_LENGTH,
@@ -47,7 +51,9 @@ __all__ = [
     "PERMANENTLY_REVOKED_TOKEN_HASH",
     "SUPPORTED_PROTOCOL_VERSIONS",
     "ApprovalService",
+    "ArtifactGarbageCollector",
     "BudgetPolicyEnforcer",
+    "GarbageCollectionReport",
     "InMemoryBudgetPolicyEnforcer",
     "PostgresJobQueue",
     "ProductionRunLifecycleService",

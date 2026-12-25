@@ -68,20 +68,59 @@ class PiperTTSAdapter:
         self._ffmpeg_bin = ffmpeg_bin
         self._length_scale = length_scale
         self._timeout_sec = timeout_sec
+        self._cached_model_sha256: str | None = None
+        self._cached_piper_version: str | None = None
 
-    def _validate_runtime_assets(self) -> None:
+    def validate_setup(self) -> dict[str, str]:
+        """Verify model checkpoint, optional JSON config, and `piper` binary availability."""
         if not self._model_path.is_file():
             msg = f"Piper ONNX model file not found: {self._model_path}"
             raise ValidationGateError(msg)
-        if self._config_path is not None and not self._config_path.is_file():
-            msg = f"Piper model config file not found: {self._config_path}"
+        if self._model_path.suffix.lower() != ".onnx":
+            msg = f"Piper model checkpoint must be an .onnx file, got: {self._model_path.name}"
             raise ValidationGateError(msg)
+        if self._config_path is not None:
+            if not self._config_path.is_file():
+                msg = f"Piper model config file not found: {self._config_path}"
+                raise ValidationGateError(msg)
+            try:
+                loaded_cfg = json.loads(self._config_path.read_text(encoding="utf-8"))
+            except (OSError, json.JSONDecodeError) as exc:
+                msg = f"Piper config file is not valid JSON: {self._config_path}"
+                raise ValidationGateError(msg) from exc
+            if not isinstance(loaded_cfg, dict):
+                msg = f"Piper config root must be a JSON object: {self._config_path}"
+                raise ValidationGateError(msg)
         if shutil.which(self._piper_bin) is None:
             msg = (
                 f"Piper executable '{self._piper_bin}' not found on PATH. "
                 "Install piper-tts or pass an explicit piper_bin path."
             )
             raise ValidationGateError(msg)
+
+        if self._cached_model_sha256 is None:
+            self._cached_model_sha256 = _sha256_file(self._model_path)
+        if self._cached_piper_version is None:
+            self._cached_piper_version = self._detect_piper_version()
+        return {
+            "model_sha256": self._cached_model_sha256,
+            "piper_version": self._cached_piper_version,
+        }
+
+    def _detect_piper_version(self) -> str:
+        try:
+            res = subprocess.run(
+                [self._piper_bin, "--version"],
+                capture_output=True,
+                text=True,
+                timeout=10,
+                shell=False,
+                check=False,
+            )
+        except (OSError, subprocess.SubprocessError):
+            return "unknown"
+        lines = (res.stdout or res.stderr).strip().splitlines()
+        return lines[0].strip()[:32] if res.returncode == 0 and lines else "unknown"
 
     def synthesize(
         self,
@@ -95,7 +134,9 @@ class PiperTTSAdapter:
         if not cleaned:
             msg = "Cannot synthesize empty narration text with PiperTTSAdapter."
             raise ValidationGateError(msg)
-        self._validate_runtime_assets()
+        meta = self.validate_setup()
+        model_sha256 = meta["model_sha256"]
+        piper_version = meta["piper_version"]
 
         output_path.parent.mkdir(parents=True, exist_ok=True)
         suffix = uuid.uuid4().hex[:10]
@@ -161,19 +202,27 @@ class PiperTTSAdapter:
 
         duration_sec, sample_rate_hz = _read_wav_info(output_path)
         sha256_hash = _sha256_file(output_path)
+        config_sha256 = (
+            _sha256_file(self._config_path) if self._config_path is not None else None
+        )
         params_hash = _canonical_params_hash(
             {
-                "adapter": "piper_tts_v1",
+                "adapter": "piper_tts_v2",
+                "piper_version": piper_version,
                 "model_name": self._model_path.name,
+                "model_sha256": model_sha256,
+                "config_sha256": config_sha256,
                 "voice_id": voice_id,
                 "length_scale": self._length_scale,
                 "text_sha256": hashlib.sha256(cleaned.encode("utf-8")).hexdigest(),
             }
         )
+        model_version = f"piper:{piper_version}+{model_sha256[:12]}"[:64]
         logger.info(
             "piper_tts_synthesized",
             voice_id=voice_id,
             model_name=self._model_path.name,
+            model_sha256=model_sha256[:12],
             duration_sec=round(duration_sec, 3),
         )
         return SpeechSynthesisResult(
@@ -183,6 +232,6 @@ class PiperTTSAdapter:
             sha256_hash=sha256_hash,
             source_provider="local_piper_tts",
             model_id=self._model_path.stem[:128],
-            model_version="1.0",
+            model_version=model_version,
             params_hash=params_hash,
         )

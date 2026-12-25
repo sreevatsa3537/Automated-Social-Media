@@ -114,11 +114,15 @@ class ObjectStoragePort(Protocol):
         object_key: str,
         destination_path: Path,
     ) -> Path:
-        """Explicitly download object atomically without hash verification (for non-verified tooling)."""
+        """Explicitly download object atomically without hash verification."""
         ...
 
     def exists(self, object_key: str) -> bool:
         """Return True if object_key exists in storage."""
+        ...
+
+    def list_object_keys(self, prefix: str = "") -> list[str]:
+        """List stored object keys matching an optional prefix (used by retention GC)."""
         ...
 
     def delete_object(self, object_key: str) -> None:

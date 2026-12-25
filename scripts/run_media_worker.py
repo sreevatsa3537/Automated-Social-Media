@@ -1,7 +1,15 @@
 """Phase 4B single-laptop media render worker CLI entrypoint.
 
+Capability trust model:
+- Local auto-registration ALWAYS registers with empty verified `capabilities=[]` and reports
+  probed capabilities strictly as `declared_capabilities` via worker heartbeat.
+- To opt into promoting local probe capabilities during single-laptop development, pass
+  `--trust-local-probe` explicitly (strictly forbidden outside `APP_ENV=development`).
+- Supplying only one of `--worker-id` or `--worker-token` fails closed rather than silently
+  registering a duplicate worker.
+
 Usage:
-    uv run --active python scripts/run_media_worker.py --once --tts synthetic --aligner proportional
+    uv run --active python scripts/run_media_worker.py --once --trust-local-probe
     uv run --active python scripts/run_media_worker.py --worker-id <UUID> --worker-token <TOKEN>
 """
 
@@ -26,10 +34,86 @@ from media_platform.adapters.media import (
     SyntheticTTSAdapter,
     SyntheticVisualAdapter,
 )
+from media_platform.control.workers import WorkerRegistryService
+from media_platform.core.errors import SecurityViolationError, ValidationGateError
+from media_platform.core.logging import get_logger
 from media_platform.ports.media import ForcedAlignmentPort, TTSProviderPort
 from media_platform.production import MediaProductionPipeline
 from media_platform.runtime import PlatformContainer
-from media_platform.worker import MediaRenderWorker, probe_worker_hardware
+from media_platform.worker import MediaRenderWorker, WorkerHardwareProbe, probe_worker_hardware
+
+logger = get_logger(__name__)
+
+
+def validate_worker_cli_credentials(
+    *,
+    worker_id_raw: str,
+    worker_token_raw: str,
+) -> tuple[uuid.UUID, SecretStr] | None:
+    """Ensure `--worker-id` and `--worker-token` are provided together or both omitted."""
+    wid = worker_id_raw.strip()
+    tok = worker_token_raw.strip()
+    if bool(wid) != bool(tok):
+        msg = (
+            "Both --worker-id (or WORKER_ID) and --worker-token (or WORKER_TOKEN) must be "
+            "provided together; refusing to silently register a duplicate worker."
+        )
+        raise ValidationGateError(msg)
+    if not wid:
+        return None
+    try:
+        parsed_id = uuid.UUID(wid)
+    except ValueError as exc:
+        msg = f"Invalid --worker-id UUID: '{wid}'."
+        raise ValidationGateError(msg) from exc
+    return parsed_id, SecretStr(tok)
+
+
+def register_or_resolve_local_worker(
+    *,
+    worker_registry: WorkerRegistryService,
+    probe: WorkerHardwareProbe,
+    app_env: str,
+    worker_id_raw: str = "",
+    worker_token_raw: str = "",
+    trust_local_probe: bool = False,
+) -> tuple[uuid.UUID, SecretStr, bool]:
+    """Resolve existing credentials or register a new unverified worker (opt-in local trust)."""
+    if trust_local_probe and app_env != "development":
+        msg = f"--trust-local-probe is strictly forbidden in APP_ENV={app_env}."
+        raise SecurityViolationError(msg)
+
+    existing = validate_worker_cli_credentials(
+        worker_id_raw=worker_id_raw,
+        worker_token_raw=worker_token_raw,
+    )
+    if existing is not None:
+        wid, tok = existing
+        return wid, tok, False
+
+    # Preserve capability trust boundary: register with empty verified capabilities first.
+    reg = worker_registry.register_worker(
+        hostname=probe.hostname,
+        os_platform=probe.os_platform,
+        app_version="0.1.0",
+        capabilities=[],
+        hardware_specs=probe.hardware_specs,
+        actor="local-cli",
+    )
+    wid = reg.worker.worker_id
+
+    if trust_local_probe and probe.declared_capabilities:
+        logger.warning(
+            "local_dev_trust_probe_promoting_capabilities",
+            worker_id=str(wid),
+            capabilities=list(probe.declared_capabilities),
+        )
+        worker_registry.update_capabilities(
+            worker_id=wid,
+            capabilities=probe.declared_capabilities,
+            actor="local-dev-bootstrap",
+        )
+    return wid, reg.bearer_token, True
 
 
 def _build_tts_adapter(args: argparse.Namespace) -> TTSProviderPort:
@@ -51,7 +135,10 @@ def _build_tts_adapter(args: argparse.Namespace) -> TTSProviderPort:
 
 def _build_alignment_adapter(args: argparse.Namespace) -> ForcedAlignmentPort:
     if args.aligner == "whisper":
-        return FasterWhisperAlignmentAdapter(model_size=str(args.whisper_model))
+        return FasterWhisperAlignmentAdapter(
+            model_size=str(args.whisper_model),
+            fallback_on_mismatch=bool(args.whisper_allow_fallback),
+        )
     return ProportionalAlignmentAdapter()
 
 
@@ -59,6 +146,14 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Run local Phase 4B MediaRenderWorker.")
     parser.add_argument("--worker-id", default=os.environ.get("WORKER_ID", ""))
     parser.add_argument("--worker-token", default=os.environ.get("WORKER_TOKEN", ""))
+    parser.add_argument(
+        "--trust-local-probe",
+        action="store_true",
+        help=(
+            "Development-only opt-in: explicitly promote local hardware probe capabilities "
+            "into verified scheduling capabilities on registration."
+        ),
+    )
     parser.add_argument("--once", action="store_true", help="Process at most one job then exit.")
     parser.add_argument("--poll-interval", type=float, default=2.0)
     parser.add_argument("--lease-seconds", type=int, default=180)
@@ -70,6 +165,11 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument("--kokoro-voices", default="")
     parser.add_argument("--aligner", choices=("proportional", "whisper"), default="proportional")
     parser.add_argument("--whisper-model", default="base.en")
+    parser.add_argument(
+        "--whisper-allow-fallback",
+        action="store_true",
+        help="Allow explicit proportional alignment fallback if Whisper ASR mismatches transcript.",
+    )
     args = parser.parse_args(list(argv) if argv is not None else None)
 
     stop_event = threading.Event()
@@ -86,21 +186,21 @@ def main(argv: Sequence[str] | None = None) -> int:
         scratch_dir = container.settings.scratch_dir.resolve()
         probe = probe_worker_hardware(scratch_dir=scratch_dir, test_qsv_live=not args.no_qsv)
 
-        if args.worker_id and args.worker_token:
-            worker_id = uuid.UUID(args.worker_id)
-            bearer_token = SecretStr(args.worker_token)
-        else:
-            reg = container.worker_registry.register_worker(
-                hostname=probe.hostname,
-                os_platform=probe.os_platform,
-                app_version="0.1.0",
-                capabilities=probe.declared_capabilities,
-                hardware_specs=probe.hardware_specs,
-                actor="local-cli",
+        worker_id, bearer_token, newly_registered = register_or_resolve_local_worker(
+            worker_registry=container.worker_registry,
+            probe=probe,
+            app_env=container.settings.app_env,
+            worker_id_raw=str(args.worker_id),
+            worker_token_raw=str(args.worker_token),
+            trust_local_probe=bool(args.trust_local_probe),
+        )
+        if newly_registered:
+            mode = (
+                f"promoted={probe.declared_capabilities}"
+                if args.trust_local_probe
+                else "verified=[] (awaiting operator capability promotion)"
             )
-            worker_id = reg.worker.worker_id
-            bearer_token = reg.bearer_token
-            print(f"Registered local worker: {worker_id} (caps={probe.declared_capabilities})")
+            print(f"Registered local worker: {worker_id} ({mode})")
 
         pipeline = MediaProductionPipeline(
             tts=_build_tts_adapter(args),
@@ -128,11 +228,15 @@ def main(argv: Sequence[str] | None = None) -> int:
             outcome = worker.run_once()
             print(f"Worker run_once result: {outcome.outcome if outcome else 'IDLE'}")
         else:
-            outcomes = worker.run_forever(
+            summary = worker.run_forever(
                 stop_event=stop_event,
                 poll_interval_seconds=args.poll_interval,
             )
-            print(f"Worker drained cleanly after {len(outcomes)} job(s).")
+            print(
+                f"Worker drained cleanly: processed={summary.total_processed}, "
+                f"succeeded={summary.succeeded_count}, cancelled={summary.cancelled_count}, "
+                f"dead_letter={summary.dead_letter_count}."
+            )
 
     return 0
 

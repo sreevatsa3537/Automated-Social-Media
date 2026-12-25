@@ -4,27 +4,38 @@ Key reliability & security invariants:
 1. Disk admission guard prevents claiming render jobs when free scratch space is below threshold.
 2. Serialized authenticated claim executes `WorkerRegistryService.authenticate_worker_in_session`
    (`FOR UPDATE`) and `PostgresJobQueue.claim_next_job_in_session` in the same DB transaction.
-3. Background lease heartbeat thread keeps leases alive during FFmpeg renders and propagates
-   operator cancellation (`should_cancel=True`) or lease loss cleanly.
-4. Atomic Unit-of-Work commit verifies fencing token via `complete_job_in_session`, inserts
-   immutable `Artifact` rows (`final_video`, `asset_manifest`, `qa_report`), and advances
-   `ProductionRun` to `AWAITING_APPROVAL` inside ONE PostgreSQL transaction.
-5. Isolated per-attempt scratch directory is always cleaned up in a `finally:` block.
+3. Strict ProductionRun <-> ProductionPackageV1 binding: loads `ProductionRun` + `Channel`,
+   verifies `workspace_id`, `channel_id`, and `engine_type`, treats persisted
+   `run.production_package` as authoritative when present, and fails closed if `leased.payload`
+   carries a conflicting package digest.
+4. Background lease heartbeat thread extends leases AND cooperatively signals a shared
+   `CancellationToken` on operator cancellation or lease loss so active pipeline stages & FFmpeg
+   subprocesses abort promptly without committing artifacts.
+5. Atomic Unit-of-Work commit verifies fencing token via `complete_job_in_session`, upserts
+   deterministic UUIDv5 `Artifact` rows (`final_video`, `asset_manifest`, `qa_report`, including
+   complete `referenced_object_keys` for safe orphan GC), and advances `ProductionRun` to
+   `AWAITING_APPROVAL` inside ONE PostgreSQL transaction.
+6. Continuous `run_forever()` is strictly memory-bounded via counters + `deque(maxlen=...)`.
+7. Isolated per-attempt scratch directory is always cleaned up in a `finally:` block.
 """
 
 from __future__ import annotations
 
 import contextlib
+import hmac
 import shutil
 import threading
 import uuid
+from collections import deque
 from pathlib import Path
 from typing import Any, Literal
 
-from pydantic import BaseModel, ConfigDict, SecretStr, ValidationError
+from pydantic import BaseModel, ConfigDict, Field, SecretStr, ValidationError
 from sqlalchemy import select
+from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.orm import Session, sessionmaker
 
+from media_platform.contracts.asset_manifest import derive_deterministic_artifact_id
 from media_platform.contracts.production_package import ProductionPackageV1
 from media_platform.control.job_queue import PostgresJobQueue
 from media_platform.control.runs import ProductionRunLifecycleService
@@ -39,6 +50,7 @@ from media_platform.core.errors import (
 from media_platform.core.logging import bind_log_context, get_logger
 from media_platform.db.models.core import (
     Artifact,
+    Channel,
     JobStatus,
     ProductionRun,
     ProductionRunStatus,
@@ -46,6 +58,7 @@ from media_platform.db.models.core import (
 )
 from media_platform.db.session import session_scope
 from media_platform.ports.queue import LeasedJob
+from media_platform.production.cancellation import CancellationToken, ProductionCancelledError
 from media_platform.production.pipeline import MediaProductionPipeline
 from media_platform.production.schemas import ProductionResult
 from media_platform.worker.probe import WorkerHardwareProbe, probe_worker_hardware
@@ -53,6 +66,7 @@ from media_platform.worker.probe import WorkerHardwareProbe, probe_worker_hardwa
 logger = get_logger(__name__)
 
 RENDER_SHORT_JOB_TYPE = "RENDER_SHORT"
+DEFAULT_MAX_RETAINED_OUTCOMES = 50
 
 
 class WorkerExecutionOutcome(BaseModel):
@@ -71,8 +85,22 @@ class WorkerExecutionOutcome(BaseModel):
     error_message: str | None = None
 
 
+class WorkerRunSummary(BaseModel):
+    """Memory-bounded summary returned by `MediaRenderWorker.run_forever()`."""
+
+    model_config = ConfigDict(frozen=True)
+
+    total_processed: int = Field(default=0, ge=0)
+    succeeded_count: int = Field(default=0, ge=0)
+    failed_retryable_count: int = Field(default=0, ge=0)
+    dead_letter_count: int = Field(default=0, ge=0)
+    cancelled_count: int = Field(default=0, ge=0)
+    lease_lost_count: int = Field(default=0, ge=0)
+    recent_outcomes: tuple[WorkerExecutionOutcome, ...] = Field(default_factory=tuple)
+
+
 class _LeaseHeartbeatLoop:
-    """Background daemon thread extending a job lease and watching for operator cancellation."""
+    """Background daemon thread extending a job lease and triggering cooperative cancellation."""
 
     def __init__(
         self,
@@ -82,12 +110,14 @@ class _LeaseHeartbeatLoop:
         worker_id: uuid.UUID,
         lease_seconds: int,
         interval_seconds: float,
+        cancellation_token: CancellationToken,
     ) -> None:
         self._job_queue = job_queue
         self._leased = leased
         self._worker_id = worker_id
         self._lease_seconds = lease_seconds
-        self._interval = max(1.0, min(interval_seconds, lease_seconds / 3.0))
+        self._interval = max(0.05, min(interval_seconds, lease_seconds / 3.0))
+        self._cancellation_token = cancellation_token
         self._stop_event = threading.Event()
         self.cancelled_event = threading.Event()
         self.lease_lost_event = threading.Event()
@@ -114,8 +144,9 @@ class _LeaseHeartbeatLoop:
                     fencing_token=self._leased.fencing_token,
                     lease_seconds=self._lease_seconds,
                 )
-            except SecurityViolationError:
+            except SecurityViolationError as exc:
                 self.lease_lost_event.set()
+                self._cancellation_token.cancel(f"Lease lost or revoked: {exc}")
                 return
             except Exception as exc:
                 logger.warning(
@@ -127,6 +158,7 @@ class _LeaseHeartbeatLoop:
 
             if hb.should_cancel:
                 self.cancelled_event.set()
+                self._cancellation_token.cancel("Job cancelled by operator.")
                 return
 
 
@@ -195,40 +227,155 @@ class MediaRenderWorker:
         )
         return probe
 
-    def _load_package_for_job(self, leased: LeasedJob) -> ProductionPackageV1:
-        raw_pkg: Any = leased.payload.get("production_package")
-        if raw_pkg is None:
-            with session_scope(self._session_factory) as session:
-                run = session.scalar(
-                    select(ProductionRun).where(
-                        ProductionRun.workspace_id == leased.workspace_id,
-                        ProductionRun.id == leased.production_run_id,
-                    )
-                )
-                if run is None:
-                    msg = f"ProductionRun {leased.production_run_id} not found."
-                    raise ValidationGateError(msg)
-                raw_pkg = run.production_package
-
+    def _validate_package_dict(self, raw_pkg: Any, *, source: str) -> ProductionPackageV1:
         if not isinstance(raw_pkg, dict):
+            msg = f"Expected dict for ProductionPackageV1 from {source}."
+            raise ValidationGateError(msg)
+        try:
+            return ProductionPackageV1.model_validate(raw_pkg)
+        except ValidationError as exc:
+            msg = f"Invalid ProductionPackageV1 from {source}: {exc}"
+            raise ValidationGateError(msg) from exc
+
+    def _load_package_for_job(self, leased: LeasedJob) -> ProductionPackageV1:
+        """Load and strictly bind ProductionPackageV1 to the exact ProductionRun & Channel.
+
+        Authority rule:
+        - Persisted `run.production_package` is authoritative when present.
+        - If `leased.payload["production_package"]` is also supplied, BOTH are validated and their
+          canonical SHA-256 digests MUST match identically (fail closed on conflict).
+        - If `run.production_package` is None, `leased.payload["production_package"]` is used.
+        - `workspace_id`, `channel_id`, `engine_type`, and channel workspace ownership are all
+          enforced before any TTS, alignment, visual generation, or object uploads start.
+        """
+        with session_scope(self._session_factory) as session:
+            run = session.scalar(
+                select(ProductionRun).where(
+                    ProductionRun.workspace_id == leased.workspace_id,
+                    ProductionRun.id == leased.production_run_id,
+                )
+            )
+            if run is None:
+                msg = (
+                    f"ProductionRun {leased.production_run_id} not found in workspace "
+                    f"{leased.workspace_id}."
+                )
+                raise ValidationGateError(
+                    msg,
+                    context={
+                        "workspace_id": str(leased.workspace_id),
+                        "production_run_id": str(leased.production_run_id),
+                    },
+                )
+
+            channel = session.scalar(
+                select(Channel).where(
+                    Channel.workspace_id == leased.workspace_id,
+                    Channel.id == run.channel_id,
+                )
+            )
+            if channel is None:
+                msg = (
+                    f"ProductionRun channel {run.channel_id} not found in workspace "
+                    f"{leased.workspace_id}."
+                )
+                raise SecurityViolationError(msg)
+
+            run_ws_id = run.workspace_id
+            run_ch_id = run.channel_id
+            run_engine = run.engine_type.strip().upper()
+            persisted_raw = run.production_package
+
+        payload_raw = leased.payload.get("production_package")
+        persisted_pkg = (
+            self._validate_package_dict(persisted_raw, source="ProductionRun.production_package")
+            if persisted_raw is not None
+            else None
+        )
+        payload_pkg = (
+            self._validate_package_dict(payload_raw, source="Job.payload.production_package")
+            if payload_raw is not None
+            else None
+        )
+
+        if persisted_pkg is not None and payload_pkg is not None:
+            persisted_sha = persisted_pkg.canonical_sha256()
+            payload_sha = payload_pkg.canonical_sha256()
+            if not hmac.compare_digest(persisted_sha, payload_sha):
+                msg = (
+                    f"Conflicting ProductionPackageV1 digest for run {leased.production_run_id}: "
+                    "job payload package differs from authoritative ProductionRun.production_package."
+                )
+                raise SecurityViolationError(
+                    msg,
+                    context={
+                        "production_run_id": str(leased.production_run_id),
+                        "persisted_sha256": persisted_sha,
+                        "payload_sha256": payload_sha,
+                    },
+                )
+            package = persisted_pkg
+        elif persisted_pkg is not None:
+            package = persisted_pkg
+        elif payload_pkg is not None:
+            package = payload_pkg
+        else:
             msg = (
-                f"Job {leased.job_id} missing valid ProductionPackageV1 in payload or "
-                "ProductionRun.production_package."
+                f"Job {leased.job_id} missing ProductionPackageV1 in both "
+                "ProductionRun.production_package and job payload."
             )
             raise ValidationGateError(msg)
 
-        try:
-            package = ProductionPackageV1.model_validate(raw_pkg)
-        except ValidationError as exc:
-            msg = f"Invalid ProductionPackageV1 payload for job {leased.job_id}: {exc}"
-            raise ValidationGateError(msg) from exc
-
-        if package.workspace_id != leased.workspace_id:
+        if package.workspace_id != run_ws_id or package.workspace_id != leased.workspace_id:
             msg = (
                 "Cross-workspace ProductionPackageV1 mismatch: "
-                f"package.workspace_id={package.workspace_id} != job.workspace_id={leased.workspace_id}"
+                f"package.workspace_id={package.workspace_id} != run.workspace_id={run_ws_id}"
             )
             raise SecurityViolationError(msg)
+
+        if package.channel_id != run_ch_id:
+            msg = (
+                "ProductionPackageV1 channel mismatch: "
+                f"package.channel_id={package.channel_id} != run.channel_id={run_ch_id}"
+            )
+            raise SecurityViolationError(
+                msg,
+                context={
+                    "production_run_id": str(leased.production_run_id),
+                    "package_channel_id": str(package.channel_id),
+                    "run_channel_id": str(run_ch_id),
+                },
+            )
+
+        if package.engine_type.strip().upper() != run_engine:
+            msg = (
+                "ProductionPackageV1 engine_type mismatch: "
+                f"package.engine_type='{package.engine_type}' != run.engine_type='{run_engine}'"
+            )
+            raise ValidationGateError(
+                msg,
+                context={
+                    "production_run_id": str(leased.production_run_id),
+                    "package_engine_type": package.engine_type,
+                    "run_engine_type": run_engine,
+                },
+            )
+
+        # Verify referenced channel explicitly belongs to the package's workspace
+        with session_scope(self._session_factory) as session:
+            pkg_channel = session.scalar(
+                select(Channel).where(
+                    Channel.workspace_id == package.workspace_id,
+                    Channel.id == package.channel_id,
+                )
+            )
+            if pkg_channel is None:
+                msg = (
+                    f"Package channel {package.channel_id} does not belong to workspace "
+                    f"{package.workspace_id}."
+                )
+                raise SecurityViolationError(msg)
+
         return package
 
     def _advance_run_to_rendering(self, leased: LeasedJob) -> None:
@@ -289,13 +436,42 @@ class MediaRenderWorker:
                     reason=f"worker claimed job {leased.job_id}",
                 )
 
+    def _upsert_artifact_idempotent_in_session(
+        self,
+        session: Session,
+        *,
+        artifact_id: uuid.UUID,
+        workspace_id: uuid.UUID,
+        production_run_id: uuid.UUID,
+        artifact_type: str,
+        storage_uri: str,
+        sha256_hash: str,
+        byte_size: int,
+        provenance_metadata: dict[str, Any],
+    ) -> None:
+        stmt = (
+            pg_insert(Artifact)
+            .values(
+                id=artifact_id,
+                workspace_id=workspace_id,
+                production_run_id=production_run_id,
+                artifact_type=artifact_type,
+                storage_uri=storage_uri,
+                sha256_hash=sha256_hash,
+                byte_size=byte_size,
+                provenance_metadata=provenance_metadata,
+            )
+            .on_conflict_do_nothing(index_elements=["id"])
+        )
+        session.execute(stmt)
+
     def _commit_artifacts_and_complete_uow(
         self,
         *,
         leased: LeasedJob,
         result: ProductionResult,
     ) -> None:
-        """Atomically verify fencing token, record Artifact rows, complete job, and advance run."""
+        """Atomically verify fencing token, record deterministic Artifact rows, complete & advance."""
         with session_scope(self._session_factory) as session:
             # 1. Verify active lease & fencing token FIRST (Worker FOR SHARE -> Job FOR UPDATE)
             self._job_queue.complete_job_in_session(
@@ -305,58 +481,76 @@ class MediaRenderWorker:
                 fencing_token=leased.fencing_token,
             )
 
-            # 2. Persist immutable Artifact rows bound to this workspace & production_run
+            # 2. Persist deterministic immutable Artifact rows bound to workspace & run
             common_provenance: dict[str, Any] = {
                 "job_id": str(leased.job_id),
                 "worker_id": str(self._worker_id),
                 "fencing_token": leased.fencing_token,
+                "manifest_schema_version": result.manifest.manifest_schema_version,
                 "manifest_sha256": result.manifest_sha256,
             }
-            session.add_all(
-                [
-                    Artifact(
-                        id=result.manifest.final_video_artifact_id,
-                        workspace_id=leased.workspace_id,
-                        production_run_id=leased.production_run_id,
-                        artifact_type="final_video",
-                        storage_uri=result.final_video_ref.storage_uri,
-                        sha256_hash=result.final_video_ref.sha256_hash,
-                        byte_size=result.final_video_ref.byte_size,
-                        provenance_metadata={
-                            **common_provenance,
-                            "object_key": result.final_video_ref.object_key,
-                            "video_encoder": result.render_result.video_encoder,
-                            "duration_sec": result.render_result.duration_sec,
-                        },
-                    ),
-                    Artifact(
-                        id=uuid.uuid4(),
-                        workspace_id=leased.workspace_id,
-                        production_run_id=leased.production_run_id,
-                        artifact_type="asset_manifest",
-                        storage_uri=result.manifest_ref.storage_uri,
-                        sha256_hash=result.manifest_ref.sha256_hash,
-                        byte_size=result.manifest_ref.byte_size,
-                        provenance_metadata={
-                            **common_provenance,
-                            "object_key": result.manifest_ref.object_key,
-                        },
-                    ),
-                    Artifact(
-                        id=uuid.uuid4(),
-                        workspace_id=leased.workspace_id,
-                        production_run_id=leased.production_run_id,
-                        artifact_type="qa_report",
-                        storage_uri=result.qa_report_ref.storage_uri,
-                        sha256_hash=result.qa_report_ref.sha256_hash,
-                        byte_size=result.qa_report_ref.byte_size,
-                        provenance_metadata={
-                            **common_provenance,
-                            "object_key": result.qa_report_ref.object_key,
-                            "qa_passed": result.qa_report.passed,
-                        },
-                    ),
-                ]
+            manifest_artifact_id = derive_deterministic_artifact_id(
+                workspace_id=leased.workspace_id,
+                production_run_id=leased.production_run_id,
+                role="asset_manifest",
+                slot="final",
+                sha256_hash=result.manifest_ref.sha256_hash,
+            )
+            qa_artifact_id = derive_deterministic_artifact_id(
+                workspace_id=leased.workspace_id,
+                production_run_id=leased.production_run_id,
+                role="qa_report",
+                slot="final",
+                sha256_hash=result.qa_report_ref.sha256_hash,
+            )
+
+            self._upsert_artifact_idempotent_in_session(
+                session,
+                artifact_id=result.manifest.final_video_artifact_id,
+                workspace_id=leased.workspace_id,
+                production_run_id=leased.production_run_id,
+                artifact_type="final_video",
+                storage_uri=result.final_video_ref.storage_uri,
+                sha256_hash=result.final_video_ref.sha256_hash,
+                byte_size=result.final_video_ref.byte_size,
+                provenance_metadata={
+                    **common_provenance,
+                    "object_key": result.final_video_ref.object_key,
+                    "video_encoder": result.render_result.video_encoder,
+                    "duration_sec": result.render_result.duration_sec,
+                    "mixed_audio_sha256": result.mixed_audio_ref.sha256_hash,
+                    "mixed_audio_object_key": result.mixed_audio_ref.object_key,
+                },
+            )
+            self._upsert_artifact_idempotent_in_session(
+                session,
+                artifact_id=manifest_artifact_id,
+                workspace_id=leased.workspace_id,
+                production_run_id=leased.production_run_id,
+                artifact_type="asset_manifest",
+                storage_uri=result.manifest_ref.storage_uri,
+                sha256_hash=result.manifest_ref.sha256_hash,
+                byte_size=result.manifest_ref.byte_size,
+                provenance_metadata={
+                    **common_provenance,
+                    "object_key": result.manifest_ref.object_key,
+                    "referenced_object_keys": result.all_uploaded_object_keys(),
+                },
+            )
+            self._upsert_artifact_idempotent_in_session(
+                session,
+                artifact_id=qa_artifact_id,
+                workspace_id=leased.workspace_id,
+                production_run_id=leased.production_run_id,
+                artifact_type="qa_report",
+                storage_uri=result.qa_report_ref.storage_uri,
+                sha256_hash=result.qa_report_ref.sha256_hash,
+                byte_size=result.qa_report_ref.byte_size,
+                provenance_metadata={
+                    **common_provenance,
+                    "object_key": result.qa_report_ref.object_key,
+                    "qa_passed": result.qa_report.passed,
+                },
             )
             session.flush()
 
@@ -376,7 +570,9 @@ class MediaRenderWorker:
                 production_run_id=leased.production_run_id,
                 target_status=ProductionRunStatus.AWAITING_APPROVAL,
                 actor=self._actor,
-                reason=f"ready for human review (video_sha256={result.final_video_ref.sha256_hash})",
+                reason=(
+                    f"ready for human review (video_sha256={result.final_video_ref.sha256_hash})"
+                ),
             )
 
     def _mark_run_failed_best_effort(self, leased: LeasedJob, error_msg: str) -> None:
@@ -431,18 +627,25 @@ class MediaRenderWorker:
 
         return self.execute_leased_job(leased)
 
-    def execute_leased_job(self, leased: LeasedJob) -> WorkerExecutionOutcome:
-        """Execute an already-leased job with heartbeat, fencing-safe commit, and scratch cleanup."""
+    def execute_leased_job(
+        self,
+        leased: LeasedJob,
+        *,
+        cancellation_token: CancellationToken | None = None,
+    ) -> WorkerExecutionOutcome:
+        """Execute an already-leased job with cooperative cancellation, fencing, and cleanup."""
         attempt_dir = safe_resolve_path(
             self._scratch_dir,
             f"job_{leased.job_id.hex}_tok_{leased.fencing_token}",
         )
+        token = cancellation_token if cancellation_token is not None else CancellationToken()
         hb_loop = _LeaseHeartbeatLoop(
             job_queue=self._job_queue,
             leased=leased,
             worker_id=self._worker_id,
             lease_seconds=self._lease_seconds,
             interval_seconds=self._heartbeat_interval_seconds,
+            cancellation_token=token,
         )
         succeeded = False
 
@@ -458,8 +661,19 @@ class MediaRenderWorker:
                     msg = f"Unsupported job_type '{leased.job_type}' for MediaRenderWorker."
                     raise ValidationGateError(msg)
 
-                hb_loop.start()
+                token.raise_if_cancelled("worker_admission")
                 package = self._load_package_for_job(leased)
+                destination = leased.payload.get("destination")
+                dest_str = str(destination) if isinstance(destination, str) else None
+
+                # Preflight duration policy check at job admission before advancing run or TTS
+                preflight_plan = self._pipeline._planner.plan(package, destination=dest_str)
+                self._pipeline.duration_policy.validate_preflight(
+                    preflight_plan, destination=dest_str
+                )
+
+                hb_loop.start()
+                token.raise_if_cancelled("run_advance")
                 self._advance_run_to_rendering(leased)
 
                 result = self._pipeline.produce_package(
@@ -467,10 +681,15 @@ class MediaRenderWorker:
                     production_run_id=leased.production_run_id,
                     work_dir=attempt_dir,
                     prefer_qsv=self._prefer_qsv,
+                    destination=dest_str,
+                    cancellation_token=token,
                 )
 
                 hb_loop.stop()
-                if hb_loop.cancelled_event.is_set():
+                if hb_loop.cancelled_event.is_set() or (
+                    token.is_cancelled() and not hb_loop.lease_lost_event.is_set()
+                ):
+                    self._job_queue.finalize_cancellation_after_rollback(leased.job_id)
                     logger.warning("worker_aborted_commit_cancelled")
                     return WorkerExecutionOutcome(
                         job_id=leased.job_id,
@@ -478,7 +697,7 @@ class MediaRenderWorker:
                         production_run_id=leased.production_run_id,
                         fencing_token=leased.fencing_token,
                         outcome="CANCELLED",
-                        error_message="Job cancelled by operator during render.",
+                        error_message=token.reason,
                     )
                 if hb_loop.lease_lost_event.is_set():
                     logger.warning("worker_aborted_commit_lease_lost")
@@ -495,14 +714,7 @@ class MediaRenderWorker:
                     self._commit_artifacts_and_complete_uow(leased=leased, result=result)
                 except SecurityViolationError as exc:
                     if exc.context.get("cancelled") is True:
-                        with contextlib.suppress(Exception):
-                            self._job_queue.fail_job(
-                                job_id=leased.job_id,
-                                worker_id=self._worker_id,
-                                fencing_token=leased.fencing_token,
-                                error_message="Aborted commit due to operator cancellation.",
-                                retryable=False,
-                            )
+                        self._job_queue.finalize_cancellation_after_rollback(leased.job_id)
                         return WorkerExecutionOutcome(
                             job_id=leased.job_id,
                             workspace_id=leased.workspace_id,
@@ -531,6 +743,29 @@ class MediaRenderWorker:
                     final_video_artifact_id=result.manifest.final_video_artifact_id,
                     final_video_sha256=result.final_video_ref.sha256_hash,
                     manifest_sha256=result.manifest_sha256,
+                )
+
+            except ProductionCancelledError as exc:
+                hb_loop.stop()
+                if hb_loop.lease_lost_event.is_set():
+                    logger.warning("worker_aborted_lease_lost", error=str(exc)[:300])
+                    return WorkerExecutionOutcome(
+                        job_id=leased.job_id,
+                        workspace_id=leased.workspace_id,
+                        production_run_id=leased.production_run_id,
+                        fencing_token=leased.fencing_token,
+                        outcome="LEASE_LOST",
+                        error_message=str(exc),
+                    )
+                self._job_queue.finalize_cancellation_after_rollback(leased.job_id)
+                logger.warning("worker_aborted_cancelled", error=str(exc)[:300])
+                return WorkerExecutionOutcome(
+                    job_id=leased.job_id,
+                    workspace_id=leased.workspace_id,
+                    production_run_id=leased.production_run_id,
+                    fencing_token=leased.fencing_token,
+                    outcome="CANCELLED",
+                    error_message=str(exc),
                 )
 
             except Exception as exc:
@@ -600,15 +835,62 @@ class MediaRenderWorker:
         stop_event: threading.Event,
         poll_interval_seconds: float = 2.0,
         max_jobs: int | None = None,
-    ) -> list[WorkerExecutionOutcome]:
-        """Poll and execute render jobs until `stop_event` is set or `max_jobs` completes."""
-        outcomes: list[WorkerExecutionOutcome] = []
+        max_retained_outcomes: int = DEFAULT_MAX_RETAINED_OUTCOMES,
+    ) -> WorkerRunSummary:
+        """Poll and execute render jobs with O(1) bounded outcome retention."""
+        if max_retained_outcomes < 0:
+            msg = f"max_retained_outcomes must be >= 0, got {max_retained_outcomes}."
+            raise ValueError(msg)
+
+        recent: deque[WorkerExecutionOutcome] = deque(maxlen=max_retained_outcomes)
+        total_processed = 0
+        succeeded_count = 0
+        failed_retryable_count = 0
+        dead_letter_count = 0
+        cancelled_count = 0
+        lease_lost_count = 0
+
         while not stop_event.is_set():
-            if max_jobs is not None and len(outcomes) >= max_jobs:
+            if max_jobs is not None and total_processed >= max_jobs:
                 break
             outcome = self.run_once()
             if outcome is not None:
-                outcomes.append(outcome)
+                total_processed += 1
+                if outcome.outcome == "SUCCEEDED":
+                    succeeded_count += 1
+                elif outcome.outcome == "FAILED_RETRYABLE":
+                    failed_retryable_count += 1
+                elif outcome.outcome == "DEAD_LETTER":
+                    dead_letter_count += 1
+                elif outcome.outcome == "CANCELLED":
+                    cancelled_count += 1
+                elif outcome.outcome == "LEASE_LOST":
+                    lease_lost_count += 1
+
+                if max_retained_outcomes > 0:
+                    recent.append(outcome)
+
+                with bind_log_context(
+                    workspace_id=outcome.workspace_id,
+                    production_run_id=outcome.production_run_id,
+                    job_id=outcome.job_id,
+                    worker_id=self._worker_id,
+                    fencing_token=outcome.fencing_token,
+                ):
+                    logger.info(
+                        "worker_job_outcome",
+                        outcome=outcome.outcome,
+                        total_processed=total_processed,
+                    )
             else:
-                stop_event.wait(timeout=max(0.1, poll_interval_seconds))
-        return outcomes
+                stop_event.wait(timeout=max(0.05, poll_interval_seconds))
+
+        return WorkerRunSummary(
+            total_processed=total_processed,
+            succeeded_count=succeeded_count,
+            failed_retryable_count=failed_retryable_count,
+            dead_letter_count=dead_letter_count,
+            cancelled_count=cancelled_count,
+            lease_lost_count=lease_lost_count,
+            recent_outcomes=tuple(recent),
+        )

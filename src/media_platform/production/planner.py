@@ -1,4 +1,4 @@
-"""Deterministic ScenePlanner and cumulative FFmpeg xfade offset calculator."""
+"""Deterministic ScenePlanner, duration policy enforcement, and cumulative xfade offset math."""
 
 from __future__ import annotations
 
@@ -6,6 +6,7 @@ from collections.abc import Sequence
 
 from media_platform.contracts.production_package import ProductionPackageV1
 from media_platform.core.errors import ValidationGateError
+from media_platform.production.policy import DEFAULT_DURATION_POLICY, ProductionDurationPolicy
 from media_platform.production.schemas import PlannedScene, SceneBuildPlan
 
 DEFAULT_WIDTH = 1080
@@ -19,13 +20,7 @@ def compute_xfade_offsets(
     clip_durations: Sequence[float],
     transition_durations: Sequence[float],
 ) -> list[float]:
-    """Compute cumulative FFmpeg xfade offsets preventing A/V timeline drift.
-
-    `transition_durations` has length `len(clip_durations)` where index 0 is unused (0.0)
-    and index `k >= 1` is the overlap duration between the accumulated stream `0..k-1`
-    and clip `k` (`0.0` indicates a hard cut via concat rather than xfade).
-    Returns a list of `len(clip_durations) - 1` offsets corresponding to transitions `1..n-1`.
-    """
+    """Compute cumulative FFmpeg xfade offsets preventing A/V timeline drift."""
     if not clip_durations:
         msg = "clip_durations must be non-empty."
         raise ValidationGateError(msg)
@@ -66,16 +61,15 @@ def resolve_scene_timings(
     voice_durations_sec: Sequence[float],
     *,
     tail_pad_sec: float = DEFAULT_SCENE_TAIL_PAD_SEC,
+    duration_policy: ProductionDurationPolicy | None = DEFAULT_DURATION_POLICY,
+    destination: str | None = None,
 ) -> tuple[list[float], list[float], list[float], list[float]]:
     """Align visual clip durations and xfade overlaps to voice slot durations with 0ms A/V drift.
 
-    Returns `(slot_durations, clip_durations, effective_transitions, xfade_offsets)` such that:
-    `sum(slot_durations) == sum(clip_durations) - sum(effective_transitions[1:])`.
+    Enforces `duration_policy` even if `plan` was constructed manually outside `ScenePlanner`.
     """
     if len(voice_durations_sec) != len(plan.scenes):
-        msg = (
-            f"Expected {len(plan.scenes)} voice durations, got {len(voice_durations_sec)}."
-        )
+        msg = f"Expected {len(plan.scenes)} voice durations, got {len(voice_durations_sec)}."
         raise ValidationGateError(msg)
     if tail_pad_sec < 0.0:
         msg = f"tail_pad_sec must be >= 0, got {tail_pad_sec}."
@@ -88,6 +82,9 @@ def resolve_scene_timings(
             raise ValidationGateError(msg)
         slot = round(max(scene.min_duration_sec, voice_dur + tail_pad_sec), 3)
         slot_durations.append(slot)
+
+    if duration_policy is not None:
+        duration_policy.validate_resolved_timings(slot_durations, destination=destination)
 
     effective_transitions: list[float] = [0.0]
     for idx in range(1, len(plan.scenes)):
@@ -115,6 +112,7 @@ class ScenePlanner:
         height: int = DEFAULT_HEIGHT,
         fps: int = DEFAULT_FPS,
         default_transition_sec: float = DEFAULT_TRANSITION_SEC,
+        duration_policy: ProductionDurationPolicy | None = None,
     ) -> None:
         if width < 360 or height < 640 or width % 2 != 0 or height % 2 != 0:
             msg = f"Render dimensions must be even and >= 360x640, got {width}x{height}."
@@ -130,8 +128,18 @@ class ScenePlanner:
         self._height = height
         self._fps = fps
         self._default_transition_sec = default_transition_sec
+        self._duration_policy = duration_policy or DEFAULT_DURATION_POLICY
 
-    def plan(self, package: ProductionPackageV1) -> SceneBuildPlan:
+    @property
+    def duration_policy(self) -> ProductionDurationPolicy:
+        return self._duration_policy
+
+    def plan(
+        self,
+        package: ProductionPackageV1,
+        *,
+        destination: str | None = None,
+    ) -> SceneBuildPlan:
         """Validate and compile a ProductionPackageV1 into a deterministic SceneBuildPlan."""
         ordered = sorted(package.scenes, key=lambda s: s.scene_index)
         expected_indices = list(range(len(ordered)))
@@ -162,7 +170,7 @@ class ScenePlanner:
                 )
             )
 
-        return SceneBuildPlan(
+        plan = SceneBuildPlan(
             workspace_id=package.workspace_id,
             channel_id=package.channel_id,
             source_reference_id=package.source_reference_id,
@@ -176,3 +184,9 @@ class ScenePlanner:
             subtitle_margin_v=package.audio_mix.subtitle_margin_v,
             scenes=tuple(planned_scenes),
         )
+        self._duration_policy.validate_preflight(
+            plan,
+            tail_pad_sec=DEFAULT_SCENE_TAIL_PAD_SEC,
+            destination=destination,
+        )
+        return plan

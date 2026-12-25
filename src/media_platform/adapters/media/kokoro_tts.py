@@ -5,6 +5,7 @@ from __future__ import annotations
 import array
 import hashlib
 import importlib
+import importlib.metadata
 import json
 import subprocess
 import uuid
@@ -63,6 +64,13 @@ def _read_wav_info(path: Path) -> tuple[float, int]:
     return frames / float(rate), rate
 
 
+def _detect_package_version(dist_name: str, *, fallback: str = "uninstalled") -> str:
+    try:
+        return importlib.metadata.version(dist_name)[:24]
+    except importlib.metadata.PackageNotFoundError:
+        return fallback
+
+
 class KokoroOnnxTTSAdapter:
     """Offline Kokoro-82M ONNX adapter outputting 48 kHz mono 16-bit PCM WAV stems."""
 
@@ -88,16 +96,41 @@ class KokoroOnnxTTSAdapter:
         self._timeout_sec = timeout_sec
         self._kokoro_factory = kokoro_factory
         self._instance: Any | None = None
+        self._cached_model_sha256: str | None = None
+        self._cached_voices_sha256: str | None = None
+        self._cached_lib_version: str | None = None
 
-    def _get_kokoro(self) -> Any:
-        if self._instance is not None:
-            return self._instance
+    def validate_setup(self) -> dict[str, str]:
+        """Validate ONNX model, voices bundle, and hash checkpoints for provenance."""
         if not self._model_path.is_file():
             msg = f"Kokoro ONNX model not found: {self._model_path}"
+            raise ValidationGateError(msg)
+        if self._model_path.suffix.lower() != ".onnx":
+            msg = f"Kokoro model checkpoint must be an .onnx file, got: {self._model_path.name}"
             raise ValidationGateError(msg)
         if not self._voices_path.is_file():
             msg = f"Kokoro voices bundle not found: {self._voices_path}"
             raise ValidationGateError(msg)
+
+        if self._cached_model_sha256 is None:
+            self._cached_model_sha256 = _sha256_file(self._model_path)
+        if self._cached_voices_sha256 is None:
+            self._cached_voices_sha256 = _sha256_file(self._voices_path)
+        if self._cached_lib_version is None:
+            self._cached_lib_version = _detect_package_version(
+                "kokoro-onnx",
+                fallback="injected" if self._kokoro_factory is not None else "uninstalled",
+            )
+        return {
+            "model_sha256": self._cached_model_sha256,
+            "voices_sha256": self._cached_voices_sha256,
+            "library_version": self._cached_lib_version,
+        }
+
+    def _get_kokoro(self) -> Any:
+        if self._instance is not None:
+            return self._instance
+        self.validate_setup()
 
         if self._kokoro_factory is not None:
             self._instance = self._kokoro_factory(str(self._model_path), str(self._voices_path))
@@ -138,6 +171,7 @@ class KokoroOnnxTTSAdapter:
             msg = "Cannot synthesize empty narration text with KokoroOnnxTTSAdapter."
             raise ValidationGateError(msg)
 
+        meta = self.validate_setup()
         kokoro = self._get_kokoro()
         kokoro_voice = self._normalize_voice_id(voice_id)
         samples_raw, sr_raw = kokoro.create(
@@ -200,17 +234,22 @@ class KokoroOnnxTTSAdapter:
         sha256_hash = _sha256_file(output_path)
         params_hash = _canonical_params_hash(
             {
-                "adapter": "kokoro_onnx_v1",
+                "adapter": "kokoro_onnx_v2",
+                "library_version": meta["library_version"],
                 "model_name": self._model_path.name,
+                "model_sha256": meta["model_sha256"],
+                "voices_sha256": meta["voices_sha256"],
                 "voice_id": kokoro_voice,
                 "lang": self._lang,
                 "speed": self._speed,
                 "text_sha256": hashlib.sha256(cleaned.encode("utf-8")).hexdigest(),
             }
         )
+        model_version = f"kokoro:{meta['library_version']}+{meta['model_sha256'][:12]}"[:64]
         logger.info(
             "kokoro_tts_synthesized",
             voice_id=kokoro_voice,
+            model_sha256=meta["model_sha256"][:12],
             duration_sec=round(duration_sec, 3),
         )
         return SpeechSynthesisResult(
@@ -220,6 +259,6 @@ class KokoroOnnxTTSAdapter:
             sha256_hash=sha256_hash,
             source_provider="local_kokoro_onnx",
             model_id=self._model_path.stem[:128],
-            model_version="1.0",
+            model_version=model_version,
             params_hash=params_hash,
         )

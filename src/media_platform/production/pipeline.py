@@ -3,17 +3,21 @@
 from __future__ import annotations
 
 import hashlib
+import hmac
 import json
 import uuid
 from pathlib import Path
 
 from media_platform.contracts.asset_manifest import (
     AssetInputRecord,
-    AssetManifestV1,
+    AssetManifestV2,
+    AudioMixProvenance,
     RenderSpec,
+    derive_deterministic_artifact_id,
 )
 from media_platform.contracts.production_package import ProductionPackageV1
 from media_platform.core.config import safe_resolve_path
+from media_platform.core.errors import SecurityViolationError
 from media_platform.core.logging import bind_log_context, get_logger
 from media_platform.ports.media import (
     BGMProviderPort,
@@ -28,7 +32,9 @@ from media_platform.ports.storage import (
     build_content_addressed_key,
 )
 from media_platform.production.audio import FFmpegAudioMixer, build_padded_voice_track
+from media_platform.production.cancellation import CancellationToken
 from media_platform.production.planner import ScenePlanner, resolve_scene_timings
+from media_platform.production.policy import DEFAULT_DURATION_POLICY, ProductionDurationPolicy
 from media_platform.production.qa import TechnicalQAGate
 from media_platform.production.renderer import FFmpegRenderer
 from media_platform.production.schemas import ProductionResult
@@ -47,6 +53,11 @@ def _sha256_file(path: Path) -> str:
     return digest.hexdigest()
 
 
+def _check_cancel(token: CancellationToken | None, stage: str) -> None:
+    if token is not None:
+        token.raise_if_cancelled(stage)
+
+
 class MediaProductionPipeline:
     """Deterministic Production Plane pipeline transforming ProductionPackageV1 into verified MP4."""
 
@@ -62,6 +73,7 @@ class MediaProductionPipeline:
         audio_mixer: FFmpegAudioMixer | None = None,
         renderer: FFmpegRenderer | None = None,
         qa_gate: TechnicalQAGate | None = None,
+        duration_policy: ProductionDurationPolicy | None = None,
         platform_git_sha: str = "devlocal",
     ) -> None:
         self._tts = tts
@@ -69,13 +81,22 @@ class MediaProductionPipeline:
         self._visuals = visuals
         self._bgm = bgm
         self._storage = storage
-        self._planner = planner or ScenePlanner()
+        self._duration_policy = (
+            duration_policy
+            if duration_policy is not None
+            else (planner.duration_policy if planner is not None else DEFAULT_DURATION_POLICY)
+        )
+        self._planner = planner or ScenePlanner(duration_policy=self._duration_policy)
         self._audio_mixer = audio_mixer or FFmpegAudioMixer()
         self._renderer = renderer or FFmpegRenderer()
         self._qa_gate = qa_gate or TechnicalQAGate()
         self._platform_git_sha = platform_git_sha.strip() or "devlocal"
 
-    def _upload_content_addressed(
+    @property
+    def duration_policy(self) -> ProductionDurationPolicy:
+        return self._duration_policy
+
+    def _upload_content_addressed_verified(
         self,
         *,
         workspace_id: uuid.UUID,
@@ -83,20 +104,52 @@ class MediaProductionPipeline:
         artifact_type: str,
         extension: str,
         content_type: str,
+        expected_dto_sha256: str | None = None,
     ) -> ArtifactRef:
-        sha256_hash = _sha256_file(local_path)
+        """Independently hash file bytes on disk, cross-check adapter DTO, and upload verified."""
+        actual_sha = _sha256_file(local_path)
+        if expected_dto_sha256 is not None and not hmac.compare_digest(
+            actual_sha, expected_dto_sha256.lower()
+        ):
+            msg = (
+                f"Adapter SHA-256 mismatch for {artifact_type} ({local_path.name}): "
+                "file bytes on disk disagree with adapter DTO."
+            )
+            raise SecurityViolationError(
+                msg,
+                context={
+                    "artifact_type": artifact_type,
+                    "actual_sha256": actual_sha,
+                    "reported_sha256": expected_dto_sha256.lower(),
+                },
+            )
+
         key = build_content_addressed_key(
             workspace_id=workspace_id,
             artifact_type=artifact_type,
-            sha256_hash=sha256_hash,
+            sha256_hash=actual_sha,
             extension=extension,
         )
-        return self._storage.upload_file_verified(
+        ref = self._storage.upload_file_verified(
             local_path,
             key,
             content_type=content_type,
             immutable=True,
         )
+        if not hmac.compare_digest(ref.sha256_hash.lower(), actual_sha):
+            msg = (
+                f"Storage upload verification mismatch for {artifact_type}: "
+                "storage ref SHA-256 differs from verified local bytes."
+            )
+            raise SecurityViolationError(
+                msg,
+                context={
+                    "artifact_type": artifact_type,
+                    "expected_sha256": actual_sha,
+                    "storage_sha256": ref.sha256_hash.lower(),
+                },
+            )
+        return ref
 
     def produce_package(
         self,
@@ -105,21 +158,25 @@ class MediaProductionPipeline:
         production_run_id: uuid.UUID,
         work_dir: Path,
         prefer_qsv: bool = True,
+        destination: str | None = None,
+        cancellation_token: CancellationToken | None = None,
     ) -> ProductionResult:
-        """Execute all deterministic stages, verify QA, upload immutable artifacts & manifest."""
+        """Execute all deterministic stages with cancellation checkpoints and AssetManifestV2."""
         work_dir.mkdir(parents=True, exist_ok=True)
         resolved_work = work_dir.resolve()
         ws_id = package.workspace_id
 
         with bind_log_context(workspace_id=ws_id, production_run_id=production_run_id):
+            _check_cancel(cancellation_token, "plan")
             logger.info(
                 "production_pipeline_started",
                 source_reference_id=package.source_reference_id,
                 scene_count=len(package.scenes),
             )
 
-            # 1. Plan scenes deterministically
-            plan = self._planner.plan(package)
+            # 1. Plan scenes deterministically & run estimated-duration preflight before TTS
+            plan = self._planner.plan(package, destination=destination)
+            self._duration_policy.validate_preflight(plan, destination=destination)
 
             manifest_inputs: list[AssetInputRecord] = []
             uploaded_refs: list[ArtifactRef] = []
@@ -130,6 +187,7 @@ class MediaProductionPipeline:
             scene_word_timings: list[tuple[WordTiming, ...]] = []
 
             for scene in plan.scenes:
+                _check_cancel(cancellation_token, f"tts_scene_{scene.scene_index}")
                 wav_path = safe_resolve_path(
                     resolved_work, f"tts/scene_{scene.scene_index:02d}.wav"
                 )
@@ -138,21 +196,29 @@ class MediaProductionPipeline:
                     voice_id=plan.voice_id,
                     output_path=wav_path,
                 )
+                _check_cancel(cancellation_token, f"tts_post_scene_{scene.scene_index}")
                 scene_wav_paths.append(tts_res.audio_path)
                 voice_durations.append(tts_res.duration_sec)
 
-                tts_ref = self._upload_content_addressed(
+                tts_ref = self._upload_content_addressed_verified(
                     workspace_id=ws_id,
                     local_path=tts_res.audio_path,
                     artifact_type="voice_tts",
                     extension="wav",
                     content_type="audio/wav",
+                    expected_dto_sha256=tts_res.sha256_hash,
                 )
                 uploaded_refs.append(tts_ref)
                 manifest_inputs.append(
                     AssetInputRecord(
                         role="voice_tts",
-                        artifact_id=uuid.uuid4(),
+                        artifact_id=derive_deterministic_artifact_id(
+                            workspace_id=ws_id,
+                            production_run_id=production_run_id,
+                            role="voice_tts",
+                            slot=f"scene_{scene.scene_index:02d}",
+                            sha256_hash=tts_ref.sha256_hash,
+                        ),
                         object_key=tts_ref.object_key,
                         sha256_hash=tts_ref.sha256_hash,
                         source_provider=tts_res.source_provider,
@@ -162,6 +228,7 @@ class MediaProductionPipeline:
                     )
                 )
 
+                _check_cancel(cancellation_token, f"align_scene_{scene.scene_index}")
                 align_path = safe_resolve_path(
                     resolved_work, f"align/scene_{scene.scene_index:02d}.json"
                 )
@@ -170,20 +237,28 @@ class MediaProductionPipeline:
                     transcript_text=scene.narration_text,
                     output_json_path=align_path,
                 )
+                _check_cancel(cancellation_token, f"align_post_scene_{scene.scene_index}")
                 scene_word_timings.append(align_res.words)
 
-                align_ref = self._upload_content_addressed(
+                align_ref = self._upload_content_addressed_verified(
                     workspace_id=ws_id,
                     local_path=align_res.transcript_path,
                     artifact_type="word_alignment",
                     extension="json",
                     content_type="application/json",
+                    expected_dto_sha256=align_res.sha256_hash,
                 )
                 uploaded_refs.append(align_ref)
                 manifest_inputs.append(
                     AssetInputRecord(
                         role="word_alignment",
-                        artifact_id=uuid.uuid4(),
+                        artifact_id=derive_deterministic_artifact_id(
+                            workspace_id=ws_id,
+                            production_run_id=production_run_id,
+                            role="word_alignment",
+                            slot=f"scene_{scene.scene_index:02d}",
+                            sha256_hash=align_ref.sha256_hash,
+                        ),
                         object_key=align_ref.object_key,
                         sha256_hash=align_ref.sha256_hash,
                         source_provider=align_res.source_provider,
@@ -193,18 +268,54 @@ class MediaProductionPipeline:
                     )
                 )
 
-            # 3. Compute exact drift-free timings & assemble padded master voice WAV
-            slot_durations, clip_durations, eff_transitions, xfade_offsets = (
-                resolve_scene_timings(plan, voice_durations)
+            # 3. Revalidate actual post-TTS timings against duration policy BEFORE visuals/BGM/mix
+            _check_cancel(cancellation_token, "resolve_timings")
+            slot_durations, clip_durations, eff_transitions, xfade_offsets = resolve_scene_timings(
+                plan,
+                voice_durations,
+                duration_policy=self._duration_policy,
+                destination=destination,
             )
+
+            # Assemble padded voice master, independently verify bytes, and upload to storage
             voice_master_path = safe_resolve_path(resolved_work, "audio/voice_master.wav")
             _, total_audio_dur = build_padded_voice_track(
                 scene_wav_paths=scene_wav_paths,
                 slot_durations_sec=slot_durations,
                 output_path=voice_master_path,
             )
+            voice_master_ref = self._upload_content_addressed_verified(
+                workspace_id=ws_id,
+                local_path=voice_master_path,
+                artifact_type="voice_master",
+                extension="wav",
+                content_type="audio/wav",
+            )
+            uploaded_refs.append(voice_master_ref)
+            voice_master_artifact_id = derive_deterministic_artifact_id(
+                workspace_id=ws_id,
+                production_run_id=production_run_id,
+                role="voice_master",
+                slot="master",
+                sha256_hash=voice_master_ref.sha256_hash,
+            )
+            manifest_inputs.append(
+                AssetInputRecord(
+                    role="voice_master",
+                    artifact_id=voice_master_artifact_id,
+                    object_key=voice_master_ref.object_key,
+                    sha256_hash=voice_master_ref.sha256_hash,
+                    source_provider="media_platform_audio_builder",
+                    model_id="padded-voice-master-v1",
+                    model_version="1.0",
+                    params_hash=hashlib.sha256(
+                        json.dumps(slot_durations, separators=(",", ":")).encode("utf-8")
+                    ).hexdigest(),
+                )
+            )
 
-            # Shift per-scene word timestamps onto the global timeline & compile .ass subtitles
+            # Shift per-scene word timestamps onto global timeline & compile .ass subtitles
+            _check_cancel(cancellation_token, "subtitles")
             global_words: list[WordTiming] = []
             scene_offset_sec = 0.0
             for slot_dur, words in zip(slot_durations, scene_word_timings, strict=True):
@@ -232,7 +343,7 @@ class MediaProductionPipeline:
                 play_res_x=plan.width,
                 play_res_y=plan.height,
             )
-            ass_ref = self._upload_content_addressed(
+            ass_ref = self._upload_content_addressed_verified(
                 workspace_id=ws_id,
                 local_path=ass_path,
                 artifact_type="subtitles_ass",
@@ -243,7 +354,13 @@ class MediaProductionPipeline:
             manifest_inputs.append(
                 AssetInputRecord(
                     role="subtitles_ass",
-                    artifact_id=uuid.uuid4(),
+                    artifact_id=derive_deterministic_artifact_id(
+                        workspace_id=ws_id,
+                        production_run_id=production_run_id,
+                        role="subtitles_ass",
+                        slot="master",
+                        sha256_hash=ass_ref.sha256_hash,
+                    ),
                     object_key=ass_ref.object_key,
                     sha256_hash=ass_ref.sha256_hash,
                     source_provider="media_platform_ass_compiler",
@@ -257,7 +374,9 @@ class MediaProductionPipeline:
 
             # 4. Generate scene visuals
             scene_image_paths: list[Path] = []
+            visual_shas: list[str] = []
             for scene in plan.scenes:
+                _check_cancel(cancellation_token, f"visual_scene_{scene.scene_index}")
                 img_path = safe_resolve_path(
                     resolved_work, f"visuals/scene_{scene.scene_index:02d}.png"
                 )
@@ -268,20 +387,29 @@ class MediaProductionPipeline:
                     height=plan.height,
                     output_path=img_path,
                 )
+                _check_cancel(cancellation_token, f"visual_post_scene_{scene.scene_index}")
                 scene_image_paths.append(vis_res.image_path)
 
-                vis_ref = self._upload_content_addressed(
+                vis_ref = self._upload_content_addressed_verified(
                     workspace_id=ws_id,
                     local_path=vis_res.image_path,
                     artifact_type="scene_visual",
                     extension="png",
                     content_type="image/png",
+                    expected_dto_sha256=vis_res.sha256_hash,
                 )
                 uploaded_refs.append(vis_ref)
+                visual_shas.append(vis_ref.sha256_hash)
                 manifest_inputs.append(
                     AssetInputRecord(
                         role="scene_visual",
-                        artifact_id=uuid.uuid4(),
+                        artifact_id=derive_deterministic_artifact_id(
+                            workspace_id=ws_id,
+                            production_run_id=production_run_id,
+                            role="scene_visual",
+                            slot=f"scene_{scene.scene_index:02d}",
+                            sha256_hash=vis_ref.sha256_hash,
+                        ),
                         object_key=vis_ref.object_key,
                         sha256_hash=vis_ref.sha256_hash,
                         source_provider=vis_res.source_provider,
@@ -292,24 +420,32 @@ class MediaProductionPipeline:
                 )
 
             # 5. Generate BGM & execute two-pass -14 LUFS sidechain audio mix
+            _check_cancel(cancellation_token, "bgm")
             bgm_path = safe_resolve_path(resolved_work, "audio/bgm_raw.wav")
             bgm_res = self._bgm.generate_bgm(
                 mood=plan.bgm_mood,
                 duration_sec=total_audio_dur + 1.0,
                 output_path=bgm_path,
             )
-            bgm_ref = self._upload_content_addressed(
+            bgm_ref = self._upload_content_addressed_verified(
                 workspace_id=ws_id,
                 local_path=bgm_res.audio_path,
                 artifact_type="bgm",
                 extension="wav",
                 content_type="audio/wav",
+                expected_dto_sha256=bgm_res.sha256_hash,
             )
             uploaded_refs.append(bgm_ref)
             manifest_inputs.append(
                 AssetInputRecord(
                     role="bgm",
-                    artifact_id=uuid.uuid4(),
+                    artifact_id=derive_deterministic_artifact_id(
+                        workspace_id=ws_id,
+                        production_run_id=production_run_id,
+                        role="bgm",
+                        slot="master",
+                        sha256_hash=bgm_ref.sha256_hash,
+                    ),
                     object_key=bgm_ref.object_key,
                     sha256_hash=bgm_ref.sha256_hash,
                     source_provider=bgm_res.source_provider,
@@ -319,16 +455,53 @@ class MediaProductionPipeline:
                 )
             )
 
+            _check_cancel(cancellation_token, "audio_mix")
             mixed_audio_path = safe_resolve_path(resolved_work, "audio/mixed_master.wav")
-            self._audio_mixer.mix_two_pass_lufs(
+            audio_mix_res = self._audio_mixer.mix_two_pass_lufs(
                 voice_wav=voice_master_path,
                 bgm_wav=bgm_res.audio_path,
                 duration_sec=total_audio_dur,
                 target_lufs=plan.target_lufs,
                 output_wav=mixed_audio_path,
+                cancellation_token=cancellation_token,
+            )
+            mixed_audio_ref = self._upload_content_addressed_verified(
+                workspace_id=ws_id,
+                local_path=audio_mix_res.mixed_audio_path,
+                artifact_type="mixed_audio",
+                extension="wav",
+                content_type="audio/wav",
+                expected_dto_sha256=audio_mix_res.sha256_hash,
+            )
+            uploaded_refs.append(mixed_audio_ref)
+            mixed_audio_provenance_sha = hashlib.sha256(
+                (
+                    f"{voice_master_ref.sha256_hash}:{bgm_ref.sha256_hash}:"
+                    f"{audio_mix_res.filtergraph_sha256}"
+                ).encode()
+            ).hexdigest()
+            mixed_audio_artifact_id = derive_deterministic_artifact_id(
+                workspace_id=ws_id,
+                production_run_id=production_run_id,
+                role="mixed_audio",
+                slot="master",
+                sha256_hash=mixed_audio_provenance_sha,
+            )
+            manifest_inputs.append(
+                AssetInputRecord(
+                    role="mixed_audio",
+                    artifact_id=mixed_audio_artifact_id,
+                    object_key=mixed_audio_ref.object_key,
+                    sha256_hash=mixed_audio_ref.sha256_hash,
+                    source_provider="media_platform_ffmpeg_audio_mixer",
+                    model_id="ffmpeg-sidechain-loudnorm-v1",
+                    model_version="1.0",
+                    params_hash=audio_mix_res.filtergraph_sha256,
+                )
             )
 
             # 6. Render final 9:16 MP4 (h264_qsv primary -> libx264 fallback)
+            _check_cancel(cancellation_token, "render")
             final_mp4_path = safe_resolve_path(resolved_work, "output/final_short.mp4")
             render_res = self._renderer.render(
                 plan=plan,
@@ -336,14 +509,16 @@ class MediaProductionPipeline:
                 clip_durations=clip_durations,
                 transition_durations=eff_transitions,
                 xfade_offsets=xfade_offsets,
-                mixed_audio_path=mixed_audio_path,
+                mixed_audio_path=audio_mix_res.mixed_audio_path,
                 ass_subtitle_path=ass_path,
                 work_dir=resolved_work,
                 output_mp4_path=final_mp4_path,
                 prefer_qsv=prefer_qsv,
+                cancellation_token=cancellation_token,
             )
 
             # 7. Run automated Technical QA Gate (fail-closed)
+            _check_cancel(cancellation_token, "qa_gate")
             qa_report = self._qa_gate.inspect(
                 video_path=render_res.video_path,
                 expected_width=plan.width,
@@ -351,6 +526,7 @@ class MediaProductionPipeline:
                 expected_fps=plan.fps,
                 target_lufs=plan.target_lufs,
                 strict=True,
+                cancellation_token=cancellation_token,
             )
             qa_report_path = safe_resolve_path(resolved_work, "output/qa_report.json")
             qa_report_path.write_text(
@@ -362,7 +538,7 @@ class MediaProductionPipeline:
                 ),
                 encoding="utf-8",
             )
-            qa_report_ref = self._upload_content_addressed(
+            qa_report_ref = self._upload_content_addressed_verified(
                 workspace_id=ws_id,
                 local_path=qa_report_path,
                 artifact_type="qa_report",
@@ -370,21 +546,59 @@ class MediaProductionPipeline:
                 content_type="application/json",
             )
 
-            # 8. Upload final MP4 and emit verified AssetManifestV1
-            final_video_ref = self._upload_content_addressed(
+            # 8. Upload final MP4 and emit deterministic AssetManifestV2
+            _check_cancel(cancellation_token, "upload_final_video")
+            final_video_ref = self._upload_content_addressed_verified(
                 workspace_id=ws_id,
                 local_path=render_res.video_path,
                 artifact_type="final_video",
                 extension="mp4",
                 content_type="video/mp4",
+                expected_dto_sha256=render_res.sha256_hash,
             )
-            final_video_artifact_id = uuid.uuid4()
-            manifest = AssetManifestV1(
+            render_provenance_sha = hashlib.sha256(
+                (
+                    f"{plan.production_package_sha256}:{voice_master_ref.sha256_hash}:"
+                    f"{bgm_ref.sha256_hash}:{ass_ref.sha256_hash}:"
+                    f"{','.join(visual_shas)}:{render_res.filtergraph_sha256}:"
+                    f"{render_res.video_encoder}"
+                ).encode()
+            ).hexdigest()
+            final_video_artifact_id = derive_deterministic_artifact_id(
+                workspace_id=ws_id,
+                production_run_id=production_run_id,
+                role="final_video",
+                slot="final",
+                sha256_hash=render_provenance_sha,
+            )
+
+            audio_provenance = AudioMixProvenance(
+                voice_master_artifact_id=voice_master_artifact_id,
+                voice_master_object_key=voice_master_ref.object_key,
+                voice_master_sha256=voice_master_ref.sha256_hash,
+                mixed_audio_artifact_id=mixed_audio_artifact_id,
+                mixed_audio_object_key=mixed_audio_ref.object_key,
+                mixed_audio_storage_uri=mixed_audio_ref.storage_uri,
+                mixed_audio_sha256=mixed_audio_ref.sha256_hash,
+                filtergraph_sha256=audio_mix_res.filtergraph_sha256,
+                target_lufs=audio_mix_res.target_lufs,
+                bgm_volume=audio_mix_res.bgm_volume,
+                sample_rate_hz=audio_mix_res.sample_rate_hz,
+                duration_sec=audio_mix_res.duration_sec,
+                pass1_input_i=audio_mix_res.pass1_stats.input_i,
+                pass1_input_tp=audio_mix_res.pass1_stats.input_tp,
+                pass1_input_lra=audio_mix_res.pass1_stats.input_lra,
+                pass1_input_thresh=audio_mix_res.pass1_stats.input_thresh,
+                pass1_target_offset=audio_mix_res.pass1_stats.target_offset,
+            )
+
+            manifest = AssetManifestV2(
                 workspace_id=ws_id,
                 production_run_id=production_run_id,
                 platform_git_sha=self._platform_git_sha,
                 production_package_sha256=plan.production_package_sha256,
                 inputs=tuple(manifest_inputs),
+                audio_mix=audio_provenance,
                 render_spec=RenderSpec(
                     ffmpeg_version=render_res.ffmpeg_version,
                     video_encoder=render_res.video_encoder,
@@ -398,7 +612,7 @@ class MediaProductionPipeline:
                 final_video_sha256=final_video_ref.sha256_hash,
                 qa_report_sha256=qa_report_ref.sha256_hash,
             )
-            manifest_path = safe_resolve_path(resolved_work, "output/asset_manifest_v1.json")
+            manifest_path = safe_resolve_path(resolved_work, "output/asset_manifest_v2.json")
             manifest_path.write_text(
                 json.dumps(
                     manifest.model_dump(mode="json"),
@@ -408,7 +622,7 @@ class MediaProductionPipeline:
                 ),
                 encoding="utf-8",
             )
-            manifest_ref = self._upload_content_addressed(
+            manifest_ref = self._upload_content_addressed_verified(
                 workspace_id=ws_id,
                 local_path=manifest_path,
                 artifact_type="asset_manifest",
@@ -419,8 +633,10 @@ class MediaProductionPipeline:
 
             logger.info(
                 "production_pipeline_completed",
+                manifest_schema_version=manifest.manifest_schema_version,
                 video_encoder=render_res.video_encoder,
                 final_video_sha256=final_video_ref.sha256_hash,
+                mixed_audio_sha256=mixed_audio_ref.sha256_hash,
                 manifest_sha256=manifest_sha,
                 av_sync_delta_ms=qa_report.av_sync_delta_ms,
                 integrated_lufs=qa_report.integrated_lufs,
@@ -433,6 +649,8 @@ class MediaProductionPipeline:
                 final_video_ref=final_video_ref,
                 manifest_ref=manifest_ref,
                 qa_report_ref=qa_report_ref,
+                voice_master_ref=voice_master_ref,
+                mixed_audio_ref=mixed_audio_ref,
                 manifest=manifest,
                 manifest_sha256=manifest_sha,
                 qa_report=qa_report,

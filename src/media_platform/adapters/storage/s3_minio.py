@@ -354,6 +354,31 @@ class S3MinioStorageAdapter:
             raise
         return True
 
+    def list_object_keys(self, prefix: str = "") -> list[str]:
+        clean_prefix = prefix.lstrip("/")
+        if ".." in clean_prefix.split("/") or "\\" in clean_prefix:
+            msg = f"Unsafe prefix rejected in list_object_keys: '{prefix}'"
+            raise SecurityViolationError(msg)
+
+        keys: list[str] = []
+        continuation_token: str | None = None
+        while True:
+            kwargs: dict[str, Any] = {"Bucket": self._bucket, "Prefix": clean_prefix}
+            if continuation_token is not None:
+                kwargs["ContinuationToken"] = continuation_token
+            resp = self._client.list_objects_v2(**kwargs)
+            for item in resp.get("Contents", []):
+                key = str(item.get("Key", "")).strip()
+                if key:
+                    keys.append(key)
+            if not resp.get("IsTruncated"):
+                break
+            next_token = resp.get("NextContinuationToken")
+            if not next_token:
+                break
+            continuation_token = str(next_token)
+        return sorted(keys)
+
     def delete_object(self, object_key: str) -> None:
         key = validate_object_key(object_key)
         self._client.delete_object(Bucket=self._bucket, Key=key)
