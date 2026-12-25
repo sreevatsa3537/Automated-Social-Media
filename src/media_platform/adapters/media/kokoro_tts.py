@@ -1,0 +1,225 @@
+"""Local Kokoro-82M ONNX TTS adapter obeying TTSProviderPort with lazy optional dependency load."""
+
+from __future__ import annotations
+
+import array
+import hashlib
+import importlib
+import json
+import subprocess
+import uuid
+import wave
+from collections.abc import Callable, Sequence
+from pathlib import Path
+from typing import Any
+
+from media_platform.core.errors import ValidationGateError
+from media_platform.core.logging import get_logger
+from media_platform.ports.media import SpeechSynthesisResult
+
+logger = get_logger(__name__)
+
+_TARGET_SAMPLE_RATE_HZ = 48_000
+_CHUNK_SIZE = 1024 * 1024
+
+KokoroFactory = Callable[[str, str], Any]
+
+
+def _sha256_file(path: Path) -> str:
+    digest = hashlib.sha256()
+    with path.open("rb") as fh:
+        while chunk := fh.read(_CHUNK_SIZE):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def _canonical_params_hash(payload: dict[str, Any]) -> str:
+    raw = json.dumps(payload, sort_keys=True, separators=(",", ":"), ensure_ascii=True).encode(
+        "utf-8"
+    )
+    return hashlib.sha256(raw).hexdigest()
+
+
+def _float_samples_to_pcm16_wav(samples: Sequence[float], sample_rate_hz: int, path: Path) -> None:
+    pcm = array.array("h")
+    for sample in samples:
+        clamped = max(-1.0, min(1.0, float(sample)))
+        pcm.append(round(clamped * 32767.0))
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with wave.open(str(path), "wb") as wf:
+        wf.setnchannels(1)
+        wf.setsampwidth(2)
+        wf.setframerate(sample_rate_hz)
+        wf.writeframes(pcm.tobytes())
+
+
+def _read_wav_info(path: Path) -> tuple[float, int]:
+    with wave.open(str(path), "rb") as wf:
+        frames = wf.getnframes()
+        rate = wf.getframerate()
+    if frames <= 0 or rate <= 0:
+        msg = f"Kokoro produced empty or invalid WAV file: {path}"
+        raise ValidationGateError(msg)
+    return frames / float(rate), rate
+
+
+class KokoroOnnxTTSAdapter:
+    """Offline Kokoro-82M ONNX adapter outputting 48 kHz mono 16-bit PCM WAV stems."""
+
+    def __init__(
+        self,
+        *,
+        model_path: Path,
+        voices_path: Path,
+        lang: str = "en-us",
+        speed: float = 1.0,
+        ffmpeg_bin: str = "ffmpeg",
+        timeout_sec: int = 120,
+        kokoro_factory: KokoroFactory | None = None,
+    ) -> None:
+        if speed <= 0.4 or speed > 2.0:
+            msg = f"Kokoro speed must be in (0.4, 2.0], got {speed}."
+            raise ValueError(msg)
+        self._model_path = model_path.resolve()
+        self._voices_path = voices_path.resolve()
+        self._lang = lang.strip() or "en-us"
+        self._speed = speed
+        self._ffmpeg_bin = ffmpeg_bin
+        self._timeout_sec = timeout_sec
+        self._kokoro_factory = kokoro_factory
+        self._instance: Any | None = None
+
+    def _get_kokoro(self) -> Any:
+        if self._instance is not None:
+            return self._instance
+        if not self._model_path.is_file():
+            msg = f"Kokoro ONNX model not found: {self._model_path}"
+            raise ValidationGateError(msg)
+        if not self._voices_path.is_file():
+            msg = f"Kokoro voices bundle not found: {self._voices_path}"
+            raise ValidationGateError(msg)
+
+        if self._kokoro_factory is not None:
+            self._instance = self._kokoro_factory(str(self._model_path), str(self._voices_path))
+            return self._instance
+
+        try:
+            mod = importlib.import_module("kokoro_onnx")
+        except ImportError as exc:
+            msg = (
+                "Optional dependency 'kokoro-onnx' is not installed. "
+                "Install it in your worker environment to enable KokoroOnnxTTSAdapter."
+            )
+            raise ValidationGateError(msg) from exc
+
+        kokoro_cls = getattr(mod, "Kokoro", None)
+        if kokoro_cls is None:
+            msg = "Installed 'kokoro_onnx' package does not expose a Kokoro class."
+            raise ValidationGateError(msg)
+        self._instance = kokoro_cls(str(self._model_path), str(self._voices_path))
+        return self._instance
+
+    def _normalize_voice_id(self, voice_id: str) -> str:
+        cleaned = voice_id.strip()
+        if cleaned.startswith("kokoro_"):
+            return cleaned.removeprefix("kokoro_")
+        return cleaned
+
+    def synthesize(
+        self,
+        *,
+        text: str,
+        voice_id: str,
+        output_path: Path,
+    ) -> SpeechSynthesisResult:
+        """Synthesize narration via Kokoro ONNX and normalize output to 48 kHz mono PCM WAV."""
+        cleaned = text.strip()
+        if not cleaned:
+            msg = "Cannot synthesize empty narration text with KokoroOnnxTTSAdapter."
+            raise ValidationGateError(msg)
+
+        kokoro = self._get_kokoro()
+        kokoro_voice = self._normalize_voice_id(voice_id)
+        samples_raw, sr_raw = kokoro.create(
+            cleaned,
+            voice=kokoro_voice,
+            speed=self._speed,
+            lang=self._lang,
+        )
+        src_rate = int(sr_raw)
+        samples_list: list[float] = (
+            list(samples_raw.tolist()) if hasattr(samples_raw, "tolist") else list(samples_raw)
+        )
+        if not samples_list or src_rate < 8000:
+            msg = "Kokoro synthesis returned empty audio or invalid sample rate."
+            raise ValidationGateError(msg)
+
+        output_path.parent.mkdir(parents=True, exist_ok=True)
+        suffix = uuid.uuid4().hex[:10]
+        raw_wav = output_path.with_name(f".{output_path.name}.{suffix}.raw.wav")
+        norm_wav = output_path.with_name(f".{output_path.name}.{suffix}.48k.wav")
+        try:
+            _float_samples_to_pcm16_wav(samples_list, src_rate, raw_wav)
+            if src_rate == _TARGET_SAMPLE_RATE_HZ:
+                raw_wav.replace(output_path)
+            else:
+                cmd = [
+                    self._ffmpeg_bin,
+                    "-hide_banner",
+                    "-y",
+                    "-i",
+                    str(raw_wav),
+                    "-ar",
+                    str(_TARGET_SAMPLE_RATE_HZ),
+                    "-ac",
+                    "1",
+                    "-c:a",
+                    "pcm_s16le",
+                    str(norm_wav),
+                ]
+                res = subprocess.run(
+                    cmd,
+                    capture_output=True,
+                    text=True,
+                    timeout=self._timeout_sec,
+                    shell=False,
+                    check=False,
+                )
+                if res.returncode != 0 or not norm_wav.is_file():
+                    msg = (
+                        f"FFmpeg 48kHz resample failed for Kokoro WAV (exit={res.returncode}): "
+                        f"{res.stderr[-600:]}"
+                    )
+                    raise ValidationGateError(msg)
+                norm_wav.replace(output_path)
+        finally:
+            raw_wav.unlink(missing_ok=True)
+            norm_wav.unlink(missing_ok=True)
+
+        duration_sec, sample_rate_hz = _read_wav_info(output_path)
+        sha256_hash = _sha256_file(output_path)
+        params_hash = _canonical_params_hash(
+            {
+                "adapter": "kokoro_onnx_v1",
+                "model_name": self._model_path.name,
+                "voice_id": kokoro_voice,
+                "lang": self._lang,
+                "speed": self._speed,
+                "text_sha256": hashlib.sha256(cleaned.encode("utf-8")).hexdigest(),
+            }
+        )
+        logger.info(
+            "kokoro_tts_synthesized",
+            voice_id=kokoro_voice,
+            duration_sec=round(duration_sec, 3),
+        )
+        return SpeechSynthesisResult(
+            audio_path=output_path,
+            duration_sec=duration_sec,
+            sample_rate_hz=sample_rate_hz,
+            sha256_hash=sha256_hash,
+            source_provider="local_kokoro_onnx",
+            model_id=self._model_path.stem[:128],
+            model_version="1.0",
+            params_hash=params_hash,
+        )

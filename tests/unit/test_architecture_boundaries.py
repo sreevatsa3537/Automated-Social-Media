@@ -24,7 +24,8 @@ FORBIDDEN_IMPORTS: dict[str, set[str]] = {
     "adapters": {"control", "db", "engines", "production", "runtime", "web", "worker"},
     "control": {"adapters", "engines", "production", "runtime", "web", "worker"},
     "engines": {"adapters", "production", "runtime", "web", "worker"},
-    "production": {"adapters", "engines", "runtime", "web"},
+    "production": {"adapters", "engines", "runtime", "web", "worker"},
+    "worker": {"web"},
 }
 
 
