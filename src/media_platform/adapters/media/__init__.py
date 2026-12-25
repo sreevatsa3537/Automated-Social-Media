@@ -1,15 +1,15 @@
-"""Concrete media adapter implementations (deterministic local dev/test adapters & future AI)."""
+"""Deterministic, zero-cost local media adapters obeying `ports/media.py`."""
 
-from media_platform.adapters.media.deterministic import (
-    DeterministicAlignmentAdapter,
-    DeterministicBGMAdapter,
-    DeterministicTTSAdapter,
-    DeterministicVisualAdapter,
+from media_platform.adapters.media.synthetic import (
+    ProportionalAlignmentAdapter,
+    SyntheticBGMAdapter,
+    SyntheticTTSAdapter,
+    SyntheticVisualAdapter,
 )
 
 __all__ = [
-    "DeterministicAlignmentAdapter",
-    "DeterministicBGMAdapter",
-    "DeterministicTTSAdapter",
-    "DeterministicVisualAdapter",
+    "ProportionalAlignmentAdapter",
+    "SyntheticBGMAdapter",
+    "SyntheticTTSAdapter",
+    "SyntheticVisualAdapter",
 ]
