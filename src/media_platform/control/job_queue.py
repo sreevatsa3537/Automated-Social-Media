@@ -21,7 +21,7 @@ from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.orm import Session, sessionmaker
 
 from media_platform.core.errors import SecurityViolationError, ValidationGateError
-from media_platform.core.logging import bind_log_context, get_logger
+from media_platform.core.logging import bind_log_context, get_logger, redact_text
 from media_platform.db.models.core import Job, JobStatus, Worker, WorkerStatus
 from media_platform.db.session import session_scope
 from media_platform.ports.queue import HeartbeatResult, LeasedJob, TaskQueuePort
@@ -573,7 +573,8 @@ class PostgresJobQueue:
             worker_id=worker_id,
             fencing_token=fencing_token,
         )
-        job.last_error = error_message[:4000]
+        sanitized_error = redact_text(error_message)
+        job.last_error = sanitized_error[:4000]
         job.leased_by_worker_id = None
         job.lease_expires_at = None
 
@@ -610,7 +611,7 @@ class PostgresJobQueue:
                 retryable=retryable,
                 attempt_count=job.attempt_count,
                 backoff_seconds=round(delay_sec, 2),
-                error=error_message[:500],
+                error=sanitized_error[:500],
             )
         return next_status
 
@@ -661,8 +662,9 @@ class PostgresJobQueue:
             return False
 
         db_now = _get_db_clock(session)
+        sanitized_reason = redact_text(reason)
         job.cancelled_at = db_now
-        job.last_error = reason[:4000]
+        job.last_error = sanitized_reason[:4000]
         if job.status == JobStatus.PENDING.value:
             job.status = JobStatus.CANCELLED.value
             job.completed_at = db_now
@@ -673,7 +675,7 @@ class PostgresJobQueue:
             production_run_id=job.production_run_id,
             job_id=job.id,
         ):
-            logger.info("job_cancelled", status=job.status, reason=reason[:300])
+            logger.info("job_cancelled", status=job.status, reason=sanitized_reason[:300])
         return True
 
     def cancel_job(

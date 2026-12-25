@@ -1,10 +1,29 @@
-"""Control Plane worker registration, salted-scrypt token auth, lifecycle, and stale reaping.
+"""Control Plane worker registration, serialized token auth, quarantine recovery, and reaping.
 
-Lock ordering discipline (aligned with `PostgresJobQueue`):
-- All single-worker mutations acquire `SELECT ... FROM workers WHERE id = :id FOR UPDATE`.
-- Stale worker reaping uses `FOR UPDATE SKIP LOCKED` and PostgreSQL `clock_timestamp()`.
-- Plaintext worker bearer tokens are returned once on registration/rotation wrapped in `SecretStr`
-  and never persisted or logged.
+Explicit PostgreSQL lock protocol (aligned with `PostgresJobQueue` `Worker -> Job` order):
+- `authenticate_worker_in_session(..., for_update=False)` acquires `SELECT ... FROM workers
+  FOR SHARE`, serializing credential checks against concurrent token rotation or quarantine
+  (`FOR UPDATE`) without blocking concurrent read-only authentications.
+- Pass `for_update=True` when the caller will mutate the `Worker` row in the same Unit-of-Work
+  transaction (e.g., authenticating immediately before `claim_next_job_in_session`) to prevent
+  `FOR SHARE -> FOR UPDATE` lock-upgrade deadlocks.
+- `WorkerSnapshot` is a point-in-time read DTO, NEVER durable bearer authorization; protected
+  operations must authenticate inside the same Unit-of-Work `session`.
+- `reap_stale_workers_in_session` acquires `FOR UPDATE SKIP LOCKED` using `clock_timestamp()`,
+  skipping any worker currently holding a heartbeat/claim lock.
+
+Quarantine & revocation policy:
+- `set_worker_status` CANNOT transition a worker out of `QUARANTINED`.
+- Reactivating a quarantined worker requires `unquarantine_worker_with_token_rotation()`, which
+  atomically replaces `token_hash` with a fresh 256-bit bearer token and writes an `AuditEvent`.
+- `permanently_revoke_worker()` sets `status=QUARANTINED` and writes a non-scrypt sentinel hash
+  that can never authenticate or be unquarantined.
+
+Capability trust model (staged):
+- `worker.capabilities` holds Control-Plane verified scheduling capabilities (updated only via
+  registration or privileged `update_capabilities`).
+- Worker heartbeats can report `declared_capabilities` + `probe_version` into
+  `hardware_specs["capability_report"]` without self-escalating `worker.capabilities`.
 """
 
 from __future__ import annotations
@@ -15,7 +34,7 @@ import re
 import secrets
 import uuid
 from collections.abc import Collection, Sequence
-from datetime import datetime, timedelta
+from datetime import UTC, datetime, timedelta
 from typing import Any
 
 from pydantic import BaseModel, ConfigDict, SecretStr
@@ -31,6 +50,34 @@ logger = get_logger(__name__)
 
 MIN_WORKER_TOKEN_LENGTH = 32
 SUPPORTED_PROTOCOL_VERSIONS = frozenset({"1.0"})
+PERMANENTLY_REVOKED_TOKEN_HASH = "REVOKED_PERMANENTLY"  # noqa: S105
+
+ALLOWED_WORKER_STATUS_TRANSITIONS: dict[WorkerStatus, frozenset[WorkerStatus]] = {
+    WorkerStatus.ONLINE: frozenset(
+        {
+            WorkerStatus.DRAINING,
+            WorkerStatus.OFFLINE,
+            WorkerStatus.QUARANTINED,
+        }
+    ),
+    WorkerStatus.DRAINING: frozenset(
+        {
+            WorkerStatus.ONLINE,
+            WorkerStatus.OFFLINE,
+            WorkerStatus.QUARANTINED,
+        }
+    ),
+    WorkerStatus.OFFLINE: frozenset(
+        {
+            WorkerStatus.ONLINE,
+            WorkerStatus.DRAINING,
+            WorkerStatus.QUARANTINED,
+        }
+    ),
+    # Leaving QUARANTINED requires atomic credential rotation via
+    # `unquarantine_worker_with_token_rotation_in_session()`.
+    WorkerStatus.QUARANTINED: frozenset(),
+}
 
 _SCRYPT_SCHEME = "scrypt"
 _SCRYPT_N = 16384
@@ -73,6 +120,8 @@ def verify_worker_token(raw_token: str, stored_hash: str) -> bool:
     """Verify a presented worker token against a stored salted scrypt hash in constant time."""
     if not raw_token or raw_token != raw_token.strip() or not stored_hash:
         return False
+    if stored_hash == PERMANENTLY_REVOKED_TOKEN_HASH:
+        return False
     parts = stored_hash.split("$")
     if len(parts) != 6 or parts[0] != _SCRYPT_SCHEME:
         return False
@@ -93,6 +142,7 @@ def verify_worker_token(raw_token: str, stored_hash: str) -> bool:
         or r_val > 16
         or p_val < 1
         or p_val > 8
+        or (128 * n_val * r_val * p_val) > _SCRYPT_MAXMEM
         or len(salt) < _SCRYPT_SALT_BYTES
         or len(expected_dk) != _SCRYPT_DKLEN
     ):
@@ -134,7 +184,10 @@ def _get_db_clock(session: Session) -> datetime:
 
 
 class WorkerSnapshot(BaseModel):
-    """Immutable Control Plane view of a registered worker (excludes token hash)."""
+    """Immutable point-in-time view of a registered worker (excludes token hash).
+
+    Do NOT cache or treat `WorkerSnapshot` as durable bearer authorization across transactions.
+    """
 
     model_config = ConfigDict(frozen=True)
 
@@ -144,6 +197,8 @@ class WorkerSnapshot(BaseModel):
     app_version: str
     protocol_version: str
     capabilities: tuple[str, ...]
+    declared_capabilities: tuple[str, ...] = ()
+    capability_probe_version: str | None = None
     hardware_specs: dict[str, Any]
     status: WorkerStatus
     last_heartbeat_at: datetime
@@ -151,6 +206,18 @@ class WorkerSnapshot(BaseModel):
 
     @classmethod
     def from_orm_worker(cls, worker: Worker) -> WorkerSnapshot:
+        specs = dict(worker.hardware_specs)
+        cap_report = specs.get("capability_report")
+        declared: tuple[str, ...] = ()
+        probe_version: str | None = None
+        if isinstance(cap_report, dict):
+            raw_declared = cap_report.get("declared_capabilities", ())
+            if isinstance(raw_declared, list):
+                declared = tuple(sorted(set(str(item) for item in raw_declared)))
+            raw_ver = cap_report.get("probe_version")
+            if isinstance(raw_ver, str) and raw_ver.strip():
+                probe_version = raw_ver.strip()
+
         return cls(
             worker_id=worker.id,
             hostname=worker.hostname,
@@ -158,7 +225,9 @@ class WorkerSnapshot(BaseModel):
             app_version=worker.app_version,
             protocol_version=worker.protocol_version,
             capabilities=tuple(sorted(set(worker.capabilities))),
-            hardware_specs=dict(worker.hardware_specs),
+            declared_capabilities=declared,
+            capability_probe_version=probe_version,
+            hardware_specs=specs,
             status=WorkerStatus(worker.status),
             last_heartbeat_at=worker.last_heartbeat_at,
             created_at=worker.created_at,
@@ -175,7 +244,7 @@ class RegisteredWorker(BaseModel):
 
 
 class WorkerRegistryService:
-    """Control Plane service managing worker registration, token auth, status, and stale reaping."""
+    """Control Plane service managing worker registration, serialized auth, status, and reaping."""
 
     def __init__(self, session_factory: sessionmaker[Session]) -> None:
         self._session_factory = session_factory
@@ -207,6 +276,31 @@ class WorkerRegistryService:
             raise ValidationGateError(msg, context={"field": field_name})
         return cleaned
 
+    def _validate_reason(self, reason: str, *, min_len: int = 5) -> str:
+        cleaned = reason.strip()
+        if len(cleaned) < min_len:
+            msg = f"Privileged worker security action requires a reason (>= {min_len} chars)."
+            raise ValidationGateError(msg)
+        return cleaned[:1000]
+
+    def _lock_and_verify_credentials_in_session(
+        self,
+        session: Session,
+        *,
+        worker_id: uuid.UUID,
+        raw_token: str,
+        for_update: bool,
+    ) -> Worker:
+        stmt = select(Worker).where(Worker.id == worker_id)
+        stmt = stmt.with_for_update() if for_update else stmt.with_for_update(read=True)
+        worker = session.scalar(stmt)
+        if worker is None or not verify_worker_token(raw_token, worker.token_hash):
+            with bind_log_context(worker_id=worker_id):
+                logger.warning("worker_auth_failed")
+            msg = f"Worker authentication failed for worker {worker_id}."
+            raise SecurityViolationError(msg, context={"worker_id": str(worker_id)})
+        return worker
+
     def register_worker_in_session(
         self,
         session: Session,
@@ -230,11 +324,15 @@ class WorkerRegistryService:
             raise ValidationGateError(msg, context={"protocol_version": protocol_version})
 
         norm_caps = normalize_capabilities(capabilities)
+        db_now = _get_db_clock(session)
         specs = dict(hardware_specs) if hardware_specs is not None else {}
+        specs["verified_capabilities_meta"] = {
+            "verified_by": clean_actor,
+            "verified_at": db_now.astimezone(UTC).isoformat(),
+        }
 
         raw_token = generate_worker_token()
         token_digest = hash_worker_token(raw_token)
-        db_now = _get_db_clock(session)
 
         worker = Worker(
             id=uuid.uuid4(),
@@ -308,14 +406,20 @@ class WorkerRegistryService:
         worker_id: uuid.UUID,
         raw_token: str,
         allow_statuses: Collection[WorkerStatus] | None = None,
+        for_update: bool = False,
     ) -> WorkerSnapshot:
-        """Verify worker bearer token and status; fail closed on mismatch or QUARANTINED."""
-        worker = session.scalar(select(Worker).where(Worker.id == worker_id))
-        if worker is None or not verify_worker_token(raw_token, worker.token_hash):
-            with bind_log_context(worker_id=worker_id):
-                logger.warning("worker_auth_failed")
-            msg = f"Worker authentication failed for worker {worker_id}."
-            raise SecurityViolationError(msg, context={"worker_id": str(worker_id)})
+        """Lock Worker (FOR SHARE or FOR UPDATE) and verify token/status transactionally.
+
+        Serializes against concurrent `rotate_worker_token`, `set_worker_status`, and
+        `permanently_revoke_worker` (`FOR UPDATE`) so stale credentials cannot race past
+        in-flight revocation.
+        """
+        worker = self._lock_and_verify_credentials_in_session(
+            session,
+            worker_id=worker_id,
+            raw_token=raw_token,
+            for_update=for_update,
+        )
 
         status = WorkerStatus(worker.status)
         if status == WorkerStatus.QUARANTINED:
@@ -354,17 +458,24 @@ class WorkerRegistryService:
         *,
         worker_id: uuid.UUID,
         raw_token: str,
-        capabilities: Sequence[str] | None = None,
+        declared_capabilities: Sequence[str] | None = None,
+        probe_version: str | None = None,
         hardware_specs: dict[str, Any] | None = None,
         revive_offline: bool = False,
     ) -> WorkerSnapshot:
-        """Authenticate worker, update DB-clock `last_heartbeat_at`, and optionally sync capabilities."""
-        worker = session.scalar(select(Worker).where(Worker.id == worker_id).with_for_update())
-        if worker is None or not verify_worker_token(raw_token, worker.token_hash):
-            with bind_log_context(worker_id=worker_id):
-                logger.warning("worker_heartbeat_auth_failed")
-            msg = f"Worker authentication failed for worker {worker_id}."
-            raise SecurityViolationError(msg, context={"worker_id": str(worker_id)})
+        """Authenticate worker under FOR UPDATE, refresh DB-clock heartbeat, and record probes.
+
+        Security invariants:
+        - Quarantined workers can NEVER heartbeat or self-revive.
+        - Worker-reported `declared_capabilities` are recorded strictly as unverified metadata in
+          `hardware_specs["capability_report"]` and NEVER escalate `worker.capabilities`.
+        """
+        worker = self._lock_and_verify_credentials_in_session(
+            session,
+            worker_id=worker_id,
+            raw_token=raw_token,
+            for_update=True,
+        )
 
         status = WorkerStatus(worker.status)
         if status == WorkerStatus.QUARANTINED:
@@ -385,10 +496,22 @@ class WorkerRegistryService:
                 details={"previous_status": status.value, "new_status": WorkerStatus.ONLINE.value},
             )
 
-        if capabilities is not None:
-            worker.capabilities = normalize_capabilities(capabilities)
+        updated_specs = dict(worker.hardware_specs)
         if hardware_specs is not None:
-            worker.hardware_specs = dict(hardware_specs)
+            for key, value in hardware_specs.items():
+                if key != "verified_capabilities_meta":
+                    updated_specs[key] = value
+
+        if declared_capabilities is not None:
+            norm_declared = normalize_capabilities(declared_capabilities)
+            updated_specs["capability_report"] = {
+                "declared_capabilities": norm_declared,
+                "reported_at": db_now.astimezone(UTC).isoformat(),
+                "probe_version": probe_version.strip()[:64] if probe_version else None,
+            }
+
+        if hardware_specs is not None or declared_capabilities is not None:
+            worker.hardware_specs = updated_specs
 
         worker.last_heartbeat_at = db_now
         session.flush()
@@ -403,7 +526,8 @@ class WorkerRegistryService:
         *,
         worker_id: uuid.UUID,
         raw_token: str,
-        capabilities: Sequence[str] | None = None,
+        declared_capabilities: Sequence[str] | None = None,
+        probe_version: str | None = None,
         hardware_specs: dict[str, Any] | None = None,
         revive_offline: bool = False,
     ) -> WorkerSnapshot:
@@ -412,7 +536,8 @@ class WorkerRegistryService:
                 session,
                 worker_id=worker_id,
                 raw_token=raw_token,
-                capabilities=capabilities,
+                declared_capabilities=declared_capabilities,
+                probe_version=probe_version,
                 hardware_specs=hardware_specs,
                 revive_offline=revive_offline,
             )
@@ -426,7 +551,7 @@ class WorkerRegistryService:
         hardware_specs: dict[str, Any] | None = None,
         actor: str = "operator",
     ) -> WorkerSnapshot:
-        """Update registered capabilities (and optional hardware specs) for an existing worker."""
+        """Update Control-Plane verified scheduling capabilities for an existing worker."""
         clean_actor = self._validate_non_empty("actor", actor, 128)
         norm_caps = normalize_capabilities(capabilities)
 
@@ -435,10 +560,17 @@ class WorkerRegistryService:
             msg = f"Worker not found: {worker_id}"
             raise LookupError(msg)
 
+        db_now = _get_db_clock(session)
         previous_caps = list(worker.capabilities)
         worker.capabilities = norm_caps
+        specs = dict(worker.hardware_specs)
         if hardware_specs is not None:
-            worker.hardware_specs = dict(hardware_specs)
+            specs.update(hardware_specs)
+        specs["verified_capabilities_meta"] = {
+            "verified_by": clean_actor,
+            "verified_at": db_now.astimezone(UTC).isoformat(),
+        }
+        worker.hardware_specs = specs
         session.flush()
 
         self._record_audit(
@@ -480,14 +612,43 @@ class WorkerRegistryService:
         actor: str,
         reason: str = "",
     ) -> WorkerSnapshot:
-        """Transition a worker to ONLINE, DRAINING, OFFLINE, or QUARANTINED with audit logging."""
+        """Transition worker status under explicit policy (cannot reactivate QUARANTINED)."""
         clean_actor = self._validate_non_empty("actor", actor, 128)
         worker = session.scalar(select(Worker).where(Worker.id == worker_id).with_for_update())
         if worker is None:
             msg = f"Worker not found: {worker_id}"
             raise LookupError(msg)
 
-        previous_status = worker.status
+        current = WorkerStatus(worker.status)
+        if current == status:
+            return WorkerSnapshot.from_orm_worker(worker)
+
+        if current == WorkerStatus.QUARANTINED:
+            msg = (
+                f"Cannot reactivate QUARANTINED worker {worker_id} via set_worker_status; "
+                "use unquarantine_worker_with_token_rotation() so compromised credentials "
+                "are atomically rotated."
+            )
+            raise SecurityViolationError(
+                msg,
+                context={
+                    "worker_id": str(worker_id),
+                    "previous_status": current.value,
+                    "requested_status": status.value,
+                },
+            )
+
+        if status not in ALLOWED_WORKER_STATUS_TRANSITIONS[current]:
+            msg = f"Illegal worker status transition: '{current.value}' -> '{status.value}'."
+            raise ValidationGateError(
+                msg,
+                context={
+                    "worker_id": str(worker_id),
+                    "previous_status": current.value,
+                    "requested_status": status.value,
+                },
+            )
+
         worker.status = status.value
         session.flush()
 
@@ -497,7 +658,7 @@ class WorkerRegistryService:
             event_type=f"WORKER_STATUS_{status.value}",
             worker_id=worker.id,
             details={
-                "previous_status": previous_status,
+                "previous_status": current.value,
                 "new_status": status.value,
                 "reason": reason[:1000],
             },
@@ -508,7 +669,7 @@ class WorkerRegistryService:
             logger.info(
                 "worker_status_changed",
                 actor=clean_actor,
-                previous_status=previous_status,
+                previous_status=current.value,
                 new_status=status.value,
             )
         return WorkerSnapshot.from_orm_worker(worker)
@@ -530,6 +691,158 @@ class WorkerRegistryService:
                 reason=reason,
             )
 
+    def unquarantine_worker_with_token_rotation_in_session(
+        self,
+        session: Session,
+        *,
+        worker_id: uuid.UUID,
+        actor: str,
+        reason: str,
+        target_status: WorkerStatus = WorkerStatus.OFFLINE,
+    ) -> RegisteredWorker:
+        """Privileged atomic unquarantine + fresh 256-bit credential rotation.
+
+        Old credentials are invalidated in the exact same transaction that lifts quarantine,
+        ensuring a compromised bearer token can never regain access.
+        """
+        clean_actor = self._validate_non_empty("actor", actor, 128)
+        clean_reason = self._validate_reason(reason)
+        if target_status not in {WorkerStatus.OFFLINE, WorkerStatus.ONLINE}:
+            msg = (
+                "unquarantine_worker_with_token_rotation target_status must be OFFLINE or ONLINE, "
+                f"got '{target_status.value}'."
+            )
+            raise ValidationGateError(msg)
+
+        worker = session.scalar(select(Worker).where(Worker.id == worker_id).with_for_update())
+        if worker is None:
+            msg = f"Worker not found: {worker_id}"
+            raise LookupError(msg)
+
+        if worker.token_hash == PERMANENTLY_REVOKED_TOKEN_HASH:
+            msg = f"Worker {worker_id} is permanently revoked and cannot be unquarantined."
+            raise SecurityViolationError(msg, context={"worker_id": str(worker_id)})
+
+        if worker.status != WorkerStatus.QUARANTINED.value:
+            msg = (
+                f"Worker {worker_id} is in status '{worker.status}', not QUARANTINED; "
+                "use rotate_worker_token() for routine rotation."
+            )
+            raise ValidationGateError(
+                msg,
+                context={"worker_id": str(worker_id), "status": worker.status},
+            )
+
+        previous_status = worker.status
+        raw_token = generate_worker_token()
+        worker.token_hash = hash_worker_token(raw_token)
+        worker.status = target_status.value
+        if target_status == WorkerStatus.ONLINE:
+            worker.last_heartbeat_at = _get_db_clock(session)
+        session.flush()
+
+        self._record_audit(
+            session,
+            actor=clean_actor,
+            event_type="WORKER_UNQUARANTINED_TOKEN_ROTATED",
+            worker_id=worker.id,
+            details={
+                "previous_status": previous_status,
+                "new_status": target_status.value,
+                "token_rotated": True,
+                "reason": clean_reason,
+            },
+        )
+        session.flush()
+
+        with bind_log_context(worker_id=worker.id):
+            logger.info(
+                "worker_unquarantined_token_rotated",
+                actor=clean_actor,
+                previous_status=previous_status,
+                new_status=target_status.value,
+            )
+        return RegisteredWorker(
+            worker=WorkerSnapshot.from_orm_worker(worker),
+            bearer_token=SecretStr(raw_token),
+        )
+
+    def unquarantine_worker_with_token_rotation(
+        self,
+        *,
+        worker_id: uuid.UUID,
+        actor: str,
+        reason: str,
+        target_status: WorkerStatus = WorkerStatus.OFFLINE,
+    ) -> RegisteredWorker:
+        with session_scope(self._session_factory) as session:
+            return self.unquarantine_worker_with_token_rotation_in_session(
+                session,
+                worker_id=worker_id,
+                actor=actor,
+                reason=reason,
+                target_status=target_status,
+            )
+
+    def permanently_revoke_worker_in_session(
+        self,
+        session: Session,
+        *,
+        worker_id: uuid.UUID,
+        actor: str,
+        reason: str,
+    ) -> WorkerSnapshot:
+        """Irreversibly quarantine a worker and destroy its stored credential hash."""
+        clean_actor = self._validate_non_empty("actor", actor, 128)
+        clean_reason = self._validate_reason(reason)
+
+        worker = session.scalar(select(Worker).where(Worker.id == worker_id).with_for_update())
+        if worker is None:
+            msg = f"Worker not found: {worker_id}"
+            raise LookupError(msg)
+
+        previous_status = worker.status
+        worker.status = WorkerStatus.QUARANTINED.value
+        worker.token_hash = PERMANENTLY_REVOKED_TOKEN_HASH
+        session.flush()
+
+        self._record_audit(
+            session,
+            actor=clean_actor,
+            event_type="WORKER_PERMANENTLY_REVOKED",
+            worker_id=worker.id,
+            details={
+                "previous_status": previous_status,
+                "new_status": WorkerStatus.QUARANTINED.value,
+                "permanently_revoked": True,
+                "reason": clean_reason,
+            },
+        )
+        session.flush()
+
+        with bind_log_context(worker_id=worker.id):
+            logger.warning(
+                "worker_permanently_revoked",
+                actor=clean_actor,
+                previous_status=previous_status,
+            )
+        return WorkerSnapshot.from_orm_worker(worker)
+
+    def permanently_revoke_worker(
+        self,
+        *,
+        worker_id: uuid.UUID,
+        actor: str,
+        reason: str,
+    ) -> WorkerSnapshot:
+        with session_scope(self._session_factory) as session:
+            return self.permanently_revoke_worker_in_session(
+                session,
+                worker_id=worker_id,
+                actor=actor,
+                reason=reason,
+            )
+
     def rotate_worker_token_in_session(
         self,
         session: Session,
@@ -544,7 +857,10 @@ class WorkerRegistryService:
             msg = f"Worker not found: {worker_id}"
             raise LookupError(msg)
         if worker.status == WorkerStatus.QUARANTINED.value:
-            msg = f"Cannot rotate token for QUARANTINED worker {worker_id}."
+            msg = (
+                f"Cannot rotate token for QUARANTINED worker {worker_id}; "
+                "use unquarantine_worker_with_token_rotation() for explicit recovery."
+            )
             raise SecurityViolationError(msg, context={"worker_id": str(worker_id)})
 
         raw_token = generate_worker_token()

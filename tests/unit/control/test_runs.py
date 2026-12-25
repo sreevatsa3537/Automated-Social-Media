@@ -1,17 +1,21 @@
-"""Unit tests for ProductionRun state-machine transitions and structured budget telemetry."""
+"""Unit tests for ProductionRun state-machine transitions, receipt contract, and budget telemetry."""
 
 from __future__ import annotations
 
+import inspect
 import itertools
 import json
 import uuid
 from decimal import Decimal
 
 import pytest
+from pydantic import ValidationError
 
 from media_platform.control.budget import InMemoryBudgetPolicyEnforcer
 from media_platform.control.runs import (
     ALLOWED_RUN_TRANSITIONS,
+    ProductionRunLifecycleService,
+    PublicationReceipt,
     is_run_transition_allowed,
     validate_run_transition,
 )
@@ -81,6 +85,39 @@ def test_published_status_is_strictly_terminal() -> None:
     for target in ProductionRunStatus:
         with pytest.raises(ValidationGateError, match="Illegal ProductionRun transition"):
             validate_run_transition(ProductionRunStatus.PUBLISHED, target)
+
+
+def test_approval_bypass_parameter_is_removed_from_lifecycle_methods() -> None:
+    for method in (
+        ProductionRunLifecycleService.transition_run,
+        ProductionRunLifecycleService.transition_run_in_session,
+    ):
+        sig = inspect.signature(method)
+        assert "require_active_approval" not in sig.parameters
+
+
+def test_publication_receipt_validates_supported_platforms_and_required_fields() -> None:
+    receipt = PublicationReceipt(
+        platform="youtube",
+        remote_media_id="dQw4w9WgXcQ",
+        idempotency_key="pub-ep1-yt",
+        published_url="https://youtube.com/shorts/dQw4w9WgXcQ",
+    )
+    assert receipt.platform == "youtube"
+
+    with pytest.raises(ValidationError):
+        PublicationReceipt(
+            platform="tiktok",  # type: ignore[arg-type]
+            remote_media_id="abc",
+            idempotency_key="key-1",
+        )
+
+    with pytest.raises(ValidationError):
+        PublicationReceipt(
+            platform="instagram",
+            remote_media_id="",
+            idempotency_key="key-1",
+        )
 
 
 def test_budget_enforcer_emits_structured_json_logs_with_correlation_ids(

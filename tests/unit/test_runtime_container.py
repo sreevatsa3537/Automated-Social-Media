@@ -6,6 +6,7 @@ from pathlib import Path
 
 import pytest
 
+from media_platform.adapters.llm import DeterministicMockLLMProvider
 from media_platform.adapters.storage import LocalObjectStorageAdapter, S3MinioStorageAdapter
 from media_platform.control.approvals import ApprovalService
 from media_platform.core.config import PlatformSettings
@@ -14,6 +15,7 @@ from media_platform.db.session import dispose_all_engines
 from media_platform.runtime import PlatformContainer
 
 _STRONG_SIGNING_MATERIAL = "k9Xm2Qp7Rv4Wz8Nt1Yb5Hc3Df6Gj0Ls9Ae2Ui4Ox"
+_OLD_SIGNING_MATERIAL = "r3Tn8Lp1Vx6Zq4Mw9Kd2Bf7Hj5Cy0Gs8Eu3Qa6Nv"
 
 
 def test_platform_container_local_dev_wiring_and_fail_closed_approval_guard(
@@ -29,6 +31,13 @@ def test_platform_container_local_dev_wiring_and_fail_closed_approval_guard(
         database_url="postgresql+psycopg://devuser:devpass@127.0.0.1:5432/media_platform",  # type: ignore[arg-type]
     )
     try:
+        # Passing verification_keys without active signing key + reviewers fails closed
+        with pytest.raises(SecurityViolationError, match="verification_keys"):
+            PlatformContainer.from_settings(
+                settings,
+                verification_keys={"old": _OLD_SIGNING_MATERIAL},
+            )
+
         with PlatformContainer.from_settings(settings, include_mock_provider=True) as container:
             assert isinstance(container.storage, LocalObjectStorageAdapter)
             assert "mock" in container.llm_providers
@@ -46,7 +55,7 @@ def test_platform_container_local_dev_wiring_and_fail_closed_approval_guard(
         dispose_all_engines()
 
 
-def test_platform_container_production_wires_s3_approval_and_blocks_mock_provider(
+def test_platform_container_production_blocks_all_mock_injection_and_wires_approvals(
     tmp_path: Path,
 ) -> None:
     dispose_all_engines()
@@ -65,10 +74,29 @@ def test_platform_container_production_wires_s3_approval_and_blocks_mock_provide
         with pytest.raises(SecurityViolationError, match="Mock LLM provider is forbidden"):
             PlatformContainer.from_settings(settings, include_mock_provider=True)
 
-        container = PlatformContainer.from_settings(settings)
+        # PR #9 regression: extra_providers cannot bypass mock-provider restriction in production
+        with pytest.raises(SecurityViolationError, match="extra_providers"):
+            PlatformContainer.from_settings(
+                settings,
+                extra_providers={"mock": DeterministicMockLLMProvider()},
+            )
+
+        with pytest.raises(SecurityViolationError, match="extra_providers"):
+            PlatformContainer.from_settings(
+                settings,
+                extra_providers={"gemini": DeterministicMockLLMProvider(provider_name="gemini")},
+            )
+
+        container = PlatformContainer.from_settings(
+            settings,
+            signing_key_id="k2",
+            verification_keys={"k1": _OLD_SIGNING_MATERIAL},
+        )
         assert isinstance(container.storage, S3MinioStorageAdapter)
         assert container.llm_cache is None  # Disabled by default outside development
         assert "mock" not in container.llm_providers
-        assert isinstance(container.require_approval_service(), ApprovalService)
+        svc = container.require_approval_service()
+        assert isinstance(svc, ApprovalService)
+        assert container.run_lifecycle._approval_service is svc
     finally:
         dispose_all_engines()
