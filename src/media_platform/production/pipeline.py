@@ -478,7 +478,7 @@ class MediaProductionPipeline:
                 (
                     f"{voice_master_ref.sha256_hash}:{bgm_ref.sha256_hash}:"
                     f"{audio_mix_res.filtergraph_sha256}"
-                ).encode("utf-8")
+                ).encode()
             ).hexdigest()
             mixed_audio_artifact_id = derive_deterministic_artifact_id(
                 workspace_id=ws_id,
@@ -562,7 +562,7 @@ class MediaProductionPipeline:
                     f"{bgm_ref.sha256_hash}:{ass_ref.sha256_hash}:"
                     f"{','.join(visual_shas)}:{render_res.filtergraph_sha256}:"
                     f"{render_res.video_encoder}"
-                ).encode("utf-8")
+                ).encode()
             ).hexdigest()
             final_video_artifact_id = derive_deterministic_artifact_id(
                 workspace_id=ws_id,
