@@ -106,7 +106,19 @@ def _build_llm_providers(
         )
 
     if extra_providers is not None:
-        providers.update(extra_providers)
+        for name, provider in extra_providers.items():
+            is_mock = (
+                name.strip().lower() == "mock"
+                or isinstance(provider, DeterministicMockLLMProvider)
+                or provider.provider_name.strip().lower() == "mock"
+            )
+            if settings.app_env != "development" and is_mock:
+                msg = (
+                    f"Mock LLM provider injection via extra_providers['{name}'] is forbidden "
+                    f"in APP_ENV={settings.app_env}."
+                )
+                raise SecurityViolationError(msg)
+            providers[name] = provider
 
     return providers
 
@@ -129,6 +141,7 @@ class PlatformContainer:
     llm_service: StructuredLLMService
     story_bible_repo: PostgresStoryBibleRepository
     fiction_engine: FictionEngine
+    owns_session_factory: bool = True
 
     @classmethod
     def from_settings(
@@ -153,6 +166,7 @@ class PlatformContainer:
         if configure_structlog:
             configure_logging(log_level=cfg.log_level, log_format=cfg.log_format)
 
+        owns_sf = session_factory is None
         sf = session_factory if session_factory is not None else get_session_factory(cfg)
         obj_storage = (
             storage
@@ -201,6 +215,12 @@ class PlatformContainer:
                 signing_key_id=signing_key_id,
                 verification_keys=verification_keys,
             )
+        elif verification_keys is not None:
+            msg = (
+                "verification_keys cannot be configured without both APPROVAL_SIGNING_KEY "
+                "and AUTHORIZED_REVIEWERS."
+            )
+            raise SecurityViolationError(msg)
 
         story_bible_repo = PostgresStoryBibleRepository(sf)
         fiction_engine = FictionEngine(
@@ -223,7 +243,7 @@ class PlatformContainer:
             storage=obj_storage,
             job_queue=PostgresJobQueue(sf),
             worker_registry=WorkerRegistryService(sf),
-            run_lifecycle=ProductionRunLifecycleService(sf),
+            run_lifecycle=ProductionRunLifecycleService(sf, approval_service=approval_service),
             budget_enforcer=budget_enforcer,
             approval_service=approval_service,
             model_registry=registry,
@@ -232,6 +252,7 @@ class PlatformContainer:
             llm_service=llm_service,
             story_bible_repo=story_bible_repo,
             fiction_engine=fiction_engine,
+            owns_session_factory=owns_sf,
         )
 
     def require_approval_service(self) -> ApprovalService:
@@ -245,8 +266,8 @@ class PlatformContainer:
         return self.approval_service
 
     def close(self, *, dispose_engines: bool = False) -> None:
-        """Release container resources (optionally disposing shared SQLAlchemy engine pools)."""
-        if dispose_engines:
+        """Release container resources (disposes shared engine pools only if container-owned)."""
+        if dispose_engines and self.owns_session_factory:
             dispose_all_engines()
 
     def __enter__(self) -> PlatformContainer:
