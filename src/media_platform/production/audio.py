@@ -5,7 +5,6 @@ from __future__ import annotations
 import hashlib
 import json
 import math
-import subprocess
 import uuid
 import wave
 from collections.abc import Sequence
@@ -13,6 +12,10 @@ from pathlib import Path
 
 from media_platform.core.errors import ValidationGateError
 from media_platform.core.logging import get_logger
+from media_platform.production.cancellation import (
+    CancellationToken,
+    run_cancellable_subprocess,
+)
 from media_platform.production.schemas import AudioMixResult, LoudnessStats
 
 logger = get_logger(__name__)
@@ -164,6 +167,10 @@ class FFmpegAudioMixer:
         self._timeout_sec = timeout_sec
         self._bgm_volume = bgm_volume
 
+    @property
+    def bgm_volume(self) -> float:
+        return self._bgm_volume
+
     def mix_two_pass_lufs(
         self,
         *,
@@ -172,6 +179,7 @@ class FFmpegAudioMixer:
         duration_sec: float,
         target_lufs: float,
         output_wav: Path,
+        cancellation_token: CancellationToken | None = None,
     ) -> AudioMixResult:
         """Duck BGM beneath voice and normalize to `target_lufs` via linear two-pass loudnorm."""
         if not voice_wav.is_file():
@@ -183,6 +191,9 @@ class FFmpegAudioMixer:
         if duration_sec <= 0.0:
             msg = f"Audio mix duration_sec must be > 0, got {duration_sec}."
             raise ValidationGateError(msg)
+
+        if cancellation_token is not None:
+            cancellation_token.raise_if_cancelled("audio_mix_pass1")
 
         prefix = _build_sidechain_mix_prefix(
             duration_sec=duration_sec,
@@ -209,17 +220,18 @@ class FFmpegAudioMixer:
             "null",
             "-",
         ]
-        pass1 = subprocess.run(
+        pass1 = run_cancellable_subprocess(
             pass1_cmd,
-            capture_output=True,
-            text=True,
-            timeout=self._timeout_sec,
-            shell=False,
-            check=False,
+            timeout_sec=float(self._timeout_sec),
+            cancellation_token=cancellation_token,
+            stage="audio_mix_pass1",
         )
         if pass1.returncode != 0:
             msg = f"FFmpeg audio Pass 1 failed (exit={pass1.returncode}): {pass1.stderr[-800:]}"
             raise ValidationGateError(msg)
+
+        if cancellation_token is not None:
+            cancellation_token.raise_if_cancelled("audio_mix_pass2")
 
         stats = parse_loudnorm_json(pass1.stderr)
         dur = f"{duration_sec:.3f}"
@@ -257,13 +269,11 @@ class FFmpegAudioMixer:
             str(tmp_wav),
         ]
         try:
-            pass2 = subprocess.run(
+            pass2 = run_cancellable_subprocess(
                 pass2_cmd,
-                capture_output=True,
-                text=True,
-                timeout=self._timeout_sec,
-                shell=False,
-                check=False,
+                timeout_sec=float(self._timeout_sec),
+                cancellation_token=cancellation_token,
+                stage="audio_mix_pass2",
             )
             if pass2.returncode != 0 or not tmp_wav.is_file():
                 msg = (
@@ -288,6 +298,8 @@ class FFmpegAudioMixer:
             duration_sec=duration_sec,
             sha256_hash=sha256_hash,
             target_lufs=target_lufs,
+            bgm_volume=self._bgm_volume,
+            sample_rate_hz=_DEFAULT_SAMPLE_RATE,
             pass1_stats=stats,
             filtergraph_sha256=fg_sha,
         )

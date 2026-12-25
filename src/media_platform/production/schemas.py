@@ -10,7 +10,7 @@ from typing import Literal
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
-from media_platform.contracts.asset_manifest import AssetManifestV1
+from media_platform.contracts.asset_manifest import AssetManifestV2
 from media_platform.ports.storage import ArtifactRef, validate_sha256_hex
 
 
@@ -77,6 +77,8 @@ class AudioMixResult(BaseModel):
     duration_sec: float = Field(gt=0.0)
     sha256_hash: str = Field(min_length=64, max_length=64)
     target_lufs: float
+    bgm_volume: float = Field(default=0.28, ge=0.0, le=2.0)
+    sample_rate_hz: int = Field(default=48_000, ge=8000, le=96000)
     pass1_stats: LoudnessStats
     filtergraph_sha256: str = Field(min_length=64, max_length=64)
 
@@ -152,9 +154,23 @@ class ProductionResult(BaseModel):
     final_video_ref: ArtifactRef
     manifest_ref: ArtifactRef
     qa_report_ref: ArtifactRef
-    manifest: AssetManifestV1
+    voice_master_ref: ArtifactRef
+    mixed_audio_ref: ArtifactRef
+    manifest: AssetManifestV2
     manifest_sha256: str = Field(min_length=64, max_length=64)
     qa_report: TechnicalQAReport
     qa_report_sha256: str = Field(min_length=64, max_length=64)
     render_result: RenderResult
     uploaded_input_refs: tuple[ArtifactRef, ...]
+
+    def all_uploaded_object_keys(self) -> list[str]:
+        """Return deduplicated sorted object keys uploaded during this production attempt."""
+        keys = {
+            self.final_video_ref.object_key,
+            self.manifest_ref.object_key,
+            self.qa_report_ref.object_key,
+            self.voice_master_ref.object_key,
+            self.mixed_audio_ref.object_key,
+            *(ref.object_key for ref in self.uploaded_input_refs),
+        }
+        return sorted(keys)
