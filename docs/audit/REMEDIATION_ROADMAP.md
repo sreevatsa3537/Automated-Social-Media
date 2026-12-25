@@ -1,38 +1,34 @@
 # Remediation & Product Completion Roadmap
 
-*Last updated: 2026-12-17 following the full adversarial audit of `main` (`4184744`) and PR #7 remediations.*
+*Last updated: 2026-12-25 following Milestone M2 (PR #8) and PR #9 security & lifecycle hardening.*
 
 ---
 
-## Milestone M1 — Foundation Stabilization & Audit Closure (Immediate / Current PR #7)
+## Milestone M1 — Foundation Stabilization & Audit Closure (Completed — PR #7)
 
-**Scope:**
-- Remediate all verified P0/P1 defects in `PostgresJobQueue`, `BudgetPolicyEnforcer`, `ApprovalService`, `PostgresStoryBibleRepository`, LLM adapters/cache, storage adapters, logging, and DB session pools.
-- Add Alembic Migration `003_audit_hardening` and full unit, security, concurrency, and live PostgreSQL 16 regression suites.
-- Sync `.github/workflows/ci.yml` locally from `docs/ci/github-actions-ci.yml` (`workflow` Git scope).
-
-**Acceptance Criteria:**
-- [ ] PR #7 passes all GitHub Actions jobs (`ruff check`, `mypy src`, `pytest tests/unit tests/security`, Alembic `001 -> 002 -> 003 -> base -> 003`, `pytest tests/integration` with zero skipped tests).
-- [ ] `.github/workflows/ci.yml` updated locally to enforce `uv.lock`, `permissions: contents: read`, and JUnit zero-skip verification.
-- [ ] Optional P3 hygiene: pin verified `pgsty/silo@sha256:...` digest in `docker/docker-compose.infra.yml` and remove unused `tenacity` via `uv remove tenacity && uv lock`.
+**Status:** Merged to `main` (`18b2dd3`).
+- [x] Remediated all verified P0/P1 defects in `PostgresJobQueue`, `BudgetPolicyEnforcer`, `ApprovalService`, `PostgresStoryBibleRepository`, LLM adapters/cache, storage adapters, logging, and DB session pools.
+- [x] Added Alembic Migration `003_audit_hardening` and unit, security, concurrency, and live PostgreSQL 16 regression suites.
+- [x] Hardened `.github/workflows/ci.yml` (frozen `uv.lock`, `permissions: contents: read`, JUnit zero-skip verification).
 
 ---
 
-## Milestone M2 — Short-Term Control Plane & Operational Stabilization (Pre-Phase 4)
+## Milestone M2 — Control Plane & Operational Stabilization (Completed — PR #8 & PR #9)
 
-**Scope:**
-- Implement `WorkerRegistryService` (`src/media_platform/control/workers.py`): worker registration, Argon2/SHA-256 token verification, capability updates, `ONLINE/DRAINING/OFFLINE/QUARANTINED` transitions, and stale-heartbeat offline reaper.
-- Implement explicit `ProductionRun` state-machine transitions (`CREATED -> SCRIPTING -> PRODUCING_ASSETS -> RENDERING -> QA_CHECK -> AWAITING_APPROVAL -> APPROVED -> PUBLISHED | FAILED | PAUSED_BUDGET_LIMIT`) with DB-backed `AuditEvent` logging.
-- Instrument `control/` and `engines/` with structured `structlog` events + `contextvars` binding (`workspace_id`, `production_run_id`, `job_id`, `fencing_token`).
-- Add a lightweight composition root (`src/media_platform/runtime/container.py`) wiring settings, DB pools, storage, budget enforcer, and LLM providers cleanly.
+**Status:** Core M2 merged in PR #8 (`2e4ed09`); adversarial security & lifecycle hardening in PR #9 (`fix/pr9-security-lifecycle-hardening`).
+- [x] `WorkerRegistryService` (`control/workers.py`): salted `scrypt` 256-bit bearer tokens, `FOR SHARE`/`FOR UPDATE` serialized authentication, explicit status transition policy blocking direct unquarantine, atomic `unquarantine_worker_with_token_rotation()`, irreversible `permanently_revoke_worker()`, DB-clock stale reaping, and separation of Control-Plane verified `capabilities` vs. worker-reported `declared_capabilities`.
+- [x] `ProductionRunLifecycleService` (`control/runs.py`): explicit state machine, mandatory cryptographic HMAC verification via `ApprovalService` (zero public bypass parameter), automatic approval invalidation on rework/departure from `APPROVED`, and receipt-gated idempotent `record_publication()` replacing generic `PUBLISHED` transitions.
+- [x] Structured telemetry (`core/logging.py`, `control/*`, `engines/fiction/engine.py`) with `bind_log_context`, inline KV/scrypt secret redaction, and `jobs.last_error` scrubbing.
+- [x] `PlatformContainer` composition root (`runtime/container.py`) with AST boundary enforcement, production mock-provider blocking across `extra_providers`, and wired `ApprovalService`.
 
-**Acceptance Criteria:**
-- Unit + live PostgreSQL 16 integration tests for worker auth, quarantine revocation, and illegal `ProductionRun` state transition rejection.
-- Every job claim/heartbeat/complete/fail and budget reserve/settle emits structured JSON logs with zero secret leakage.
+**Staged Worker Capability Trust Model (M2 -> M3 Transition):**
+1. **Declared capabilities (M2 / PR #9):** Worker heartbeats report unverified `declared_capabilities` + `probe_version` into `hardware_specs["capability_report"]` without modifying scheduling trust.
+2. **Probed capabilities (M3 / Phase 4):** Worker runtime executes deterministic host probes (e.g., live `ffmpeg -c:v h264_qsv` test encode, ONNX runtime check) and reports structured probe evidence + timestamp/version.
+3. **Verified capabilities (M2+ / Control Plane):** Only `worker.capabilities` (set via registration or privileged Control-Plane verification `update_capabilities()`) governs `PostgresJobQueue.claim_next_job` hardware routing.
 
 ---
 
-## Milestone M3 — Phase 4 Deterministic Media Production Pipeline
+## Milestone M3 — Phase 4 Deterministic Media Production Pipeline (Next)
 
 **Scope:**
 - Define ports in `src/media_platform/ports/media.py` (`TTSProviderPort`, `ForcedAlignmentPort`, `VisualGeneratorPort`).
@@ -59,7 +55,7 @@
 **Scope:**
 - Implement `src/media_platform/web/` (Control Plane UI; never runs FFmpeg or LLM loops in request threads).
 - Reviewer authentication (Argon2-hashed credentials or OIDC/signed session cookie) mapped strictly to `AUTHORIZED_REVIEWERS` + CSRF tokens on all POST forms.
-- Views: pending review queue (`AWAITING_APPROVAL`), HTML5 MP4 video preview served via short-lived presigned URL (`ObjectStoragePort.generate_presigned_url` / local HMAC verifier), full `PublishBundle` metadata preview, approve/reject buttons calling `ApprovalService.record_decision_in_session()`, approval history, and `AuditEvent` log viewer.
+- Views: pending review queue (`AWAITING_APPROVAL`), HTML5 MP4 video preview served via short-lived presigned URL (`ObjectStoragePort.generate_presigned_url` / local HMAC verifier), full `PublishBundle` metadata preview, approve/reject buttons calling `ApprovalService.record_decision_in_session()` + `ProductionRunLifecycleService.transition_run_in_session()`, approval history, and `AuditEvent` log viewer.
 
 **Acceptance Criteria:**
 - Security tests verifying unauthenticated users, unauthorized reviewers, and missing CSRF tokens receive HTTP 401/403.
@@ -79,7 +75,7 @@
   - **YouTube Data API v3:** OAuth2 refresh, resumable `videos.insert` (`HTTP 308` byte-offset resume), `containsSyntheticMedia=True`, quota ledger (10,000 units/day cap).
   - **Instagram Graph API:** Container creation -> status polling -> `media_publish` with rate-limit backoff.
 - **Pre-Publish Gate & Reconciliation:**
-  - Every publish job re-hashes live MP4 bytes and calls `ApprovalService.verify_publish_authorization()` immediately before upload.
+  - Every publish job re-hashes live MP4 bytes and calls `ProductionRunLifecycleService.record_publication_in_session()` (which verifies `ApprovalService` HMAC + exact revision + `PublicationReceipt`) atomically with `publication_records`.
   - Crash recovery reconciles `UPLOADING`/`RECONCILE_REQUIRED` rows against `resumable_upload_uri` / remote channel listing before ever issuing a duplicate `videos.insert`.
 - Analytics poller separating observed API metrics (`views`, `likes`, `comments`, `averageViewDuration`, `reach`) from unavailable metrics (stored as `NULL`, never fabricated).
 

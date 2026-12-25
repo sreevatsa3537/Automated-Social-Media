@@ -33,7 +33,6 @@ from media_platform.db.models.core import (
     Artifact,
     AuditEvent,
     Channel,
-    ProductionRun,
     ProductionRunStatus,
     Worker,
     WorkerStatus,
@@ -835,7 +834,7 @@ def test_approval_revision_binding_rework_invalidation_and_publication_receipt(
         )
 
     # Verify idempotent no-op transition cannot mutate production_package
-    ws2, ch2, run2 = _seed_workspace_channel_run(pg_session_factory)
+    ws2, _, run2 = _seed_workspace_channel_run(pg_session_factory)
     runs.transition_run(
         workspace_id=ws2,
         production_run_id=run2,
