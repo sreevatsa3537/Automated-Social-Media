@@ -1,21 +1,27 @@
 # Documentation Index
 
-Canonical architecture records, operational guardrails, audit reports, and CI references for **Automated Social Media** (`src/media_platform/`).
+Canonical architecture records, operational guardrails, setup guides, autonomous agent skills, and audit reports for **Automated Social Media** (`src/media_platform/`).
 
-*Last updated: 2026-12-25 (Phases 0–4, Milestone M2, and PR #9 security/lifecycle hardening merged to `main` via PRs #1–#11; GitHub Actions CI green across lint, strict typing, unit/security, Alembic `001 -> 002 -> 003`, PostgreSQL 16 concurrency, S3/Silo, and live FFmpeg rendering).*
+*Last updated: 2026-12-25 (Phases 0–4B.1 merged to `main` via PRs #1–#12; P0 Real Visual Production layer active on PR #13).*
 
 ---
 
-## Top-Level Project Guides & Audit Reports
+## Top-Level Project Guides & Autonomous Skills
 
 | Document | Purpose |
 | :--- | :--- |
-| [`README.md`](../README.md) | Project status by phase, 5-plane overview, pipeline flow, repository layout, database schema, and local/CI quickstart commands |
-| [`CLAUDE.md`](../CLAUDE.md) | Hard security, budget, reliability, and architectural invariants for contributors and coding agents |
-| [`audit/ENGINEERING_AUDIT.md`](audit/ENGINEERING_AUDIT.md) | Full repository audit assessment, subsystem before/after ratings, and Phase 4–6 product completion review |
-| [`audit/FINDINGS.md`](audit/FINDINGS.md) | Actionable severity-rated findings register (`AUD-01`–`AUD-20` and `PR9-01`–`PR9-10`) with root causes and status |
-| [`audit/REMEDIATION_ROADMAP.md`](audit/REMEDIATION_ROADMAP.md) | Phased remediation and product completion milestones (`M1`–`M6`) with acceptance criteria |
-| [`audit/TEST_RESULTS.md`](audit/TEST_RESULTS.md) | Recorded local and GitHub Actions CI commands, results, workflow links, and unverified areas |
+| [`README.md`](../README.md) | Master project reference: end-to-end automation pipeline, phase status, 5-plane architecture, `.env` matrix, DB schema, and CLI playbooks |
+| [`CLAUDE.md`](../CLAUDE.md) | Root autonomous agent operating spec, non-negotiable security/budget/visual invariants, and mandatory verification commands |
+| [`.claude/skills/`](../.claude/skills/) | Task-specific Claude Code skills (`project-architecture`, `automated-pipeline-ops`, `quality-and-ci-gate`, `phase-implementation-playbook`) |
+
+---
+
+## Operational Setup Guides (`docs/guides/`)
+
+| Guide | Covers |
+| :--- | :--- |
+| [`visual_providers.md`](guides/visual_providers.md) | Configuring real video providers (`pexels` $0.00, `veo`, `fal`, `local_footage`), costs, and running the 3-scene P0 acceptance test |
+| [`local_media_models.md`](guides/local_media_models.md) | Installing optional local neural engines (`PiperTTSAdapter`, `KokoroOnnxTTSAdapter`, `FasterWhisperAlignmentAdapter`) and running `scripts/smoke_test_local_models.py` |
 
 ---
 
@@ -25,10 +31,21 @@ Canonical architecture records, operational guardrails, audit reports, and CI re
 | :--- | :--- |
 | [`system_diagrams.md`](architecture/system_diagrams.md) | Historical baseline blueprint vs. active 5-plane gate-driven Mermaid execution diagrams |
 | [`component_matrix.md`](architecture/component_matrix.md) | Plane-by-plane module ownership, forbidden import boundaries, and KIOSK deterministic authority hierarchy |
-| [`risk_register.md`](architecture/risk_register.md) | Commercial, policy, budget, media, security, integrity, distributed, tenant, and quota risks (`R-01` to `R-09`) with live implementation status |
+| [`risk_register.md`](architecture/risk_register.md) | Commercial, policy, budget, media, security, integrity, distributed, tenant, and quota risks (`R-01`–`R-09`) |
 | [`ADR-001-five-plane-monolith.md`](architecture/ADR-001-five-plane-monolith.md) | Decision to enforce a 5-plane Python 3.12 modular monolith via automated AST import tests |
 | [`ADR-002-postgres-from-day-one.md`](architecture/ADR-002-postgres-from-day-one.md) | Decision to mandate PostgreSQL 16 from Day 1 (banning SQLite) with pluggable S3/Silo & dev-only local object storage |
 | [`ADR-003-defer-rust-and-n8n.md`](architecture/ADR-003-defer-rust-and-n8n.md) | Decision to permanently ban `n8n`/SQLite/MoviePy/Blender and gate heavy infrastructure behind measured bottlenecks |
+
+---
+
+## Engineering Audit & Verification Records (`docs/audit/`)
+
+| Document | Purpose |
+| :--- | :--- |
+| [`ENGINEERING_AUDIT.md`](audit/ENGINEERING_AUDIT.md) | Full repository audit assessment, subsystem ratings, and Phase 4–6 product completion review |
+| [`FINDINGS.md`](audit/FINDINGS.md) | Severity-rated findings register (`AUD-01`–`AUD-20` and `PR9-01`–`PR9-10`) with root causes and resolutions |
+| [`REMEDIATION_ROADMAP.md`](audit/REMEDIATION_ROADMAP.md) | Phased remediation and product completion milestones (`M1`–`M6`) with acceptance criteria |
+| [`TEST_RESULTS.md`](audit/TEST_RESULTS.md) | Recorded local and GitHub Actions CI commands, results, workflow links, and verification scope |
 
 ---
 
@@ -36,4 +53,4 @@ Canonical architecture records, operational guardrails, audit reports, and CI re
 
 | File | Notes |
 | :--- | :--- |
-| [`github-actions-ci.yml`](ci/github-actions-ci.yml) | Canonical CI workflow template (synced with [`.github/workflows/ci.yml`](../.github/workflows/ci.yml), running Ruff, Mypy, Unit/Security, Postgres 16 + S3/Silo, Alembic `001`–`003`, and FFmpeg media integration tests). |
+| [`github-actions-ci.yml`](ci/github-actions-ci.yml) | Canonical CI workflow template synced with [`.github/workflows/ci.yml`](../.github/workflows/ci.yml) |
