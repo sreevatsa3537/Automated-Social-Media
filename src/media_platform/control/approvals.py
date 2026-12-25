@@ -228,6 +228,65 @@ def verify_approval_signature(
     return hmac.compare_digest(expected, record.approval_signature)
 
 
+def invalidate_active_approvals_in_session(
+    session: Session,
+    *,
+    workspace_id: uuid.UUID,
+    production_run_id: uuid.UUID,
+    actor: str,
+    reason: str,
+) -> list[uuid.UUID]:
+    """Invalidate all active ApprovalRecords for a run inside the caller's transaction.
+
+    Caller should hold `ProductionRun FOR UPDATE` to serialize against concurrent approvals.
+    """
+    active_records = list(
+        session.scalars(
+            select(ApprovalRecord)
+            .where(
+                ApprovalRecord.workspace_id == workspace_id,
+                ApprovalRecord.production_run_id == production_run_id,
+                ApprovalRecord.invalidated_at.is_(None),
+            )
+            .with_for_update()
+        )
+    )
+    if not active_records:
+        return []
+
+    db_now = session.scalar(select(func.clock_timestamp()))
+    invalidated_at = db_now.astimezone(UTC) if isinstance(db_now, datetime) else datetime.now(UTC)
+
+    invalidated_ids: list[uuid.UUID] = []
+    for record in active_records:
+        record.invalidated_at = invalidated_at
+        invalidated_ids.append(record.id)
+
+    session.add(
+        AuditEvent(
+            workspace_id=workspace_id,
+            actor=actor.strip()[:128] or "system",
+            event_type="APPROVAL_INVALIDATED",
+            resource_type="production_run",
+            resource_id=str(production_run_id),
+            details_json={
+                "invalidated_approval_ids": [str(aid) for aid in invalidated_ids],
+                "reason": reason[:1000],
+            },
+        )
+    )
+    session.flush()
+
+    with bind_log_context(workspace_id=workspace_id, production_run_id=production_run_id):
+        logger.info(
+            "approvals_invalidated",
+            invalidated_count=len(invalidated_ids),
+            actor=actor,
+            reason=reason[:300],
+        )
+    return invalidated_ids
+
+
 class ApprovalService:
     """Control Plane service creating and verifying cryptographically signed human approvals."""
 
@@ -274,6 +333,35 @@ class ApprovalService:
             msg = f"Reviewer '{cleaned}' is not authorized to approve publications."
             raise SecurityViolationError(msg, context={"reviewer_id": cleaned})
         return cleaned
+
+    def invalidate_active_approvals_in_session(
+        self,
+        session: Session,
+        *,
+        workspace_id: uuid.UUID,
+        production_run_id: uuid.UUID,
+        actor: str,
+        reason: str,
+    ) -> list[uuid.UUID]:
+        """Invalidate all active approvals on a run (locks ProductionRun FOR UPDATE)."""
+        run = session.scalar(
+            select(ProductionRun)
+            .where(
+                ProductionRun.workspace_id == workspace_id,
+                ProductionRun.id == production_run_id,
+            )
+            .with_for_update()
+        )
+        if run is None:
+            msg = f"ProductionRun not found in workspace: {production_run_id}"
+            raise LookupError(msg)
+        return invalidate_active_approvals_in_session(
+            session,
+            workspace_id=workspace_id,
+            production_run_id=production_run_id,
+            actor=actor,
+            reason=reason,
+        )
 
     def record_decision_in_session(
         self,
@@ -438,6 +526,10 @@ class ApprovalService:
 
         normalized_live_sha = validate_sha256_hex(live_video_sha256)
 
+        if not hmac.compare_digest(live_bundle.video_sha256.lower(), normalized_live_sha):
+            msg = "Publish blocked: live MP4 SHA-256 differs from PublishBundle video_sha256."
+            raise SecurityViolationError(msg, context={"approval_id": str(record.id)})
+
         if record.invalidated_at is not None or record.decision != ApprovalDecision.APPROVED.value:
             msg = "Publish blocked: approval record is invalidated or not APPROVED."
             raise SecurityViolationError(msg, context={"approval_id": str(record.id)})
@@ -489,3 +581,98 @@ class ApprovalService:
                 reviewer_id=record.reviewer_id,
                 signature_version=version,
             )
+
+    def verify_active_approval_in_session(
+        self,
+        session: Session,
+        *,
+        live_bundle: PublishBundle,
+        live_video_sha256: str | None = None,
+        allow_legacy_v1: bool = True,
+    ) -> ApprovalRecord:
+        """Load active approval + DB Artifact/Run and cryptographically verify authorization."""
+        run = session.scalar(
+            select(ProductionRun).where(
+                ProductionRun.workspace_id == live_bundle.workspace_id,
+                ProductionRun.id == live_bundle.production_run_id,
+            )
+        )
+        if run is None:
+            msg = f"ProductionRun not found in workspace: {live_bundle.production_run_id}"
+            raise LookupError(msg)
+
+        if run.channel_id != live_bundle.channel_id:
+            msg = (
+                f"Approval verification blocked: bundle channel_id ({live_bundle.channel_id}) "
+                f"does not match ProductionRun channel_id ({run.channel_id})."
+            )
+            raise SecurityViolationError(
+                msg,
+                context={
+                    "production_run_id": str(live_bundle.production_run_id),
+                    "expected_channel_id": str(run.channel_id),
+                    "bundle_channel_id": str(live_bundle.channel_id),
+                },
+            )
+
+        active_record = session.scalar(
+            select(ApprovalRecord).where(
+                ApprovalRecord.workspace_id == live_bundle.workspace_id,
+                ApprovalRecord.production_run_id == live_bundle.production_run_id,
+                ApprovalRecord.decision == ApprovalDecision.APPROVED.value,
+                ApprovalRecord.invalidated_at.is_(None),
+            )
+        )
+        if active_record is None:
+            msg = (
+                f"No active APPROVED ApprovalRecord found for ProductionRun "
+                f"{live_bundle.production_run_id}."
+            )
+            raise SecurityViolationError(
+                msg,
+                context={
+                    "workspace_id": str(live_bundle.workspace_id),
+                    "production_run_id": str(live_bundle.production_run_id),
+                },
+            )
+
+        artifact = session.scalar(
+            select(Artifact).where(
+                Artifact.workspace_id == live_bundle.workspace_id,
+                Artifact.production_run_id == live_bundle.production_run_id,
+                Artifact.id == active_record.video_artifact_id,
+            )
+        )
+        if artifact is None:
+            msg = (
+                f"Approved Artifact {active_record.video_artifact_id} not found for "
+                f"ProductionRun {live_bundle.production_run_id}."
+            )
+            raise SecurityViolationError(
+                msg,
+                context={"approval_id": str(active_record.id)},
+            )
+
+        stored_sha = validate_sha256_hex(artifact.sha256_hash)
+        if live_video_sha256 is not None:
+            presented_sha = validate_sha256_hex(live_video_sha256)
+            if not hmac.compare_digest(presented_sha, stored_sha):
+                msg = (
+                    "Approval verification blocked: live video SHA-256 differs from "
+                    "stored Artifact sha256_hash."
+                )
+                raise SecurityViolationError(
+                    msg,
+                    context={"approval_id": str(active_record.id)},
+                )
+            effective_sha = presented_sha
+        else:
+            effective_sha = stored_sha
+
+        self.verify_publish_authorization(
+            record=active_record,
+            live_bundle=live_bundle,
+            live_video_sha256=effective_sha,
+            allow_legacy_v1=allow_legacy_v1,
+        )
+        return active_record
