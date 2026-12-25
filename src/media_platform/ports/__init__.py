@@ -12,6 +12,21 @@ from media_platform.ports.llm import (
     StructuredGenerationResult,
     StructuredLLMGeneratorPort,
 )
+from media_platform.ports.media import (
+    AlignmentResult,
+    BGMAsset,
+    BGMProviderPort,
+    BGMRequest,
+    ForcedAlignmentPort,
+    SceneAudioAsset,
+    SceneVisualAsset,
+    TTSProviderPort,
+    TTSRequest,
+    VisualGeneratorPort,
+    VisualRequest,
+    WordTimestamp,
+    canonical_params_hash,
+)
 from media_platform.ports.queue import HeartbeatResult, LeasedJob, TaskQueuePort
 from media_platform.ports.storage import (
     MAX_PRESIGNED_URL_TTL_SECONDS,
@@ -24,9 +39,14 @@ from media_platform.ports.storage import (
 
 __all__ = [
     "MAX_PRESIGNED_URL_TTL_SECONDS",
+    "AlignmentResult",
     "ArtifactRef",
+    "BGMAsset",
+    "BGMProviderPort",
+    "BGMRequest",
     "BudgetEnforcerPort",
     "BudgetReservation",
+    "ForcedAlignmentPort",
     "HeartbeatResult",
     "LLMProviderPort",
     "LLMRequest",
@@ -36,10 +56,18 @@ __all__ = [
     "ModelProfile",
     "ModelProfileRegistry",
     "ObjectStoragePort",
+    "SceneAudioAsset",
+    "SceneVisualAsset",
     "StructuredGenerationResult",
     "StructuredLLMGeneratorPort",
+    "TTSProviderPort",
+    "TTSRequest",
     "TaskQueuePort",
+    "VisualGeneratorPort",
+    "VisualRequest",
+    "WordTimestamp",
     "build_content_addressed_key",
+    "canonical_params_hash",
     "validate_object_key",
     "validate_sha256_hex",
 ]
