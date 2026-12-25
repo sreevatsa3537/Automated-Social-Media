@@ -15,7 +15,12 @@ from media_platform.core.errors import (
     TransientProviderError,
     ValidationGateError,
 )
-from media_platform.core.logging import configure_logging, get_logger, redact_text
+from media_platform.core.logging import (
+    bind_log_context,
+    configure_logging,
+    get_logger,
+    redact_text,
+)
 
 __all__ = [
     "MIN_SIGNING_KEY_LENGTH",
@@ -27,6 +32,7 @@ __all__ = [
     "SecurityViolationError",
     "TransientProviderError",
     "ValidationGateError",
+    "bind_log_context",
     "configure_logging",
     "get_logger",
     "get_settings",

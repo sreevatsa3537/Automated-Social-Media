@@ -5,7 +5,9 @@ from __future__ import annotations
 import logging
 import re
 import sys
-from collections.abc import MutableMapping
+import uuid
+from collections.abc import Iterator, MutableMapping
+from contextlib import contextmanager
 from typing import Any
 
 import structlog
@@ -132,6 +134,22 @@ def _redact_secrets(
         else:
             event_dict[key] = _redact_value(value)
     return event_dict
+
+
+@contextmanager
+def bind_log_context(**kwargs: Any) -> Iterator[None]:
+    """Temporarily bind correlation identifiers into structlog contextvars for nested logs.
+
+    `None` values are skipped and `uuid.UUID` values are serialized to canonical strings.
+    All bound fields still pass through `_redact_secrets` before emission.
+    """
+    bound: dict[str, Any] = {
+        key: str(val) if isinstance(val, uuid.UUID) else val
+        for key, val in kwargs.items()
+        if val is not None
+    }
+    with structlog.contextvars.bound_contextvars(**bound):
+        yield
 
 
 def configure_logging(*, log_level: str = "INFO", log_format: str = "console") -> None:
