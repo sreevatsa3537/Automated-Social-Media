@@ -636,6 +636,16 @@ class ApprovalService:
                 },
             )
 
+        if (
+            active_record.workspace_id != live_bundle.workspace_id
+            or active_record.production_run_id != live_bundle.production_run_id
+            or active_record.video_artifact_id != live_bundle.video_artifact_id
+        ):
+            msg = (
+                "Publish blocked: approval record does not match target workspace, run, or artifact."
+            )
+            raise SecurityViolationError(msg, context={"approval_id": str(active_record.id)})
+
         artifact = session.scalar(
             select(Artifact).where(
                 Artifact.workspace_id == live_bundle.workspace_id,
