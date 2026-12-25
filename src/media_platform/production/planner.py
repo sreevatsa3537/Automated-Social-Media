@@ -1,0 +1,178 @@
+"""Deterministic ScenePlanner and cumulative FFmpeg xfade offset calculator."""
+
+from __future__ import annotations
+
+from collections.abc import Sequence
+
+from media_platform.contracts.production_package import ProductionPackageV1
+from media_platform.core.errors import ValidationGateError
+from media_platform.production.schemas import PlannedScene, SceneBuildPlan
+
+DEFAULT_WIDTH = 1080
+DEFAULT_HEIGHT = 1920
+DEFAULT_FPS = 30
+DEFAULT_TRANSITION_SEC = 0.35
+DEFAULT_SCENE_TAIL_PAD_SEC = 0.25
+
+
+def compute_xfade_offsets(
+    clip_durations: Sequence[float],
+    transition_durations: Sequence[float],
+) -> list[float]:
+    """Compute cumulative FFmpeg xfade offsets preventing A/V timeline drift.
+
+    `transition_durations` has length `len(clip_durations)` where index 0 is unused (0.0)
+    and index `k >= 1` is the overlap duration between the accumulated stream `0..k-1`
+    and clip `k` (`0.0` indicates a hard cut via concat rather than xfade).
+    Returns a list of `len(clip_durations) - 1` offsets corresponding to transitions `1..n-1`.
+    """
+    if not clip_durations:
+        msg = "clip_durations must be non-empty."
+        raise ValidationGateError(msg)
+    if len(clip_durations) != len(transition_durations):
+        msg = "clip_durations and transition_durations must have identical length."
+        raise ValidationGateError(msg)
+
+    for idx, dur in enumerate(clip_durations):
+        if dur <= 0.0:
+            msg = f"Clip {idx} duration must be > 0, got {dur}."
+            raise ValidationGateError(msg)
+
+    cumulative = float(clip_durations[0])
+    offsets: list[float] = []
+
+    for idx in range(1, len(clip_durations)):
+        trans = float(transition_durations[idx])
+        clip_d = float(clip_durations[idx])
+        if trans < 0.0:
+            msg = f"Transition duration at index {idx} cannot be negative: {trans}."
+            raise ValidationGateError(msg)
+        if trans > 0.0 and (trans >= cumulative or trans >= clip_d):
+            msg = (
+                f"Transition duration {trans}s at scene {idx} must be strictly less than "
+                f"both cumulative duration ({cumulative}s) and clip duration ({clip_d}s)."
+            )
+            raise ValidationGateError(msg)
+
+        offset = round(cumulative - trans, 4)
+        offsets.append(offset)
+        cumulative = round(offset + clip_d, 4)
+
+    return offsets
+
+
+def resolve_scene_timings(
+    plan: SceneBuildPlan,
+    voice_durations_sec: Sequence[float],
+    *,
+    tail_pad_sec: float = DEFAULT_SCENE_TAIL_PAD_SEC,
+) -> tuple[list[float], list[float], list[float], list[float]]:
+    """Align visual clip durations and xfade overlaps to voice slot durations with 0ms A/V drift.
+
+    Returns `(slot_durations, clip_durations, effective_transitions, xfade_offsets)` such that:
+    `sum(slot_durations) == sum(clip_durations) - sum(effective_transitions[1:])`.
+    """
+    if len(voice_durations_sec) != len(plan.scenes):
+        msg = (
+            f"Expected {len(plan.scenes)} voice durations, got {len(voice_durations_sec)}."
+        )
+        raise ValidationGateError(msg)
+    if tail_pad_sec < 0.0:
+        msg = f"tail_pad_sec must be >= 0, got {tail_pad_sec}."
+        raise ValueError(msg)
+
+    slot_durations: list[float] = []
+    for scene, voice_dur in zip(plan.scenes, voice_durations_sec, strict=True):
+        if voice_dur <= 0.0:
+            msg = f"Voice duration for scene {scene.scene_index} must be > 0, got {voice_dur}."
+            raise ValidationGateError(msg)
+        slot = round(max(scene.min_duration_sec, voice_dur + tail_pad_sec), 3)
+        slot_durations.append(slot)
+
+    effective_transitions: list[float] = [0.0]
+    for idx in range(1, len(plan.scenes)):
+        req_trans = plan.scenes[idx].transition_duration_sec
+        max_safe = min(slot_durations[idx - 1], slot_durations[idx]) * 0.35
+        eff = round(min(req_trans, max_safe), 3) if req_trans > 0.0 else 0.0
+        effective_transitions.append(eff)
+
+    clip_durations: list[float] = []
+    for idx, slot in enumerate(slot_durations):
+        overlap_next = effective_transitions[idx + 1] if idx + 1 < len(slot_durations) else 0.0
+        clip_durations.append(round(slot + overlap_next, 3))
+
+    offsets = compute_xfade_offsets(clip_durations, effective_transitions)
+    return slot_durations, clip_durations, effective_transitions, offsets
+
+
+class ScenePlanner:
+    """Pure deterministic planner transforming ProductionPackageV1 into a SceneBuildPlan."""
+
+    def __init__(
+        self,
+        *,
+        width: int = DEFAULT_WIDTH,
+        height: int = DEFAULT_HEIGHT,
+        fps: int = DEFAULT_FPS,
+        default_transition_sec: float = DEFAULT_TRANSITION_SEC,
+    ) -> None:
+        if width < 360 or height < 640 or width % 2 != 0 or height % 2 != 0:
+            msg = f"Render dimensions must be even and >= 360x640, got {width}x{height}."
+            raise ValidationGateError(msg)
+        if fps < 24 or fps > 60:
+            msg = f"Render FPS must be in [24, 60], got {fps}."
+            raise ValidationGateError(msg)
+        if default_transition_sec < 0.0 or default_transition_sec > 1.5:
+            msg = f"default_transition_sec must be in [0.0, 1.5], got {default_transition_sec}."
+            raise ValidationGateError(msg)
+
+        self._width = width
+        self._height = height
+        self._fps = fps
+        self._default_transition_sec = default_transition_sec
+
+    def plan(self, package: ProductionPackageV1) -> SceneBuildPlan:
+        """Validate and compile a ProductionPackageV1 into a deterministic SceneBuildPlan."""
+        ordered = sorted(package.scenes, key=lambda s: s.scene_index)
+        expected_indices = list(range(len(ordered)))
+        actual_indices = [s.scene_index for s in ordered]
+        if actual_indices != expected_indices:
+            msg = (
+                f"ProductionPackageV1 scene_index values must be contiguous 0..{len(ordered) - 1}, "
+                f"got {actual_indices}."
+            )
+            raise ValidationGateError(msg)
+
+        planned_scenes: list[PlannedScene] = []
+        for idx, scene in enumerate(ordered):
+            if idx == 0 or scene.transition_in == "cut":
+                trans_sec = 0.0
+            else:
+                trans_sec = round(min(self._default_transition_sec, scene.min_duration_sec * 0.25), 3)
+
+            planned_scenes.append(
+                PlannedScene(
+                    scene_index=scene.scene_index,
+                    narration_text=scene.narration_text.strip(),
+                    visual_prompt=scene.visual_prompt.strip(),
+                    camera_motion=scene.camera_motion,
+                    transition_in=scene.transition_in,
+                    min_duration_sec=scene.min_duration_sec,
+                    transition_duration_sec=trans_sec,
+                )
+            )
+
+        return SceneBuildPlan(
+            workspace_id=package.workspace_id,
+            channel_id=package.channel_id,
+            source_reference_id=package.source_reference_id,
+            production_package_sha256=package.canonical_sha256(),
+            width=self._width,
+            height=self._height,
+            fps=self._fps,
+            voice_id=package.audio_mix.voice_id,
+            bgm_mood=package.audio_mix.bgm_mood,
+            target_lufs=package.audio_mix.target_lufs,
+            subtitle_margin_v=package.audio_mix.subtitle_margin_v,
+            scenes=tuple(planned_scenes),
+        )
