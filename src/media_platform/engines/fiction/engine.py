@@ -228,7 +228,7 @@ class FictionEngine:
                 "fiction_season_planned",
                 series_id=str(series_id),
                 series_slug=res.parsed.series_slug,
-                num_episodes=len(res.parsed.episode_outlines),
+                num_episodes=len(res.parsed.episodes),
                 total_cost_usd=str(res.total_cost_usd),
             )
         return series_id, res.parsed, res.total_cost_usd
