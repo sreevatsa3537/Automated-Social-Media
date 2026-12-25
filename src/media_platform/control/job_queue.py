@@ -434,7 +434,7 @@ class PostgresJobQueue:
                 checkpoint_state=checkpoint_state,
             )
 
-    def _persist_cancellation_after_rollback(self, job_id: uuid.UUID) -> None:
+    def finalize_cancellation_after_rollback(self, job_id: uuid.UUID) -> None:
         """Persist CANCELLED status in a fresh transaction AFTER caller lock is released."""
         with session_scope(self._session_factory) as cancel_session:
             target = cancel_session.scalar(select(Job).where(Job.id == job_id).with_for_update())
@@ -465,7 +465,7 @@ class PostgresJobQueue:
 
         Acquires Worker (FOR SHARE) BEFORE Job (FOR UPDATE) to preserve global lock ordering.
         Never opens nested DB connections while holding locks; callers handling cancellation
-        rollback cleanly and release locks before cancellation state is finalized.
+        rollback cleanly and release locks before calling `finalize_cancellation_after_rollback`.
         """
         worker = self._lock_worker_in_session(session, worker_id=worker_id, for_update=False)
         if worker.status in {
@@ -553,7 +553,7 @@ class PostgresJobQueue:
         except SecurityViolationError as exc:
             if exc.context.get("cancelled") is True:
                 # Outer transaction has rolled back and released the Job row lock.
-                self._persist_cancellation_after_rollback(job_id)
+                self.finalize_cancellation_after_rollback(job_id)
             raise
 
     def fail_job_in_session(
