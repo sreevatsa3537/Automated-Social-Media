@@ -13,6 +13,18 @@ profiles:
     temperature: 0.0
     fallback_profiles: []
 
+  freellmapi_free:
+    provider: openai_compat
+    model_name: auto
+    is_paid_tier: false
+    input_cost_per_1m_usd: "0.000000"
+    output_cost_per_1m_usd: "0.000000"
+    max_output_tokens: 4096
+    timeout_seconds: 60
+    temperature: 0.5
+    fallback_profiles:
+      - local_ollama
+
   local_ollama:
     provider: openai_compat
     model_name: qwen2.5:7b-instruct
@@ -34,6 +46,7 @@ profiles:
     timeout_seconds: 30
     temperature: 0.5
     fallback_profiles:
+      - freellmapi_free
       - local_ollama
 
   gemini_flash_paid:
