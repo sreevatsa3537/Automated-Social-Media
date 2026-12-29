@@ -5,10 +5,11 @@ Validates every scene visual BEFORE FFmpeg composition:
 2. Verifies file existence, readability, stream codec, resolution, aspect ratio, and duration.
 3. Samples real RGB frames via `ffmpeg` (`shell=False`) to detect solid-color frames, flat
    geometric color-band placeholders, and frozen/static videos lacking motion.
-4. Detects duplicate or near-identical assets across scenes via SHA-256, provider ID, and 64-bit
+4. Supports per-scene video enforcement (`required_video_scenes`) for `HYBRID_KEYFRAME_I2V` mode.
+5. Detects duplicate or near-identical assets across scenes via SHA-256, provider ID, and 64-bit
    perceptual dHash Hamming distance.
-5. Evaluates scene-to-visual semantic relevance against narration/scene keywords.
-6. Generates a visual contact sheet PNG from the exact scene assets used in composition.
+6. Evaluates scene-to-visual semantic relevance against narration/scene keywords.
+7. Generates a visual contact sheet PNG from the exact scene assets used in composition.
 """
 
 from __future__ import annotations
@@ -19,7 +20,7 @@ import math
 import re
 import subprocess
 import uuid
-from collections.abc import Sequence
+from collections.abc import Collection, Sequence
 from pathlib import Path
 
 from pydantic import BaseModel, ConfigDict, Field
@@ -296,6 +297,7 @@ class VisualAssetValidator:
         ffprobe_bin: str = "ffprobe",
         allow_placeholder_visuals: bool = False,
         require_video_footage: bool = False,
+        required_video_scenes: Collection[int] | None = None,
         min_video_duration_sec: float = 1.0,
         min_color_std: float = 4.0,
         max_flat_horizontal_ratio: float = 0.90,
@@ -307,6 +309,9 @@ class VisualAssetValidator:
         self._ffprobe_bin = ffprobe_bin
         self._allow_placeholder_visuals = allow_placeholder_visuals
         self._require_video_footage = require_video_footage
+        self._required_video_scenes = (
+            frozenset(required_video_scenes) if required_video_scenes is not None else None
+        )
         self._min_video_duration_sec = min_video_duration_sec
         self._min_color_std = min_color_std
         self._max_flat_horizontal_ratio = max_flat_horizontal_ratio
@@ -350,7 +355,11 @@ class VisualAssetValidator:
                     context={"scene_index": vis.scene_index, "provider": vis.source_provider},
                 )
 
-            if self._require_video_footage and vis.media_type != "video":
+            scene_needs_video = self._require_video_footage or (
+                self._required_video_scenes is not None
+                and vis.scene_index in self._required_video_scenes
+            )
+            if scene_needs_video and vis.media_type != "video":
                 failures.append(
                     f"Expected real video footage (media_type='video'), got '{vis.media_type}'."
                 )
@@ -540,7 +549,8 @@ def generate_visual_contact_sheet(
         if vis.media_type == "video":
             cmd.extend(["-i", str(vis.asset_path.resolve())])
             dur = max(0.5, float(vis.duration_sec or 3.0))
-            sample_fps = max(0.3, (frames_per_scene + 0.5) / dur)
+            # Oversample slightly (+0.6 frames) so FFmpeg `tile` always emits a complete row
+            sample_fps = max(0.6, (frames_per_scene + 0.6) / dur)
             filter_parts.append(
                 f"[{idx}:v]fps={sample_fps:.4f},"
                 f"scale={cell_width}:{cell_height}:force_original_aspect_ratio=increase,"
@@ -550,7 +560,7 @@ def generate_visual_contact_sheet(
         else:
             cmd.extend(["-loop", "1", "-t", "1", "-i", str(vis.asset_path.resolve())])
             filter_parts.append(
-                f"[{idx}:v]fps={frames_per_scene},"
+                f"[{idx}:v]fps={frames_per_scene + 1},"
                 f"scale={cell_width}:{cell_height}:force_original_aspect_ratio=increase,"
                 f"crop={cell_width}:{cell_height},"
                 f"tile={frames_per_scene}x1:padding=4:margin=4:color=0x111111[r{idx}]"
