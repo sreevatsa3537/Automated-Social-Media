@@ -42,7 +42,7 @@ from media_platform.core.errors import SecurityViolationError, ValidationGateErr
 from media_platform.core.logging import get_logger
 from media_platform.core.visual_config import VisualProviderSettings
 from media_platform.ports.media import ForcedAlignmentPort, TTSProviderPort, VisualGeneratorPort
-from media_platform.production import MediaProductionPipeline
+from media_platform.production import FFmpegAudioMixer, MediaProductionPipeline
 from media_platform.runtime import PlatformContainer
 from media_platform.worker import MediaRenderWorker, WorkerHardwareProbe, probe_worker_hardware
 
@@ -133,17 +133,22 @@ def register_or_resolve_local_worker(
 
 
 def _build_tts_adapter(args: argparse.Namespace, visual_cfg: VisualProviderSettings) -> TTSProviderPort:
+    speed = max(0.5, min(2.0, float(args.tts_speed)))
     if args.tts == "voicestudio":
         return VoiceStudioTTSAdapter(
             base_url=str(args.voicestudio_url or visual_cfg.voicestudio_base_url),
             model=str(args.voicestudio_model or visual_cfg.voicestudio_model),
             api_key=visual_cfg.voicestudio_api_key,
+            speed=speed,
         )
     if args.tts == "piper":
         if not args.piper_model:
             msg = "--piper-model is required when --tts=piper."
             raise SystemExit(msg)
-        return PiperTTSAdapter(model_path=Path(args.piper_model))
+        return PiperTTSAdapter(
+            model_path=Path(args.piper_model),
+            length_scale=round(1.0 / speed, 3),
+        )
     if args.tts == "kokoro":
         if not args.kokoro_model or not args.kokoro_voices:
             msg = "--kokoro-model and --kokoro-voices are required when --tts=kokoro."
@@ -151,6 +156,7 @@ def _build_tts_adapter(args: argparse.Namespace, visual_cfg: VisualProviderSetti
         return KokoroOnnxTTSAdapter(
             model_path=Path(args.kokoro_model),
             voices_path=Path(args.kokoro_voices),
+            speed=speed,
         )
     return SyntheticTTSAdapter()
 
@@ -177,7 +183,9 @@ def _build_production_visual_adapter(
     if args.visual_local_dir:
         overrides["visual_local_dir"] = Path(args.visual_local_dir)
     visual_cfg = base_cfg.model_copy(update=overrides)
-    selected = (str(args.visuals) if args.visuals else (visual_cfg.visual_provider or "")).strip().lower()
+    selected = (
+        str(args.visuals) if args.visuals else (visual_cfg.visual_provider or "")
+    ).strip().lower()
     adapter = build_visual_adapter(
         provider=selected or None,
         settings=visual_cfg,
@@ -217,6 +225,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         choices=("voicestudio", "kokoro", "piper", "synthetic"),
         default="voicestudio",
     )
+    parser.add_argument("--tts-speed", type=float, default=0.94)
+    parser.add_argument("--bgm-volume", type=float, default=0.10)
     parser.add_argument("--voicestudio-url", default="")
     parser.add_argument("--voicestudio-model", default="")
     parser.add_argument("--piper-model", default="")
@@ -276,6 +286,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             visuals=visual_adapter,
             bgm=SyntheticBGMAdapter(),
             storage=container.storage,
+            audio_mixer=FFmpegAudioMixer(bgm_volume=max(0.0, float(args.bgm_volume))),
             allow_placeholder_visuals=False,
             require_video_visuals=require_video,
         )

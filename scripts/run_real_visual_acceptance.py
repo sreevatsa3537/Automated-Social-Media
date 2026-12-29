@@ -10,17 +10,14 @@ Supports ALL real providers (Open-Generative-AI `sd_cpp`, `muapi`, `open_gen_ai`
 Strictly forbids synthetic geometric placeholders (`allow_placeholder_visuals=False`).
 
 Usage:
-    # Option 1 ($0.00 Open-Generative-AI local Vulkan sd.cpp + VoiceStudio):
-    $env:VISUAL_PROVIDER="sd_cpp"; uv run --active python scripts/run_real_visual_acceptance.py \
-        --tts voicestudio
+    # Option 1 ($0.00 Open-Generative-AI local Vulkan sd.cpp + deep male Kokoro/VoiceStudio):
+    $env:VISUAL_PROVIDER="sd_cpp"
+    uv run --active python scripts/run_real_visual_acceptance.py `
+        --tts voicestudio --voice-id deep_male --bgm-volume 0.10
 
     # Option 2 (Open-Generative-AI Hybrid: local sd_cpp keyframes + MuAPI I2V hero clips):
     $env:VISUAL_PROVIDER="hybrid"; $env:MUAPI_API_KEY="..."; $env:ALLOW_PAID_INFERENCE="true"
     uv run --active python scripts/run_real_visual_acceptance.py --tts voicestudio
-
-    # Option 3 (Retained Pexels $0.00 stock video):
-    $env:VISUAL_PROVIDER="pexels"; $env:PEXELS_API_KEY="..."
-    uv run --active python scripts/run_real_visual_acceptance.py
 """
 
 from __future__ import annotations
@@ -55,7 +52,7 @@ from media_platform.ports.media import (
     TTSProviderPort,
     build_scene_visual_prompt,
 )
-from media_platform.production import MediaProductionPipeline
+from media_platform.production import FFmpegAudioMixer, MediaProductionPipeline
 
 _ALL_VISUAL_CHOICES = (
     "sd_cpp",
@@ -71,7 +68,7 @@ _ALL_VISUAL_CHOICES = (
 _VIDEO_ONLY_PROVIDERS = frozenset({"veo", "fal", "pexels", "local_footage", "wan2gp"})
 
 
-def build_acceptance_package() -> ProductionPackageV1:
+def build_acceptance_package(*, voice_id: str = "kokoro_am_onyx") -> ProductionPackageV1:
     """Build the 3-scene P0 real-footage acceptance package."""
     return ProductionPackageV1(
         workspace_id=uuid.uuid4(),
@@ -123,7 +120,7 @@ def build_acceptance_package() -> ProductionPackageV1:
             ),
         ),
         audio_mix=AudioMixDirective(
-            voice_id="kokoro_af_heart",
+            voice_id=voice_id.strip() or "kokoro_am_onyx",
             bgm_mood="dark_tension",
             target_lufs=-14.0,
             subtitle_margin_v=440,
@@ -138,22 +135,28 @@ def build_acceptance_package() -> ProductionPackageV1:
 
 
 def _build_tts(args: argparse.Namespace, visual_cfg: VisualProviderSettings) -> TTSProviderPort:
+    speed = max(0.5, min(2.0, float(args.tts_speed)))
     if args.tts == "voicestudio":
         return VoiceStudioTTSAdapter(
             base_url=str(args.voicestudio_url or visual_cfg.voicestudio_base_url),
             model=str(args.voicestudio_model or visual_cfg.voicestudio_model),
             api_key=visual_cfg.voicestudio_api_key,
+            speed=speed,
         )
     if args.tts == "piper":
         if not args.piper_model:
             raise SystemExit("--piper-model is required with --tts=piper.")
-        return PiperTTSAdapter(model_path=Path(args.piper_model))
+        return PiperTTSAdapter(
+            model_path=Path(args.piper_model),
+            length_scale=round(1.0 / speed, 3),
+        )
     if args.tts == "kokoro":
         if not args.kokoro_model or not args.kokoro_voices:
             raise SystemExit("--kokoro-model and --kokoro-voices are required with --tts=kokoro.")
         return KokoroOnnxTTSAdapter(
             model_path=Path(args.kokoro_model),
             voices_path=Path(args.kokoro_voices),
+            speed=speed,
         )
     return SyntheticTTSAdapter()
 
@@ -179,6 +182,23 @@ def main(argv: Sequence[str] | None = None) -> int:
         choices=("voicestudio", "kokoro", "piper", "synthetic"),
         default="synthetic",
     )
+    parser.add_argument(
+        "--voice-id",
+        default="kokoro_am_onyx",
+        help="Narrator voice ID (default: kokoro_am_onyx deep male; override for VoiceStudio).",
+    )
+    parser.add_argument(
+        "--tts-speed",
+        type=float,
+        default=0.94,
+        help="Narration speaking speed multiplier (default: 0.94 for deliberate thriller pacing).",
+    )
+    parser.add_argument(
+        "--bgm-volume",
+        type=float,
+        default=0.10,
+        help="Background music gain before sidechain ducking (default: 0.10; 0.0 mutes BGM).",
+    )
     parser.add_argument("--voicestudio-url", default="")
     parser.add_argument("--voicestudio-model", default="")
     parser.add_argument("--piper-model", default="")
@@ -197,7 +217,9 @@ def main(argv: Sequence[str] | None = None) -> int:
     if args.visual_local_dir:
         overrides["visual_local_dir"] = Path(args.visual_local_dir)
     visual_cfg = base_cfg.model_copy(update=overrides)
-    selected = (str(args.visuals) if args.visuals else (visual_cfg.visual_provider or "")).strip().lower()
+    selected = (
+        str(args.visuals) if args.visuals else (visual_cfg.visual_provider or "")
+    ).strip().lower()
     visuals = build_visual_adapter(
         provider=selected or None,
         settings=visual_cfg,
@@ -221,12 +243,13 @@ def main(argv: Sequence[str] | None = None) -> int:
         visuals=visuals,
         bgm=SyntheticBGMAdapter(),
         storage=storage,
+        audio_mixer=FFmpegAudioMixer(bgm_volume=max(0.0, float(args.bgm_volume))),
         allow_placeholder_visuals=False,
         require_video_visuals=require_video,
         platform_git_sha="p0-real-visuals",
     )
 
-    pkg = build_acceptance_package()
+    pkg = build_acceptance_package(voice_id=str(args.voice_id))
     run_id = uuid.uuid4()
     run_dir = out_root / f"run_{run_id.hex[:8]}"
     result = pipeline.produce_package(

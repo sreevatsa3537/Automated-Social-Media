@@ -147,7 +147,7 @@ def _build_sidechain_mix_prefix(*, duration_sec: float, bgm_volume: float) -> st
         f"atrim=0:{dur},asetpts=PTS-STARTPTS,asplit=2[v_sc][v_mix];"
         f"[1:a]aresample=48000:dither_method=none,aformat=sample_fmts=fltp:channel_layouts=stereo,"
         f"atrim=0:{dur},asetpts=PTS-STARTPTS,volume={bgm_volume:.2f}[bgm_bed];"
-        f"[bgm_bed][v_sc]sidechaincompress=threshold=0.04:ratio=6:attack=25:release=250[bgm_ducked];"
+        f"[bgm_bed][v_sc]sidechaincompress=threshold=0.03:ratio=8:attack=20:release=300[bgm_ducked];"
         f"[v_mix][bgm_ducked]amix=inputs=2:duration=first:dropout_transition=0:normalize=0,"
         f"atrim=0:{dur},asetpts=PTS-STARTPTS"
     )
@@ -161,7 +161,7 @@ class FFmpegAudioMixer:
         *,
         ffmpeg_bin: str = "ffmpeg",
         timeout_sec: int = 120,
-        bgm_volume: float = 0.28,
+        bgm_volume: float = 0.10,
     ) -> None:
         self._ffmpeg_bin = ffmpeg_bin
         self._timeout_sec = timeout_sec
@@ -309,11 +309,12 @@ class FFmpegAudioMixer:
             tmp_wav.unlink(missing_ok=True)
 
         sha256_hash = _sha256_file(output_wav)
-        fg_sha = hashlib.sha256(pass2_filter.encode("utf-8")).hexdigest()
+        fg_sha = hashlib.sha256(pass2_filter.encode()).hexdigest()
         logger.info(
             "audio_mixed_two_pass",
             duration_sec=round(duration_sec, 3),
             target_lufs=target_lufs,
+            bgm_volume=self._bgm_volume,
             pass1_input_i=stats.input_i,
         )
         return AudioMixResult(

@@ -6,7 +6,7 @@ VoiceStudio/Kokoro/Piper TTS.
 
 Usage:
     $env:VISUAL_PROVIDER="sd_cpp"
-    uv run --active python scripts/demo_render_short.py --tts voicestudio
+    uv run --active python scripts/demo_render_short.py --tts voicestudio --bgm-volume 0.10
 
     $env:VISUAL_PROVIDER="pexels"; $env:PEXELS_API_KEY="..."
     uv run --active python scripts/demo_render_short.py
@@ -37,7 +37,7 @@ from media_platform.contracts.production_package import (
 )
 from media_platform.core.visual_config import VisualProviderSettings
 from media_platform.ports.media import TTSProviderPort
-from media_platform.production import MediaProductionPipeline
+from media_platform.production import FFmpegAudioMixer, MediaProductionPipeline
 
 _ALL_VISUAL_CHOICES = (
     "sd_cpp",
@@ -53,7 +53,7 @@ _ALL_VISUAL_CHOICES = (
 _VIDEO_ONLY_PROVIDERS = frozenset({"veo", "fal", "pexels", "local_footage", "wan2gp"})
 
 
-def _build_sample_package() -> ProductionPackageV1:
+def _build_sample_package(*, voice_id: str = "kokoro_am_onyx") -> ProductionPackageV1:
     return ProductionPackageV1(
         workspace_id=uuid.uuid4(),
         channel_id=uuid.uuid4(),
@@ -104,7 +104,7 @@ def _build_sample_package() -> ProductionPackageV1:
             ),
         ),
         audio_mix=AudioMixDirective(
-            voice_id="kokoro_af_heart",
+            voice_id=voice_id.strip() or "kokoro_am_onyx",
             bgm_mood="dark_tension",
             target_lufs=-14.0,
             subtitle_margin_v=440,
@@ -119,22 +119,28 @@ def _build_sample_package() -> ProductionPackageV1:
 
 
 def _build_tts(args: argparse.Namespace, cfg: VisualProviderSettings) -> TTSProviderPort:
+    speed = max(0.5, min(2.0, float(args.tts_speed)))
     if args.tts == "voicestudio":
         return VoiceStudioTTSAdapter(
             base_url=str(args.voicestudio_url or cfg.voicestudio_base_url),
             model=str(args.voicestudio_model or cfg.voicestudio_model),
             api_key=cfg.voicestudio_api_key,
+            speed=speed,
         )
     if args.tts == "piper":
         if not args.piper_model:
             raise SystemExit("--piper-model is required with --tts=piper.")
-        return PiperTTSAdapter(model_path=Path(args.piper_model))
+        return PiperTTSAdapter(
+            model_path=Path(args.piper_model),
+            length_scale=round(1.0 / speed, 3),
+        )
     if args.tts == "kokoro":
         if not args.kokoro_model or not args.kokoro_voices:
             raise SystemExit("--kokoro-model and --kokoro-voices are required with --tts=kokoro.")
         return KokoroOnnxTTSAdapter(
             model_path=Path(args.kokoro_model),
             voices_path=Path(args.kokoro_voices),
+            speed=speed,
         )
     return SyntheticTTSAdapter()
 
@@ -156,6 +162,9 @@ def main(argv: Sequence[str] | None = None) -> int:
         choices=("voicestudio", "kokoro", "piper", "synthetic"),
         default="synthetic",
     )
+    parser.add_argument("--voice-id", default="kokoro_am_onyx")
+    parser.add_argument("--tts-speed", type=float, default=0.94)
+    parser.add_argument("--bgm-volume", type=float, default=0.10)
     parser.add_argument("--voicestudio-url", default="")
     parser.add_argument("--voicestudio-model", default="")
     parser.add_argument("--piper-model", default="")
@@ -204,12 +213,13 @@ def main(argv: Sequence[str] | None = None) -> int:
         visuals=visuals,
         bgm=SyntheticBGMAdapter(),
         storage=storage,
+        audio_mixer=FFmpegAudioMixer(bgm_volume=max(0.0, float(args.bgm_volume))),
         allow_placeholder_visuals=False,
         require_video_visuals=require_video,
         platform_git_sha="real-visual-demo",
     )
 
-    package = _build_sample_package()
+    package = _build_sample_package(voice_id=str(args.voice_id))
     run_id = uuid.uuid4()
     result = pipeline.produce_package(
         package=package,

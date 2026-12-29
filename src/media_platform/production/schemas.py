@@ -79,7 +79,7 @@ class AudioMixResult(BaseModel):
     duration_sec: float = Field(gt=0.0)
     sha256_hash: str = Field(min_length=64, max_length=64)
     target_lufs: float
-    bgm_volume: float = Field(default=0.28, ge=0.0, le=2.0)
+    bgm_volume: float = Field(default=0.10, ge=0.0, le=2.0)
     sample_rate_hz: int = Field(default=48_000, ge=8000, le=96000)
     pass1_stats: LoudnessStats
     filtergraph_sha256: str = Field(min_length=64, max_length=64)
@@ -141,7 +141,7 @@ class TechnicalQAReport(BaseModel):
             sort_keys=True,
             separators=(",", ":"),
             ensure_ascii=True,
-        ).encode("utf-8")
+        ).encode()
         return hashlib.sha256(raw).hexdigest()
 
 
