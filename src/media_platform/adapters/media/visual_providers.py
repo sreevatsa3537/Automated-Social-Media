@@ -1,16 +1,19 @@
 """Real, configurable multi-provider visual footage adapters obeying VisualGeneratorPort.
 
-Supported production providers:
-- `pexels`: Free-tier ($0.00) Pexels Video API portrait HD stock footage with semantic scoring
-  and cross-scene deduplication (`PEXELS_API_KEY`).
+Supported production providers (governed by Admin ProviderPolicy):
+- `sd_cpp`: Open-Generative-AI local `sd-cli` (stable-diffusion.cpp, `$0.00` Vulkan/CPU/Metal).
+- `muapi` / `open_gen_ai`: Open-Generative-AI MuAPI.ai gateway (420+ T2I/I2I/T2V/I2V models).
+- `wan2gp`: Open-Generative-AI Wan2GP (remote MCP HTTP or local CUDA/ROCm GPU CLI).
+- `hybrid`: Two-stage AI Keyframe (`sd_cpp`/`muapi`) -> I2V animation on hero scenes.
 - `veo`: Google Gemini Veo text-to-video generation (`GEMINI_API_KEY`, `ALLOW_PAID_INFERENCE=true`).
-- `fal`: fal.ai Queue REST text-to-video (`FAL_KEY`, `ALLOW_PAID_INFERENCE=true`; Wan 2.1/Kling).
-- `local_footage`: User-supplied local video footage directory (`VISUAL_LOCAL_DIR`, $0.00).
+- `fal`: fal.ai Queue REST text-to-video (`FAL_KEY`, `ALLOW_PAID_INFERENCE=true`).
+- `pexels`: Retained Option 2 stock video (`PEXELS_API_KEY`, `$0.00`).
+- `local_footage`: Retained Option 2 curated local `.mp4`/`.mov` directory (`VISUAL_LOCAL_DIR`).
 
 Security & anti-placeholder invariants:
 - `build_visual_adapter()` NEVER silently falls back to `SyntheticVisualAdapter`.
+- Optional `allowed_providers` enforces the Admin allowlist fail-closed before construction.
 - API keys are sent exclusively via HTTP headers, never URL query strings.
-- All subprocess `ffprobe` checks use `shell=False` and bounded timeouts.
 """
 
 from __future__ import annotations
@@ -22,6 +25,7 @@ import shutil
 import subprocess
 import time
 import uuid
+from collections.abc import Collection
 from pathlib import Path
 from typing import Any
 from urllib.parse import urlparse
@@ -29,6 +33,12 @@ from urllib.parse import urlparse
 import httpx
 from pydantic import SecretStr
 
+from media_platform.adapters.media.open_gen_ai import (
+    HybridKeyframeVideoAdapter,
+    MuApiVisualAdapter,
+    StableDiffusionCppAdapter,
+    Wan2GPAdapter,
+)
 from media_platform.adapters.media.synthetic import SyntheticVisualAdapter
 from media_platform.core.config import safe_resolve_path
 from media_platform.core.errors import (
@@ -253,7 +263,7 @@ def _ensure_video_output_path(output_path: Path, suffix: str = ".mp4") -> Path:
 
 
 class PexelsVideoAdapter:
-    """Real vertical stock-video retrieval adapter backed by the Pexels Video API ($0.00)."""
+    """Retained Option 2 stock-video retrieval adapter backed by the Pexels Video API ($0.00)."""
 
     def __init__(
         self,
@@ -296,7 +306,6 @@ class PexelsVideoAdapter:
             if duration < 1.0:
                 continue
 
-            # Extract searchable metadata from Pexels video URL slug, tags, and author
             url_str = str(video.get("url") or "")
             raw_tags = video.get("tags") or []
             tags_text = " ".join(str(t) for t in raw_tags) if isinstance(raw_tags, list) else ""
@@ -304,7 +313,6 @@ class PexelsVideoAdapter:
             overlap_tokens = expected_set.intersection(meta_tokens)
             relevance = len(overlap_tokens) / float(max(1, min(len(expected_set), 4)))
 
-            # Choose best MP4 video file stream (prefer vertical HD >= 720p)
             video_files = video.get("video_files") or []
             chosen_link = ""
             chosen_w = 0
@@ -488,8 +496,8 @@ class GeminiVeoVideoAdapter:
         if not allow_paid_inference:
             msg = (
                 "GeminiVeoVideoAdapter requires ALLOW_PAID_INFERENCE=true because Veo "
-                "text-to-video incurs paid API charges. Use VISUAL_PROVIDER=pexels or "
-                "local_footage for $0.00 real video footage."
+                "text-to-video incurs paid API charges. Use VISUAL_PROVIDER=sd_cpp, pexels, or "
+                "local_footage for $0.00 visuals."
             )
             raise BudgetEnforcementError(msg)
         self._api_key = api_key
@@ -672,8 +680,8 @@ class FalVideoAdapter:
         if not allow_paid_inference:
             msg = (
                 "FalVideoAdapter requires ALLOW_PAID_INFERENCE=true because fal.ai video "
-                "generation incurs paid charges. Use VISUAL_PROVIDER=pexels or local_footage "
-                "for $0.00 real footage."
+                "generation incurs paid charges. Use VISUAL_PROVIDER=sd_cpp, pexels, or "
+                "local_footage for $0.00 visuals."
             )
             raise BudgetEnforcementError(msg)
         self._api_key = api_key
@@ -821,7 +829,7 @@ class FalVideoAdapter:
 
 
 class LocalFootageDirectoryAdapter:
-    """Real local video-footage adapter loading scene-mapped .mp4/.mov clips from disk ($0.00)."""
+    """Retained Option 2 local video-footage adapter loading .mp4/.mov clips from disk ($0.00)."""
 
     def __init__(
         self,
@@ -842,7 +850,6 @@ class LocalFootageDirectoryAdapter:
             msg = f"VISUAL_LOCAL_DIR does not exist or is not a directory: {self._root_dir}"
             raise ValidationGateError(msg)
 
-        # 1. Explicit scenes.json mapping if present
         manifest_path = self._root_dir / "scenes.json"
         if manifest_path.is_file():
             try:
@@ -860,14 +867,12 @@ class LocalFootageDirectoryAdapter:
                 tags = [str(t) for t in raw_tags] if isinstance(raw_tags, list) else []
                 return clip_path, tags
 
-        # 2. Convention filenames: scene_00.mp4 / scene_0.mp4
         for stem in (f"scene_{scene_index:02d}", f"scene_{scene_index}"):
             for ext in _VIDEO_EXTENSIONS:
                 candidate = self._root_dir / f"{stem}{ext}"
                 if candidate.is_file() and candidate not in self._used_files:
                     return candidate, list(spec.expected_keywords)
 
-        # 3. Keyword-scored matching across unused local video clips
         expected_set = set(spec.expected_keywords)
         best: tuple[int, Path] | None = None
         for file_path in sorted(self._root_dir.iterdir()):
@@ -952,25 +957,36 @@ class LocalFootageDirectoryAdapter:
         )
 
 
+def _parse_hero_indices(raw: str) -> tuple[int, ...]:
+    parsed: list[int] = []
+    for item in raw.split(","):
+        s = item.strip()
+        if not s:
+            continue
+        parsed.append(int(s))
+    return tuple(parsed) if parsed else (0,)
+
+
 def build_visual_adapter(
     *,
     provider: VisualProviderName | str | None = None,
     settings: VisualProviderSettings | None = None,
     app_env: str = "production",
     allow_synthetic: bool = False,
+    allowed_providers: Collection[str] | None = None,
     transport: httpx.BaseTransport | None = None,
 ) -> VisualGeneratorPort:
-    """Resolve and construct the configured real visual provider (fail-closed; no silent fallback)."""
+    """Resolve and construct the configured real visual provider (Admin-governed, fail-closed)."""
     cfg = settings or VisualProviderSettings()
     selected = (provider or cfg.visual_provider or "").strip().lower()
 
     if not selected:
         msg = (
             "No real visual provider configured. Set VISUAL_PROVIDER (or --visuals) to one of: "
-            "'pexels' (free $0.00 stock video via PEXELS_API_KEY), "
-            "'veo' (Google Veo via GEMINI_API_KEY + ALLOW_PAID_INFERENCE=true), "
-            "'fal' (fal.ai via FAL_KEY + ALLOW_PAID_INFERENCE=true), or "
-            "'local_footage' (local video clips via VISUAL_LOCAL_DIR). "
+            "'sd_cpp' ($0.00 Open-Generative-AI local Vulkan/CPU keyframes), "
+            "'muapi' / 'open_gen_ai' (Open-Generative-AI 420+ models via MUAPI_API_KEY), "
+            "'wan2gp' (Wan2GP GPU CLI/MCP), 'hybrid' (local keyframes + I2V hero clips), "
+            "'veo', 'fal', 'pexels' ($0.00 stock), or 'local_footage'. "
             "Production never falls back to synthetic geometric placeholders."
         )
         raise ValidationGateError(msg)
@@ -983,6 +999,78 @@ def build_visual_adapter(
             )
             raise SecurityViolationError(msg, context={"app_env": app_env, "provider": selected})
         return SyntheticVisualAdapter()
+
+    if allowed_providers is not None:
+        normalized_allow = {p.strip().lower() for p in allowed_providers}
+        if selected not in normalized_allow:
+            msg = (
+                f"Visual provider '{selected}' is blocked by Admin ProviderPolicy allowlist "
+                f"({sorted(normalized_allow)})."
+            )
+            raise SecurityViolationError(msg, context={"provider": selected})
+
+    if selected == "sd_cpp":
+        return StableDiffusionCppAdapter(
+            model_path=cfg.sd_cpp_model,
+            sd_cli_bin=cfg.sd_cpp_bin,
+            local_ai_dir=cfg.open_generative_ai_local_ai_dir,
+            vae_path=cfg.sd_cpp_vae,
+            llm_path=cfg.sd_cpp_llm,
+            steps=cfg.sd_cpp_steps,
+            cfg_scale=cfg.sd_cpp_cfg_scale,
+            sampling_method=cfg.sd_cpp_sampling_method,
+            gen_width=cfg.sd_cpp_gen_width,
+            gen_height=cfg.sd_cpp_gen_height,
+            timeout_sec=cfg.visual_timeout_sec,
+        )
+
+    if selected in {"muapi", "open_gen_ai"}:
+        if cfg.muapi_api_key is None or not cfg.muapi_api_key.get_secret_value().strip():
+            msg = f"MUAPI_API_KEY is required when VISUAL_PROVIDER={selected}."
+            raise ValidationGateError(msg)
+        return MuApiVisualAdapter(
+            api_key=cfg.muapi_api_key,
+            mode=cfg.muapi_mode,
+            t2v_model=cfg.visual_model or cfg.muapi_t2v_model,
+            i2v_model=cfg.visual_model or cfg.muapi_i2v_model,
+            t2i_model=cfg.visual_model or cfg.muapi_t2i_model,
+            base_url=cfg.muapi_base_url,
+            allow_paid_inference=cfg.allow_paid_inference,
+            timeout_sec=cfg.visual_timeout_sec,
+            max_retries=cfg.visual_max_retries,
+            transport=transport,
+        )
+
+    if selected == "wan2gp":
+        return Wan2GPAdapter(
+            mcp_url=cfg.wangp_mcp_url,
+            wangp_dir=cfg.wangp_dir,
+            python_bin=cfg.wangp_python_bin,
+            model_type=cfg.visual_model or cfg.wangp_model_type,
+            timeout_sec=cfg.visual_timeout_sec,
+            transport=transport,
+        )
+
+    if selected == "hybrid":
+        kf_adapter = build_visual_adapter(
+            provider=cfg.hybrid_keyframe_provider,
+            settings=cfg.model_copy(update={"muapi_mode": "t2i"}),
+            app_env=app_env,
+            allowed_providers=allowed_providers,
+            transport=transport,
+        )
+        vid_adapter = build_visual_adapter(
+            provider=cfg.hybrid_video_provider,
+            settings=cfg.model_copy(update={"muapi_mode": "i2v"}),
+            app_env=app_env,
+            allowed_providers=allowed_providers,
+            transport=transport,
+        )
+        return HybridKeyframeVideoAdapter(
+            keyframe_adapter=kf_adapter,
+            video_adapter=vid_adapter,
+            hero_scene_indices=_parse_hero_indices(cfg.hybrid_hero_scenes),
+        )
 
     if selected == "pexels":
         if cfg.pexels_api_key is None or not cfg.pexels_api_key.get_secret_value().strip():
@@ -1032,6 +1120,6 @@ def build_visual_adapter(
 
     msg = (
         f"Unsupported visual provider '{selected}'. Expected one of: "
-        "pexels, veo, fal, local_footage."
+        "sd_cpp, muapi, open_gen_ai, wan2gp, hybrid, veo, fal, pexels, local_footage."
     )
     raise ValidationGateError(msg)
