@@ -1,4 +1,4 @@
-"""Live PostgreSQL 16 + S3/Silo + FFmpeg integration tests for Phase 4B.1 hardening."""
+"""Live PostgreSQL 16 + S3/Silo + FFmpeg integration tests for Phase 4B.1 & Admin Policy."""
 
 from __future__ import annotations
 
@@ -28,6 +28,7 @@ from media_platform.contracts.production_package import (
     SceneDirective,
 )
 from media_platform.control.job_queue import PostgresJobQueue
+from media_platform.control.provider_policy import ProviderPolicy, ProviderPolicyService
 from media_platform.control.runs import ProductionRunLifecycleService
 from media_platform.control.storage_gc import ArtifactGarbageCollector
 from media_platform.control.workers import WorkerRegistryService
@@ -136,6 +137,7 @@ def _make_worker(
     scratch_dir: Path,
     pipeline: MediaProductionPipeline | None = None,
     heartbeat_interval_seconds: float = 0.25,
+    active_visual_provider: str | None = None,
 ) -> MediaRenderWorker:
     pipe = pipeline or MediaProductionPipeline(
         tts=SyntheticTTSAdapter(),
@@ -159,6 +161,7 @@ def _make_worker(
         heartbeat_interval_seconds=heartbeat_interval_seconds,
         min_free_disk_gb=0.1,
         prefer_qsv=False,
+        active_visual_provider=active_visual_provider,
     )
 
 
@@ -243,6 +246,87 @@ def test_package_to_production_run_strict_binding_rejects_all_mismatches(
     wrong_engine_pkg = _sample_package(ws1, ch1a, engine_type="TREND")
     with pytest.raises(ValidationGateError, match="engine_type mismatch"):
         worker._load_package_for_job(_lease(ws1, run_unpersisted, wrong_engine_pkg))
+
+
+def test_admin_provider_policy_persists_audits_and_blocks_disallowed_worker_provider(
+    pg_session_factory: sessionmaker[Session],
+    tmp_path: Path,
+) -> None:
+    storage = _make_silo_adapter()
+    storage.ensure_bucket()
+    wid, token = _seed_worker(pg_session_factory)
+    runs = ProductionRunLifecycleService(pg_session_factory)
+    policy_svc = ProviderPolicyService(pg_session_factory, authorized_admins={"owner"})
+
+    ws_id, ch_id = uuid.uuid4(), uuid.uuid4()
+    with session_scope(pg_session_factory) as session:
+        session.add(Workspace(id=ws_id, slug=f"pol-{ws_id.hex[:8]}", name="Policy WS"))
+        session.flush()
+        session.add(Channel(id=ch_id, workspace_id=ws_id, slug="ai-only", name="AI Only"))
+
+    ai_only_policy = ProviderPolicy(
+        visual_mode="LOCAL_AI_KEYFRAME",
+        allowed_visual_providers=("sd_cpp", "muapi"),
+        primary_keyframe_provider="sd_cpp",
+        allowed_tts_providers=("voicestudio",),
+        primary_tts_provider="voicestudio",
+    )
+
+    # Unauthorized actor blocked fail-closed
+    with pytest.raises(SecurityViolationError, match="not authorized"):
+        policy_svc.set_channel_policy(
+            workspace_id=ws_id,
+            channel_id=ch_id,
+            policy=ai_only_policy,
+            actor="intruder",
+        )
+
+    saved = policy_svc.set_channel_policy(
+        workspace_id=ws_id,
+        channel_id=ch_id,
+        policy=ai_only_policy,
+        actor="owner",
+        reason="Lock channel to Open-Generative-AI sd_cpp + MuAPI",
+    )
+    loaded = policy_svc.get_channel_policy(workspace_id=ws_id, channel_id=ch_id)
+    assert loaded.canonical_sha256() == saved.canonical_sha256()
+
+    with session_scope(pg_session_factory) as session:
+        audits = list(
+            session.scalars(
+                select(AuditEvent).where(
+                    AuditEvent.workspace_id == ws_id,
+                    AuditEvent.event_type == "PROVIDER_POLICY_UPDATED",
+                )
+            )
+        )
+    assert len(audits) == 1
+
+    # Worker configured with disallowed provider (`pexels`) MUST fail closed on admission
+    run_id = runs.create_run(
+        workspace_id=ws_id, channel_id=ch_id, engine_type="FICTION", actor="sched"
+    ).production_run_id
+    pkg = _sample_package(ws_id, ch_id, title="Admin Policy Enforced")
+    pexels_worker = _make_worker(
+        pg_session_factory,
+        storage,
+        worker_id=wid,
+        bearer_token=token,
+        scratch_dir=tmp_path / "pol_scratch",
+        active_visual_provider="pexels",
+    )
+    leased = LeasedJob(
+        job_id=uuid.uuid4(),
+        workspace_id=ws_id,
+        production_run_id=run_id,
+        job_type=RENDER_SHORT_JOB_TYPE,
+        payload={"production_package": pkg.model_dump(mode="json")},
+        fencing_token=1,
+        attempt_count=1,
+        lease_expires_at=datetime.now(UTC) + timedelta(seconds=120),
+    )
+    with pytest.raises(SecurityViolationError, match="blocked by Admin ProviderPolicy"):
+        pexels_worker._load_package_for_job(leased)
 
 
 def test_cooperative_cancellation_during_ffmpeg_and_racing_with_commit(
