@@ -5,17 +5,22 @@ Executes the exact 3-scene acceptance package:
   2. Brass filings macro scene ("brass filings glittered")
   3. Cellar latch scene ("cellar latch clicked")
 
-Strictly forbids synthetic placeholders (`allow_placeholder_visuals=False`,
-`require_video_visuals=True`) and emits:
-  - Final rendered 9:16 MP4 (`output/final_short.mp4`)
-  - Visual contact sheet (`output/visual_contact_sheet.png`)
-  - Detailed JSON acceptance report (`output/acceptance_report.json`) with per-scene narration,
-    scene description, visual-generation request, provider result, stored asset path, and metrics.
+Supports ALL real providers (Open-Generative-AI `sd_cpp`, `muapi`, `open_gen_ai`, `wan2gp`,
+`hybrid`, plus `veo`, `fal`, `pexels`, `local_footage`) and VoiceStudio/Kokoro/Piper TTS.
+Strictly forbids synthetic geometric placeholders (`allow_placeholder_visuals=False`).
 
 Usage:
-    VISUAL_PROVIDER=pexels PEXELS_API_KEY=... uv run python scripts/run_real_visual_acceptance.py
-    VISUAL_PROVIDER=veo GEMINI_API_KEY=... ALLOW_PAID_INFERENCE=true
-        uv run python scripts/run_real_visual_acceptance.py
+    # Option 1 ($0.00 Open-Generative-AI local Vulkan sd.cpp + VoiceStudio):
+    $env:VISUAL_PROVIDER="sd_cpp"; uv run --active python scripts/run_real_visual_acceptance.py \
+        --tts voicestudio
+
+    # Option 2 (Open-Generative-AI Hybrid: local sd_cpp keyframes + MuAPI I2V hero clips):
+    $env:VISUAL_PROVIDER="hybrid"; $env:MUAPI_API_KEY="..."; $env:ALLOW_PAID_INFERENCE="true"
+    uv run --active python scripts/run_real_visual_acceptance.py --tts voicestudio
+
+    # Option 3 (Retained Pexels $0.00 stock video):
+    $env:VISUAL_PROVIDER="pexels"; $env:PEXELS_API_KEY="..."
+    uv run --active python scripts/run_real_visual_acceptance.py
 """
 
 from __future__ import annotations
@@ -34,6 +39,7 @@ from media_platform.adapters.media import (
     ProportionalAlignmentAdapter,
     SyntheticBGMAdapter,
     SyntheticTTSAdapter,
+    VoiceStudioTTSAdapter,
     build_visual_adapter,
 )
 from media_platform.adapters.storage import LocalObjectStorageAdapter
@@ -50,6 +56,19 @@ from media_platform.ports.media import (
     build_scene_visual_prompt,
 )
 from media_platform.production import MediaProductionPipeline
+
+_ALL_VISUAL_CHOICES = (
+    "sd_cpp",
+    "muapi",
+    "open_gen_ai",
+    "wan2gp",
+    "hybrid",
+    "veo",
+    "fal",
+    "pexels",
+    "local_footage",
+)
+_VIDEO_ONLY_PROVIDERS = frozenset({"veo", "fal", "pexels", "local_footage", "wan2gp"})
 
 
 def build_acceptance_package() -> ProductionPackageV1:
@@ -118,7 +137,13 @@ def build_acceptance_package() -> ProductionPackageV1:
     )
 
 
-def _build_tts(args: argparse.Namespace) -> TTSProviderPort:
+def _build_tts(args: argparse.Namespace, visual_cfg: VisualProviderSettings) -> TTSProviderPort:
+    if args.tts == "voicestudio":
+        return VoiceStudioTTSAdapter(
+            base_url=str(args.voicestudio_url or visual_cfg.voicestudio_base_url),
+            model=str(args.voicestudio_model or visual_cfg.voicestudio_model),
+            api_key=visual_cfg.voicestudio_api_key,
+        )
     if args.tts == "piper":
         if not args.piper_model:
             raise SystemExit("--piper-model is required with --tts=piper.")
@@ -143,13 +168,19 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="P0 Real-Visual End-to-End Acceptance Runner.")
     parser.add_argument(
         "--visuals",
-        choices=("pexels", "veo", "fal", "local_footage"),
+        choices=_ALL_VISUAL_CHOICES,
         default="",
         help="Real visual provider (or set VISUAL_PROVIDER env var).",
     )
     parser.add_argument("--visual-model", default="")
     parser.add_argument("--visual-local-dir", default="")
-    parser.add_argument("--tts", choices=("synthetic", "piper", "kokoro"), default="synthetic")
+    parser.add_argument(
+        "--tts",
+        choices=("voicestudio", "kokoro", "piper", "synthetic"),
+        default="synthetic",
+    )
+    parser.add_argument("--voicestudio-url", default="")
+    parser.add_argument("--voicestudio-model", default="")
     parser.add_argument("--piper-model", default="")
     parser.add_argument("--kokoro-model", default="")
     parser.add_argument("--kokoro-voices", default="")
@@ -166,8 +197,9 @@ def main(argv: Sequence[str] | None = None) -> int:
     if args.visual_local_dir:
         overrides["visual_local_dir"] = Path(args.visual_local_dir)
     visual_cfg = base_cfg.model_copy(update=overrides)
+    selected = (str(args.visuals) if args.visuals else (visual_cfg.visual_provider or "")).strip().lower()
     visuals = build_visual_adapter(
-        provider=str(args.visuals) if args.visuals else None,
+        provider=selected or None,
         settings=visual_cfg,
         app_env="production",
         allow_synthetic=False,
@@ -180,14 +212,17 @@ def main(argv: Sequence[str] | None = None) -> int:
     )
     storage.ensure_bucket()
 
+    require_video = selected in _VIDEO_ONLY_PROVIDERS or (
+        selected in {"muapi", "open_gen_ai"} and visual_cfg.muapi_mode != "t2i"
+    )
     pipeline = MediaProductionPipeline(
-        tts=_build_tts(args),
+        tts=_build_tts(args, visual_cfg),
         aligner=_build_aligner(args),
         visuals=visuals,
         bgm=SyntheticBGMAdapter(),
         storage=storage,
         allow_placeholder_visuals=False,
-        require_video_visuals=True,
+        require_video_visuals=require_video,
         platform_git_sha="p0-real-visuals",
     )
 
@@ -266,12 +301,11 @@ def main(argv: Sequence[str] | None = None) -> int:
         print(f"Scene {rec['scene_index']}:")
         print(f"  Narration     : {rec['narration']}")
         print(f"  Description   : {rec['scene_description']}")
-        print(f"  Queries       : {rec['visual_request']['search_queries']}")
         print(f"  Provider/Asset: {pr['source_provider']} ({pr['provider_asset_id']})")
         print(f"  Stored Path   : {pr['stored_asset_path']}")
         print(
-            f"  Metadata      : {pr['width']}x{pr['height']} @ {pr['fps']}fps, "
-            f"{pr['duration_sec']}s | motion={val.get('motion_score')} "
+            f"  Metadata      : {pr['width']}x{pr['height']} ({pr['media_type']}) "
+            f"| motion={val.get('motion_score')} "
             f"| relevance={val.get('semantic_relevance_score')}"
         )
     print(f"\nFinal MP4        : {result.final_video_path}")

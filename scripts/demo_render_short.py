@@ -1,11 +1,15 @@
-"""Zero-DB CLI rendering a real 9:16 MP4 Short with genuine scene-specific video footage.
+"""Zero-DB CLI rendering a real 9:16 MP4 Short with genuine scene-specific visuals.
 
-NEVER falls back to synthetic geometric placeholders. Requires a real configured visual provider
-(`--visuals pexels|veo|fal|local_footage` or `VISUAL_PROVIDER` in `.env`).
+NEVER falls back to synthetic geometric placeholders. Supports Open-Generative-AI (`sd_cpp`,
+`muapi`, `open_gen_ai`, `wan2gp`, `hybrid`), `veo`, `fal`, `pexels`, `local_footage`, and
+VoiceStudio/Kokoro/Piper TTS.
 
 Usage:
-    VISUAL_PROVIDER=pexels PEXELS_API_KEY=... uv run python scripts/demo_render_short.py
-    uv run --active python scripts/demo_render_short.py --visuals local_footage --visual-local-dir ./clips
+    $env:VISUAL_PROVIDER="sd_cpp"
+    uv run --active python scripts/demo_render_short.py --tts voicestudio
+
+    $env:VISUAL_PROVIDER="pexels"; $env:PEXELS_API_KEY="..."
+    uv run --active python scripts/demo_render_short.py
 """
 
 from __future__ import annotations
@@ -16,9 +20,12 @@ from collections.abc import Sequence
 from pathlib import Path
 
 from media_platform.adapters.media import (
+    KokoroOnnxTTSAdapter,
+    PiperTTSAdapter,
     ProportionalAlignmentAdapter,
     SyntheticBGMAdapter,
     SyntheticTTSAdapter,
+    VoiceStudioTTSAdapter,
     build_visual_adapter,
 )
 from media_platform.adapters.storage import LocalObjectStorageAdapter
@@ -29,7 +36,21 @@ from media_platform.contracts.production_package import (
     SceneDirective,
 )
 from media_platform.core.visual_config import VisualProviderSettings
+from media_platform.ports.media import TTSProviderPort
 from media_platform.production import MediaProductionPipeline
+
+_ALL_VISUAL_CHOICES = (
+    "sd_cpp",
+    "muapi",
+    "open_gen_ai",
+    "wan2gp",
+    "hybrid",
+    "veo",
+    "fal",
+    "pexels",
+    "local_footage",
+)
+_VIDEO_ONLY_PROVIDERS = frozenset({"veo", "fal", "pexels", "local_footage", "wan2gp"})
 
 
 def _build_sample_package() -> ProductionPackageV1:
@@ -90,25 +111,56 @@ def _build_sample_package() -> ProductionPackageV1:
         ),
         publish_metadata=PublishMetadata(
             title="The 13th Voicemail - Ep 1: The Cellar Line",
-            description="Serialized psychological thriller Short with real scene footage.",
+            description="Serialized psychological thriller Short with real scene visuals.",
             tags=("thriller", "shorts", "mystery"),
             contains_synthetic_media=True,
         ),
     )
 
 
+def _build_tts(args: argparse.Namespace, cfg: VisualProviderSettings) -> TTSProviderPort:
+    if args.tts == "voicestudio":
+        return VoiceStudioTTSAdapter(
+            base_url=str(args.voicestudio_url or cfg.voicestudio_base_url),
+            model=str(args.voicestudio_model or cfg.voicestudio_model),
+            api_key=cfg.voicestudio_api_key,
+        )
+    if args.tts == "piper":
+        if not args.piper_model:
+            raise SystemExit("--piper-model is required with --tts=piper.")
+        return PiperTTSAdapter(model_path=Path(args.piper_model))
+    if args.tts == "kokoro":
+        if not args.kokoro_model or not args.kokoro_voices:
+            raise SystemExit("--kokoro-model and --kokoro-voices are required with --tts=kokoro.")
+        return KokoroOnnxTTSAdapter(
+            model_path=Path(args.kokoro_model),
+            voices_path=Path(args.kokoro_voices),
+        )
+    return SyntheticTTSAdapter()
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
-        description="Local deterministic MP4 render CLI requiring real scene-specific footage."
+        description="Local deterministic MP4 render CLI requiring real scene-specific visuals."
     )
     parser.add_argument(
         "--visuals",
-        choices=("pexels", "veo", "fal", "local_footage"),
+        choices=_ALL_VISUAL_CHOICES,
         default="",
         help="Real visual provider (or set VISUAL_PROVIDER env var; synthetic is forbidden).",
     )
-    parser.add_argument("--visual-model", default="", help="Optional model ID for veo/fal.")
+    parser.add_argument("--visual-model", default="", help="Optional model ID override.")
     parser.add_argument("--visual-local-dir", default="", help="Local directory for local_footage.")
+    parser.add_argument(
+        "--tts",
+        choices=("voicestudio", "kokoro", "piper", "synthetic"),
+        default="synthetic",
+    )
+    parser.add_argument("--voicestudio-url", default="")
+    parser.add_argument("--voicestudio-model", default="")
+    parser.add_argument("--piper-model", default="")
+    parser.add_argument("--kokoro-model", default="")
+    parser.add_argument("--kokoro-voices", default="")
     parser.add_argument(
         "--out-dir",
         default="./scratch/demo_render",
@@ -128,8 +180,11 @@ def main(argv: Sequence[str] | None = None) -> int:
     if args.visual_local_dir:
         overrides["visual_local_dir"] = Path(args.visual_local_dir)
     visual_cfg = base_cfg.model_copy(update=overrides)
+    selected = (
+        str(args.visuals) if args.visuals else (visual_cfg.visual_provider or "")
+    ).strip().lower()
     visuals = build_visual_adapter(
-        provider=str(args.visuals) if args.visuals else None,
+        provider=selected or None,
         settings=visual_cfg,
         app_env="production",
         allow_synthetic=False,
@@ -140,14 +195,17 @@ def main(argv: Sequence[str] | None = None) -> int:
     storage = LocalObjectStorageAdapter(root_dir=store_dir, bucket="local-demo")
     storage.ensure_bucket()
 
+    require_video = selected in _VIDEO_ONLY_PROVIDERS or (
+        selected in {"muapi", "open_gen_ai"} and visual_cfg.muapi_mode != "t2i"
+    )
     pipeline = MediaProductionPipeline(
-        tts=SyntheticTTSAdapter(),
+        tts=_build_tts(args, visual_cfg),
         aligner=ProportionalAlignmentAdapter(),
         visuals=visuals,
         bgm=SyntheticBGMAdapter(),
         storage=storage,
         allow_placeholder_visuals=False,
-        require_video_visuals=True,
+        require_video_visuals=require_video,
         platform_git_sha="real-visual-demo",
     )
 
@@ -161,7 +219,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     )
 
     qa = result.qa_report
-    print("\n=== Deterministic Media Production Demo (Real Footage Verified) ===\n")
+    print("\n=== Deterministic Media Production Demo (Real Visuals Verified) ===\n")
     print(f"Final MP4       : {result.final_video_path}")
     print(f"Contact Sheet   : {result.contact_sheet_path}")
     print(f"Video Encoder   : {result.render_result.video_encoder}")
@@ -170,13 +228,12 @@ def main(argv: Sequence[str] | None = None) -> int:
     print(f"A/V Sync Delta  : {qa.av_sync_delta_ms:.2f} ms (limit < 100.0 ms)")
     print(f"Integrated LUFS : {qa.integrated_lufs} LUFS (target -14.0 LUFS)")
     print(f"QA Passed       : {qa.passed}")
-    vis_ok = result.visual_validation.passed if result.visual_validation else False
-    print(f"Visual Validated: {vis_ok}")
+    print(f"Visual Validated: {result.visual_validation.passed if result.visual_validation else False}")
     for vis in result.scene_visual_results:
         print(
             f"  Scene {vis.scene_index}: provider={vis.source_provider} "
             f"asset={vis.provider_asset_id} {vis.width}x{vis.height} "
-            f"({vis.duration_sec}s) -> {vis.asset_path}"
+            f"({vis.media_type}) -> {vis.asset_path}"
         )
     print(f"Video SHA-256   : {result.final_video_ref.sha256_hash}")
     print(f"Manifest SHA-256: {result.manifest_sha256}\n")

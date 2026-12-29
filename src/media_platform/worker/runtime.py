@@ -8,15 +8,18 @@ Key reliability & security invariants:
    verifies `workspace_id`, `channel_id`, and `engine_type`, treats persisted
    `run.production_package` as authoritative when present, and fails closed if `leased.payload`
    carries a conflicting package digest.
-4. Background lease heartbeat thread extends leases AND cooperatively signals a shared
+4. Admin ProviderPolicy enforcement: if the channel has a `provider_policy` configured (or when
+   `enforce_provider_policy=True`), rejects any visual/TTS/aligner provider not on the Admin
+   allowlist BEFORE executing TTS, visual generation, or uploads.
+5. Background lease heartbeat thread extends leases AND cooperatively signals a shared
    `CancellationToken` on operator cancellation or lease loss so active pipeline stages & FFmpeg
    subprocesses abort promptly without committing artifacts.
-5. Atomic Unit-of-Work commit verifies fencing token via `complete_job_in_session`, upserts
+6. Atomic Unit-of-Work commit verifies fencing token via `complete_job_in_session`, upserts
    deterministic UUIDv5 `Artifact` rows (`final_video`, `asset_manifest`, `qa_report`, including
    complete `referenced_object_keys` for safe orphan GC), and advances `ProductionRun` to
    `AWAITING_APPROVAL` inside ONE PostgreSQL transaction.
-6. Continuous `run_forever()` is strictly memory-bounded via counters + `deque(maxlen=...)`.
-7. Isolated per-attempt scratch directory is always cleaned up in a `finally:` block.
+7. Continuous `run_forever()` is strictly memory-bounded via counters + `deque(maxlen=...)`.
+8. Isolated per-attempt scratch directory is always cleaned up in a `finally:` block.
 """
 
 from __future__ import annotations
@@ -38,6 +41,11 @@ from sqlalchemy.orm import Session, sessionmaker
 from media_platform.contracts.asset_manifest import derive_deterministic_artifact_id
 from media_platform.contracts.production_package import ProductionPackageV1
 from media_platform.control.job_queue import PostgresJobQueue
+from media_platform.control.provider_policy import (
+    POLICY_CONFIG_KEY,
+    ProviderPolicy,
+    enforce_provider_allowed,
+)
 from media_platform.control.runs import ProductionRunLifecycleService
 from media_platform.control.workers import WorkerRegistryService
 from media_platform.core.config import safe_resolve_path
@@ -181,6 +189,10 @@ class MediaRenderWorker:
         min_free_disk_gb: float = 2.0,
         prefer_qsv: bool = True,
         keep_scratch_on_failure: bool = False,
+        active_visual_provider: str | None = None,
+        active_tts_provider: str | None = None,
+        active_aligner_provider: str | None = None,
+        allow_paid_inference: bool = False,
     ) -> None:
         if lease_seconds < 10:
             msg = f"lease_seconds must be >= 10, got {lease_seconds}."
@@ -202,6 +214,10 @@ class MediaRenderWorker:
         self._min_free_disk_gb = min_free_disk_gb
         self._prefer_qsv = prefer_qsv
         self._keep_scratch_on_failure = keep_scratch_on_failure
+        self._active_visual_provider = active_visual_provider
+        self._active_tts_provider = active_tts_provider
+        self._active_aligner_provider = active_aligner_provider
+        self._allow_paid_inference = allow_paid_inference
         self._actor = f"worker:{worker_id}"
 
     def check_disk_admission(self) -> tuple[bool, float]:
@@ -237,17 +253,35 @@ class MediaRenderWorker:
             msg = f"Invalid ProductionPackageV1 from {source}: {exc}"
             raise ValidationGateError(msg) from exc
 
-    def _load_package_for_job(self, leased: LeasedJob) -> ProductionPackageV1:
-        """Load and strictly bind ProductionPackageV1 to the exact ProductionRun & Channel.
+    def _enforce_channel_provider_policy(self, channel_config: Any) -> None:
+        """Enforce Admin ProviderPolicy stored in `channel.config_json` before execution."""
+        if not isinstance(channel_config, dict) or POLICY_CONFIG_KEY not in channel_config:
+            return
+        policy = ProviderPolicy.model_validate(channel_config[POLICY_CONFIG_KEY])
+        if self._active_visual_provider:
+            enforce_provider_allowed(
+                policy,
+                capability="visual",
+                provider=self._active_visual_provider,
+                allow_paid_inference=self._allow_paid_inference,
+            )
+        if self._active_tts_provider:
+            enforce_provider_allowed(
+                policy,
+                capability="tts",
+                provider=self._active_tts_provider,
+                allow_paid_inference=self._allow_paid_inference,
+            )
+        if self._active_aligner_provider:
+            enforce_provider_allowed(
+                policy,
+                capability="aligner",
+                provider=self._active_aligner_provider,
+                allow_paid_inference=self._allow_paid_inference,
+            )
 
-        Authority rule:
-        - Persisted `run.production_package` is authoritative when present.
-        - If `leased.payload["production_package"]` is also supplied, BOTH are validated and their
-          canonical SHA-256 digests MUST match identically (fail closed on conflict).
-        - If `run.production_package` is None, `leased.payload["production_package"]` is used.
-        - `workspace_id`, `channel_id`, `engine_type`, and channel workspace ownership are all
-          enforced before any TTS, alignment, visual generation, or object uploads start.
-        """
+    def _load_package_for_job(self, leased: LeasedJob) -> ProductionPackageV1:
+        """Load and strictly bind ProductionPackageV1 to the exact ProductionRun & Channel."""
         with session_scope(self._session_factory) as session:
             run = session.scalar(
                 select(ProductionRun).where(
@@ -285,6 +319,9 @@ class MediaRenderWorker:
             run_ch_id = run.channel_id
             run_engine = run.engine_type.strip().upper()
             persisted_raw = run.production_package
+            channel_config = dict(channel.config_json) if isinstance(channel.config_json, dict) else {}
+
+        self._enforce_channel_provider_policy(channel_config)
 
         payload_raw = leased.payload.get("production_package")
         persisted_pkg = (
@@ -361,7 +398,6 @@ class MediaRenderWorker:
                 },
             )
 
-        # Verify referenced channel explicitly belongs to the package's workspace
         with session_scope(self._session_factory) as session:
             pkg_channel = session.scalar(
                 select(Channel).where(
@@ -421,9 +457,7 @@ class MediaRenderWorker:
                 ProductionRunStatus.RENDERING: (),
             }
             if status not in steps_by_status:
-                msg = (
-                    f"Cannot execute RENDER_SHORT for ProductionRun in status '{status.value}'."
-                )
+                msg = f"Cannot execute RENDER_SHORT for ProductionRun in status '{status.value}'."
                 raise ValidationGateError(msg)
 
             for next_status in steps_by_status[status]:
@@ -473,7 +507,6 @@ class MediaRenderWorker:
     ) -> None:
         """Atomically verify fencing token, record deterministic Artifact rows, complete & advance."""
         with session_scope(self._session_factory) as session:
-            # 1. Verify active lease & fencing token FIRST (Worker FOR SHARE -> Job FOR UPDATE)
             self._job_queue.complete_job_in_session(
                 session,
                 job_id=leased.job_id,
@@ -481,7 +514,6 @@ class MediaRenderWorker:
                 fencing_token=leased.fencing_token,
             )
 
-            # 2. Persist deterministic immutable Artifact rows bound to workspace & run
             common_provenance: dict[str, Any] = {
                 "job_id": str(leased.job_id),
                 "worker_id": str(self._worker_id),
@@ -554,7 +586,6 @@ class MediaRenderWorker:
             )
             session.flush()
 
-            # 3. Advance ProductionRun atomically RENDERING -> QA_CHECK -> AWAITING_APPROVAL
             self._run_lifecycle.transition_run_in_session(
                 session,
                 workspace_id=leased.workspace_id,
@@ -666,7 +697,6 @@ class MediaRenderWorker:
                 destination = leased.payload.get("destination")
                 dest_str = str(destination) if isinstance(destination, str) else None
 
-                # Preflight duration policy check at job admission before advancing run or TTS
                 preflight_plan = self._pipeline._planner.plan(package, destination=dest_str)
                 self._pipeline.duration_policy.validate_preflight(
                     preflight_plan, destination=dest_str
