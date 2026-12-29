@@ -5,8 +5,11 @@ NEVER falls back to synthetic geometric placeholders. Supports Open-Generative-A
 VoiceStudio/Kokoro/Piper TTS.
 
 Usage:
-    $env:VISUAL_PROVIDER="sd_cpp"; uv run --active python scripts/demo_render_short.py --tts voicestudio
-    $env:VISUAL_PROVIDER="pexels"; $env:PEXELS_API_KEY="..."; uv run --active python scripts/demo_render_short.py
+    $env:VISUAL_PROVIDER="sd_cpp"
+    uv run --active python scripts/demo_render_short.py --tts voicestudio
+
+    $env:VISUAL_PROVIDER="pexels"; $env:PEXELS_API_KEY="..."
+    uv run --active python scripts/demo_render_short.py
 """
 
 from __future__ import annotations
@@ -177,7 +180,9 @@ def main(argv: Sequence[str] | None = None) -> int:
     if args.visual_local_dir:
         overrides["visual_local_dir"] = Path(args.visual_local_dir)
     visual_cfg = base_cfg.model_copy(update=overrides)
-    selected = (str(args.visuals) if args.visuals else (visual_cfg.visual_provider or "")).strip().lower()
+    selected = (
+        str(args.visuals) if args.visuals else (visual_cfg.visual_provider or "")
+    ).strip().lower()
     visuals = build_visual_adapter(
         provider=selected or None,
         settings=visual_cfg,

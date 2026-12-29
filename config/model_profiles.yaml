@@ -46,7 +46,6 @@ profiles:
     timeout_seconds: 30
     temperature: 0.5
     fallback_profiles:
-      - freellmapi_free
       - local_ollama
 
   gemini_flash_paid:

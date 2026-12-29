@@ -168,13 +168,15 @@ class ProviderPolicy(BaseModel):
             )
             raise ValueError(msg)
 
-        if self.visual_mode in {"HYBRID_KEYFRAME_I2V", "FULL_AI_VIDEO", "STOCK_OR_LOCAL_VIDEO"}:
-            if self.primary_video_provider not in allowed_vis:
-                msg = (
-                    f"primary_video_provider '{self.primary_video_provider}' must be in "
-                    f"allowed_visual_providers={list(self.allowed_visual_providers)}."
-                )
-                raise ValueError(msg)
+        if (
+            self.visual_mode in {"HYBRID_KEYFRAME_I2V", "FULL_AI_VIDEO", "STOCK_OR_LOCAL_VIDEO"}
+            and self.primary_video_provider not in allowed_vis
+        ):
+            msg = (
+                f"primary_video_provider '{self.primary_video_provider}' must be in "
+                f"allowed_visual_providers={list(self.allowed_visual_providers)}."
+            )
+            raise ValueError(msg)
 
         for fb in self.allowed_fallback_order:
             if fb not in allowed_vis:
@@ -280,13 +282,12 @@ def enforce_provider_allowed(
                 f"({list(policy.allowed_aligners)})."
             )
             raise SecurityViolationError(msg, context={"capability": capability, "provider": norm})
-    elif capability == "llm":
-        if norm not in set(policy.allowed_llm_providers):
-            msg = (
-                f"LLM provider '{norm}' is blocked by Admin ProviderPolicy allowlist "
-                f"({list(policy.allowed_llm_providers)})."
-            )
-            raise SecurityViolationError(msg, context={"capability": capability, "provider": norm})
+    elif capability == "llm" and norm not in set(policy.allowed_llm_providers):
+        msg = (
+            f"LLM provider '{norm}' is blocked by Admin ProviderPolicy allowlist "
+            f"({list(policy.allowed_llm_providers)})."
+        )
+        raise SecurityViolationError(msg, context={"capability": capability, "provider": norm})
 
 
 class ProviderPolicyService:

@@ -386,7 +386,9 @@ class StableDiffusionCppAdapter:
             target_duration_sec=target_duration_sec,
             scene_context=scene_context,
         )
-        seed = int(hashlib.sha256(f"{scene_index}:{spec.cinematic_prompt}".encode()).hexdigest()[:8], 16)
+        seed = int(
+            hashlib.sha256(f"{scene_index}:{spec.cinematic_prompt}".encode()).hexdigest()[:8], 16
+        )
         png_path = output_path.with_suffix(".png")
         png_path.parent.mkdir(parents=True, exist_ok=True)
         tmp_png = png_path.with_name(f".{png_path.name}.{uuid.uuid4().hex[:10]}.tmp.png")
@@ -559,7 +561,11 @@ class MuApiVisualAdapter:
             msg = f"MuAPI upload_file failed (HTTP {resp.status_code}): {resp.text[:300]}"
             raise ValidationGateError(msg)
         data = resp.json()
-        url = str(data.get("url") or data.get("file_url") or "").strip() if isinstance(data, dict) else ""
+        url = (
+            str(data.get("url") or data.get("file_url") or "").strip()
+            if isinstance(data, dict)
+            else ""
+        )
         if not url:
             msg = "MuAPI upload_file response missing hosted URL."
             raise ValidationGateError(msg)
@@ -810,7 +816,10 @@ class Wan2GPAdapter:
         dest_path: Path,
         start_frame_path: Path | None,
     ) -> str:
-        assert self._mcp_url is not None
+        if not self._mcp_url:
+            msg = "Wan2GPAdapter requires WANGP_MCP_URL for remote MCP execution."
+            raise ValidationGateError(msg)
+        mcp_url = self._mcp_url
         req_id = f"wangp-{uuid.uuid4().hex[:10]}"
         rpc_body: dict[str, Any] = {
             "jsonrpc": "2.0",
@@ -831,7 +840,7 @@ class Wan2GPAdapter:
             resp_json = _request_json_with_retries(
                 client,
                 "POST",
-                self._mcp_url,
+                mcp_url,
                 headers={"Content-Type": "application/json", "Accept": "application/json"},
                 json_body=rpc_body,
                 max_retries=1,
@@ -851,7 +860,9 @@ class Wan2GPAdapter:
                 raise ValidationGateError(msg)
 
             if output_url.startswith(("http://", "https://")):
-                _download_binary_atomic(client, output_url, dest_path, provider_name="Wan2GPAdapter")
+                _download_binary_atomic(
+                    client, output_url, dest_path, provider_name="Wan2GPAdapter"
+                )
             else:
                 src_file = Path(output_url)
                 if not src_file.is_file():
@@ -869,8 +880,11 @@ class Wan2GPAdapter:
         dest_path: Path,
         start_frame_path: Path | None,
     ) -> str:
-        assert self._wangp_dir is not None
-        wgp_script = self._wangp_dir / "wgp.py"
+        if self._wangp_dir is None:
+            msg = "Wan2GPAdapter requires WANGP_DIR for local CLI execution."
+            raise ValidationGateError(msg)
+        wangp_dir = self._wangp_dir
+        wgp_script = wangp_dir / "wgp.py"
         if not wgp_script.is_file():
             msg = f"Wan2GP script not found at {wgp_script}."
             raise ValidationGateError(msg)
@@ -878,8 +892,8 @@ class Wan2GPAdapter:
         py_exe = self._python_bin
         if not py_exe:
             for cand in (
-                self._wangp_dir / "venv" / "Scripts" / "python.exe",
-                self._wangp_dir / "venv" / "bin" / "python",
+                wangp_dir / "venv" / "Scripts" / "python.exe",
+                wangp_dir / "venv" / "bin" / "python",
             ):
                 if cand.is_file():
                     py_exe = str(cand)
@@ -906,7 +920,7 @@ class Wan2GPAdapter:
         try:
             proc = subprocess.run(
                 [py_exe, str(wgp_script), "--process", str(settings_path)],
-                cwd=str(self._wangp_dir),
+                cwd=str(wangp_dir),
                 capture_output=True,
                 text=True,
                 timeout=self._timeout_sec,
@@ -920,7 +934,9 @@ class Wan2GPAdapter:
                 )
                 raise ValidationGateError(msg)
             videos = sorted(
-                p for p in out_dir.rglob("*") if p.is_file() and p.suffix.lower() in _VIDEO_EXTENSIONS
+                p
+                for p in out_dir.rglob("*")
+                if p.is_file() and p.suffix.lower() in _VIDEO_EXTENSIONS
             )
             if not videos:
                 msg = f"Wan2GP CLI completed without emitting a video file in {out_dir}."
