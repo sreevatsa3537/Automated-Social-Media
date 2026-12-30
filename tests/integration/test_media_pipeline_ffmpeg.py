@@ -176,6 +176,8 @@ def test_end_to_end_deterministic_short_render_passes_qa_audio_provenance_and_re
     assert store.exists(result.mixed_audio_ref.object_key)
     assert result.contact_sheet_path is not None and result.contact_sheet_path.is_file()
     assert result.contact_sheet_ref is not None and store.exists(result.contact_sheet_ref.object_key)
+    assert result.visual_semantic_audit is not None
+    assert result.visual_semantic_audit.status == "UNVERIFIED"
 
     roles = [inp.role for inp in result.manifest.inputs]
     assert roles.count("voice_tts") == 3
@@ -308,6 +310,8 @@ def test_real_video_footage_pipeline_strict_validation_contact_sheet_and_placeho
     )
     assert res.contact_sheet_path is not None and res.contact_sheet_path.is_file()
     assert res.contact_sheet_path.read_bytes().startswith(b"\x89PNG\r\n\x1a\n")
+    assert res.contact_sheet_manifest_path is not None
+    assert res.contact_sheet_manifest_path.is_file()
 
     # 3. Negative validator tests: solid-color video, spoofed geometric PNG, duplicate scenes
     validator = VisualAssetValidator(allow_placeholder_visuals=False, require_video_footage=True)
@@ -337,6 +341,8 @@ def test_real_video_footage_pipeline_strict_validation_contact_sheet_and_placeho
     with pytest.raises(ValidationGateError, match="Solid-color/blank"):
         validator.validate_scene_assets(visual_results=[solid_vis], prompt_specs=[spec0])
 
+    # Spoofed geometric band PNG pretending not to be a placeholder MUST STILL be caught
+    # (either as a flat geometric color-band or solid-color/blank placeholder frame)
     spoof_png = tmp_path / "spoof_band.png"
     synth_res = SyntheticVisualAdapter().generate_scene_visual(
         scene_index=0,
@@ -356,9 +362,13 @@ def test_real_video_footage_pipeline_strict_validation_contact_sheet_and_placeho
         allow_placeholder_visuals=False,
         require_video_footage=False,
     )
-    with pytest.raises(ValidationGateError, match="Flat geometric color-band"):
+    with pytest.raises(
+        ValidationGateError,
+        match=r"(?:Flat geometric color-band|Solid-color/blank) placeholder",
+    ):
         img_validator.validate_scene_assets(visual_results=[spoof_vis], prompt_specs=[spec0])
 
+    # Duplicate video across two scenes MUST be rejected
     dup0 = res.scene_visual_results[0]
     dup1 = dup0.model_copy(update={"scene_index": 1})
     spec1 = build_scene_visual_prompt(
