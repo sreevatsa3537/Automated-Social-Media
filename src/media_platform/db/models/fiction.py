@@ -1,4 +1,4 @@
-"""Phase 3 Fiction Engine relational Story Bible & epistemic state SQLAlchemy 2.0 models."""
+"""Phase 3+ Fiction Engine relational Story Bible & epistemic state SQLAlchemy 2.0 models."""
 
 from __future__ import annotations
 
@@ -25,6 +25,7 @@ from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.dialects.postgresql import UUID as PG_UUID
 from sqlalchemy.orm import Mapped, mapped_column
 
+from media_platform.core.constants import MAX_FILM_DURATION_SEC
 from media_platform.db.models.core import Base
 
 
@@ -51,7 +52,7 @@ class CharacterRole(StrEnum):
 
 
 class FactCategory(StrEnum):
-    SECRET = "SECRET"  # noqa: S105
+    SECRET = "SECRET"
     CLUE = "CLUE"
     EVENT = "EVENT"
     RULE = "RULE"
@@ -66,7 +67,7 @@ class EpistemicState(StrEnum):
 
 
 class StorySeries(Base):
-    """Serialized fiction series belonging to a workspace channel."""
+    """Serialized fiction series with persistent narrator lock, visual bible & <=300s cap."""
 
     __tablename__ = "story_series"
 
@@ -93,6 +94,22 @@ class StorySeries(Base):
     )
     total_planned_episodes: Mapped[int] = mapped_column(
         Integer, nullable=False, default=10, server_default=text("10")
+    )
+    narrator_tts_provider: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    narrator_tts_model: Mapped[str | None] = mapped_column(String(128), nullable=True)
+    narrator_voice_profile_id: Mapped[str | None] = mapped_column(String(128), nullable=True)
+    voice_seed: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    voice_instructions: Mapped[str] = mapped_column(
+        Text, nullable=False, default="", server_default=text("''")
+    )
+    visual_continuity_json: Mapped[dict[str, Any]] = mapped_column(
+        JSONB, nullable=False, default=dict, server_default=text("'{}'::jsonb")
+    )
+    max_film_duration_sec: Mapped[int] = mapped_column(
+        Integer,
+        nullable=False,
+        default=MAX_FILM_DURATION_SEC,
+        server_default=text("300"),
     )
     status: Mapped[str] = mapped_column(
         String(32),
@@ -123,6 +140,14 @@ class StorySeries(Base):
         CheckConstraint(
             "status IN ('PLANNING', 'ACTIVE', 'COMPLETED', 'ARCHIVED')",
             name="ck_story_series_status",
+        ),
+        CheckConstraint(
+            "max_film_duration_sec >= 1 AND max_film_duration_sec <= 300",
+            name="ck_story_series_max_film_dur_bounds",
+        ),
+        CheckConstraint(
+            "voice_seed IS NULL OR voice_seed >= 0",
+            name="ck_story_series_voice_seed_nonneg",
         ),
         Index("ix_story_series_workspace_id", "workspace_id"),
         Index("ix_story_series_channel_id", "channel_id"),
@@ -196,7 +221,7 @@ class StoryCharacter(Base):
 
 
 class StoryEpisode(Base):
-    """Single episode record storing outline, cast/reveals, validated script draft, and hash."""
+    """Single episode storing outline, cast/reveals, visual overrides, target duration & script."""
 
     __tablename__ = "story_episodes"
 
@@ -221,6 +246,12 @@ class StoryEpisode(Base):
     )
     facts_to_reveal_json: Mapped[list[str]] = mapped_column(
         JSONB, nullable=False, default=list, server_default=text("'[]'::jsonb")
+    )
+    visual_continuity_override_json: Mapped[dict[str, Any] | None] = mapped_column(
+        JSONB, nullable=True
+    )
+    target_duration_sec: Mapped[int] = mapped_column(
+        Integer, nullable=False, default=60, server_default=text("60")
     )
     status: Mapped[str] = mapped_column(
         String(32),
@@ -255,6 +286,10 @@ class StoryEpisode(Base):
         CheckConstraint(
             "status IN ('OUTLINED', 'SCRIPTED', 'VALIDATED', 'PRODUCED', 'PUBLISHED')",
             name="ck_story_episodes_status",
+        ),
+        CheckConstraint(
+            "target_duration_sec >= 1 AND target_duration_sec <= 300",
+            name="ck_story_episodes_target_dur_bounds",
         ),
         Index("ix_story_episodes_series_id", "series_id"),
     )

@@ -4,13 +4,12 @@ Key reliability & security invariants:
 1. Disk admission guard prevents claiming render jobs when free scratch space is below threshold.
 2. Serialized authenticated claim executes `WorkerRegistryService.authenticate_worker_in_session`
    (`FOR UPDATE`) and `PostgresJobQueue.claim_next_job_in_session` in the same DB transaction.
-3. Strict ProductionRun <-> ProductionPackageV1 binding: loads `ProductionRun` + `Channel`,
+3. Strict ProductionRun <-> ProductionPackage (v1/v2) binding: loads `ProductionRun` + `Channel`,
    verifies `workspace_id`, `channel_id`, and `engine_type`, treats persisted
-   `run.production_package` as authoritative when present, and fails closed if `leased.payload`
-   carries a conflicting package digest.
-4. Admin ProviderPolicy enforcement: if the channel has a `provider_policy` configured (or when
-   `enforce_provider_policy=True`), rejects any visual/TTS/aligner provider not on the Admin
-   allowlist BEFORE executing TTS, visual generation, or uploads.
+   `run.production_package` as authoritative immutable settings snapshot when present, and fails
+   closed if `leased.payload` carries a conflicting package digest.
+4. Admin ProviderPolicy enforcement: if the channel has a `provider_policy` configured, rejects
+   any visual/TTS/aligner provider not on the Admin allowlist BEFORE execution.
 5. Background lease heartbeat thread extends leases AND cooperatively signals a shared
    `CancellationToken` on operator cancellation or lease loss so active pipeline stages & FFmpeg
    subprocesses abort promptly without committing artifacts.
@@ -39,7 +38,11 @@ from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.orm import Session, sessionmaker
 
 from media_platform.contracts.asset_manifest import derive_deterministic_artifact_id
-from media_platform.contracts.production_package import ProductionPackageV1
+from media_platform.contracts.production_package import (
+    ProductionPackage,
+    ProductionPackageV2,
+    parse_production_package,
+)
 from media_platform.control.job_queue import PostgresJobQueue
 from media_platform.control.provider_policy import (
     POLICY_CONFIG_KEY,
@@ -49,6 +52,7 @@ from media_platform.control.provider_policy import (
 from media_platform.control.runs import ProductionRunLifecycleService
 from media_platform.control.workers import WorkerRegistryService
 from media_platform.core.config import safe_resolve_path
+from media_platform.core.constants import MAX_FILM_DURATION_SEC
 from media_platform.core.errors import (
     BudgetEnforcementError,
     PlatformError,
@@ -243,14 +247,14 @@ class MediaRenderWorker:
         )
         return probe
 
-    def _validate_package_dict(self, raw_pkg: Any, *, source: str) -> ProductionPackageV1:
+    def _validate_package_dict(self, raw_pkg: Any, *, source: str) -> ProductionPackage:
         if not isinstance(raw_pkg, dict):
-            msg = f"Expected dict for ProductionPackageV1 from {source}."
+            msg = f"Expected dict for ProductionPackage from {source}."
             raise ValidationGateError(msg)
         try:
-            return ProductionPackageV1.model_validate(raw_pkg)
-        except ValidationError as exc:
-            msg = f"Invalid ProductionPackageV1 from {source}: {exc}"
+            return parse_production_package(raw_pkg)
+        except (ValidationError, ValueError) as exc:
+            msg = f"Invalid ProductionPackage from {source}: {exc}"
             raise ValidationGateError(msg) from exc
 
     def _enforce_channel_provider_policy(self, channel_config: Any) -> None:
@@ -280,8 +284,8 @@ class MediaRenderWorker:
                 allow_paid_inference=self._allow_paid_inference,
             )
 
-    def _load_package_for_job(self, leased: LeasedJob) -> ProductionPackageV1:
-        """Load and strictly bind ProductionPackageV1 to the exact ProductionRun & Channel."""
+    def _load_package_for_job(self, leased: LeasedJob) -> ProductionPackage:
+        """Load immutable ProductionPackage (v1/v2) strictly bound to ProductionRun & Channel."""
         with session_scope(self._session_factory) as session:
             run = session.scalar(
                 select(ProductionRun).where(
@@ -358,21 +362,30 @@ class MediaRenderWorker:
             package = payload_pkg
         else:
             msg = (
-                f"Job {leased.job_id} missing ProductionPackageV1 in both "
+                f"Job {leased.job_id} missing ProductionPackage in both "
                 "ProductionRun.production_package and job payload."
+            )
+            raise ValidationGateError(msg)
+
+        if isinstance(package, ProductionPackageV2) and (
+            package.max_film_duration_sec > MAX_FILM_DURATION_SEC
+        ):
+            msg = (
+                f"Package max_film_duration_sec ({package.max_film_duration_sec}s) exceeds "
+                f"hard cap ({MAX_FILM_DURATION_SEC}s)."
             )
             raise ValidationGateError(msg)
 
         if package.workspace_id != run_ws_id or package.workspace_id != leased.workspace_id:
             msg = (
-                "Cross-workspace ProductionPackageV1 mismatch: "
+                "Cross-workspace ProductionPackage mismatch: "
                 f"package.workspace_id={package.workspace_id} != run.workspace_id={run_ws_id}"
             )
             raise SecurityViolationError(msg)
 
         if package.channel_id != run_ch_id:
             msg = (
-                "ProductionPackageV1 channel mismatch: "
+                "ProductionPackage channel mismatch: "
                 f"package.channel_id={package.channel_id} != run.channel_id={run_ch_id}"
             )
             raise SecurityViolationError(
@@ -386,7 +399,7 @@ class MediaRenderWorker:
 
         if package.engine_type.strip().upper() != run_engine:
             msg = (
-                "ProductionPackageV1 engine_type mismatch: "
+                "ProductionPackage engine_type mismatch: "
                 f"package.engine_type='{package.engine_type}' != run.engine_type='{run_engine}'"
             )
             raise ValidationGateError(

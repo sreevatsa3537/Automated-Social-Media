@@ -11,7 +11,13 @@ from typing import Literal
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from media_platform.contracts.asset_manifest import AssetManifestV2
-from media_platform.ports.media import SceneVisualResult
+from media_platform.contracts.production_package import (
+    NarratorVoiceConfig,
+    SceneContinuityMetadata,
+    VisualContinuitySpec,
+)
+from media_platform.core.constants import MAX_FILM_DURATION_SEC
+from media_platform.ports.media import SceneVisualResult, VisualSemanticAuditReport
 from media_platform.ports.storage import ArtifactRef, validate_sha256_hex
 from media_platform.production.visual_validation import VisualValidationSummary
 
@@ -28,21 +34,29 @@ class PlannedScene(BaseModel):
     transition_in: Literal["cut", "fade", "dissolve"]
     min_duration_sec: float = Field(gt=0.0, le=30.0)
     transition_duration_sec: float = Field(ge=0.0, le=2.0)
+    continuity: SceneContinuityMetadata | None = None
 
 
 class SceneBuildPlan(BaseModel):
-    """Deterministic production plan derived solely from ProductionPackageV1."""
+    """Deterministic production plan derived from ProductionPackageV1 or ProductionPackageV2."""
 
     model_config = ConfigDict(frozen=True, extra="forbid")
 
     workspace_id: uuid.UUID
     channel_id: uuid.UUID
     source_reference_id: str = Field(min_length=1, max_length=128)
+    package_schema_version: Literal["1.0", "2.0"] = "1.0"
     production_package_sha256: str = Field(min_length=64, max_length=64)
     width: int = Field(default=1080, ge=360, le=3840)
     height: int = Field(default=1920, ge=640, le=3840)
     fps: int = Field(default=30, ge=24, le=60)
-    voice_id: str = Field(min_length=1, max_length=64)
+    voice_id: str = Field(min_length=1, max_length=128)
+    narrator: NarratorVoiceConfig | None = None
+    visual_continuity: VisualContinuitySpec | None = None
+    target_duration_sec: int | None = Field(default=None, ge=1, le=MAX_FILM_DURATION_SEC)
+    max_film_duration_sec: int = Field(
+        default=MAX_FILM_DURATION_SEC, ge=1, le=MAX_FILM_DURATION_SEC
+    )
     bgm_mood: str = Field(min_length=1, max_length=64)
     target_lufs: float = Field(ge=-24.0, le=-10.0)
     subtitle_margin_v: int = Field(ge=420, le=900)
@@ -79,7 +93,7 @@ class AudioMixResult(BaseModel):
     duration_sec: float = Field(gt=0.0)
     sha256_hash: str = Field(min_length=64, max_length=64)
     target_lufs: float
-    bgm_volume: float = Field(default=0.28, ge=0.0, le=2.0)
+    bgm_volume: float = Field(default=0.10, ge=0.0, le=2.0)
     sample_rate_hz: int = Field(default=48_000, ge=8000, le=96000)
     pass1_stats: LoudnessStats
     filtergraph_sha256: str = Field(min_length=64, max_length=64)
@@ -115,7 +129,7 @@ class RenderResult(BaseModel):
 
 
 class TechnicalQAReport(BaseModel):
-    """Structured ffprobe + EBU R128 + black/silence technical QA verdict."""
+    """Structured ffprobe + EBU R128 + black/silence + <=300s duration technical QA verdict."""
 
     model_config = ConfigDict(frozen=True, extra="forbid")
 
@@ -141,7 +155,7 @@ class TechnicalQAReport(BaseModel):
             sort_keys=True,
             separators=(",", ":"),
             ensure_ascii=True,
-        ).encode("utf-8")
+        ).encode()
         return hashlib.sha256(raw).hexdigest()
 
 
@@ -165,8 +179,10 @@ class ProductionResult(BaseModel):
     render_result: RenderResult
     uploaded_input_refs: tuple[ArtifactRef, ...]
     visual_validation: VisualValidationSummary | None = None
+    visual_semantic_audit: VisualSemanticAuditReport | None = None
     contact_sheet_path: Path | None = None
     contact_sheet_ref: ArtifactRef | None = None
+    contact_sheet_manifest_path: Path | None = None
     scene_visual_results: tuple[SceneVisualResult, ...] = Field(default_factory=tuple)
 
     def all_uploaded_object_keys(self) -> list[str]:

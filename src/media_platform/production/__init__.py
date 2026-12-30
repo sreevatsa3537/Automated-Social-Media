@@ -1,9 +1,10 @@
-"""Phase 4 Production Plane: deterministic media planning, validation, mixing, render, and QA."""
+"""Phase 4 Production Plane: deterministic planning, validation, mixing, render, and QA."""
 
 from media_platform.production.audio import (
     FFmpegAudioMixer,
     build_padded_voice_track,
     parse_loudnorm_json,
+    split_continuous_narration_to_scenes,
 )
 from media_platform.production.cancellation import (
     CancellationToken,
@@ -22,6 +23,7 @@ from media_platform.production.planner import (
 )
 from media_platform.production.policy import (
     DEFAULT_DURATION_POLICY,
+    FILM_DURATION_POLICY,
     ProductionDurationPolicy,
 )
 from media_platform.production.qa import (
@@ -57,6 +59,7 @@ from media_platform.production.visual_validation import (
     VisualValidationSummary,
     evaluate_semantic_relevance,
     generate_visual_contact_sheet,
+    run_visual_semantic_audit,
 )
 
 __all__ = [
@@ -65,6 +68,7 @@ __all__ = [
     "DEFAULT_HEIGHT",
     "DEFAULT_TRANSITION_SEC",
     "DEFAULT_WIDTH",
+    "FILM_DURATION_POLICY",
     "MIN_SUBTITLE_MARGIN_V",
     "AudioMixResult",
     "CancellationToken",
@@ -99,5 +103,7 @@ __all__ = [
     "parse_silencedetect_max_sec",
     "resolve_scene_timings",
     "run_cancellable_subprocess",
+    "run_visual_semantic_audit",
     "sanitize_ass_text",
+    "split_continuous_narration_to_scenes",
 ]

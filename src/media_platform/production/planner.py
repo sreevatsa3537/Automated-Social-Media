@@ -4,7 +4,12 @@ from __future__ import annotations
 
 from collections.abc import Sequence
 
-from media_platform.contracts.production_package import ProductionPackageV1
+from media_platform.contracts.production_package import (
+    ProductionPackage,
+    ProductionPackageV2,
+    SceneDirectiveV2,
+)
+from media_platform.core.constants import MAX_FILM_DURATION_SEC
 from media_platform.core.errors import ValidationGateError
 from media_platform.production.policy import DEFAULT_DURATION_POLICY, ProductionDurationPolicy
 from media_platform.production.schemas import PlannedScene, SceneBuildPlan
@@ -84,7 +89,11 @@ def resolve_scene_timings(
         slot_durations.append(slot)
 
     if duration_policy is not None:
-        duration_policy.validate_resolved_timings(slot_durations, destination=destination)
+        duration_policy.validate_resolved_timings(
+            slot_durations,
+            destination=destination,
+            package_max_duration_sec=float(plan.max_film_duration_sec),
+        )
 
     effective_transitions: list[float] = [0.0]
     for idx in range(1, len(plan.scenes)):
@@ -103,7 +112,7 @@ def resolve_scene_timings(
 
 
 class ScenePlanner:
-    """Pure deterministic planner transforming ProductionPackageV1 into a SceneBuildPlan."""
+    """Pure deterministic planner transforming ProductionPackageV1/V2 into a SceneBuildPlan."""
 
     def __init__(
         self,
@@ -136,17 +145,17 @@ class ScenePlanner:
 
     def plan(
         self,
-        package: ProductionPackageV1,
+        package: ProductionPackage,
         *,
         destination: str | None = None,
     ) -> SceneBuildPlan:
-        """Validate and compile a ProductionPackageV1 into a deterministic SceneBuildPlan."""
+        """Validate and compile a ProductionPackageV1 or V2 into a deterministic SceneBuildPlan."""
         ordered = sorted(package.scenes, key=lambda s: s.scene_index)
         expected_indices = list(range(len(ordered)))
         actual_indices = [s.scene_index for s in ordered]
         if actual_indices != expected_indices:
             msg = (
-                f"ProductionPackageV1 scene_index values must be contiguous 0..{len(ordered) - 1}, "
+                f"ProductionPackage scene_index values must be contiguous 0..{len(ordered) - 1}, "
                 f"got {actual_indices}."
             )
             raise ValidationGateError(msg)
@@ -158,6 +167,7 @@ class ScenePlanner:
             else:
                 trans_sec = round(min(self._default_transition_sec, scene.min_duration_sec * 0.25), 3)
 
+            continuity = scene.continuity if isinstance(scene, SceneDirectiveV2) else None
             planned_scenes.append(
                 PlannedScene(
                     scene_index=scene.scene_index,
@@ -167,18 +177,34 @@ class ScenePlanner:
                     transition_in=scene.transition_in,
                     min_duration_sec=scene.min_duration_sec,
                     transition_duration_sec=trans_sec,
+                    continuity=continuity,
                 )
             )
+
+        is_v2 = isinstance(package, ProductionPackageV2)
+        voice_id = (
+            package.narrator.voice_profile_id if is_v2 else package.audio_mix.voice_id
+        )
+        max_film_dur = (
+            min(MAX_FILM_DURATION_SEC, package.max_film_duration_sec)
+            if is_v2
+            else MAX_FILM_DURATION_SEC
+        )
 
         plan = SceneBuildPlan(
             workspace_id=package.workspace_id,
             channel_id=package.channel_id,
             source_reference_id=package.source_reference_id,
+            package_schema_version=package.schema_version,
             production_package_sha256=package.canonical_sha256(),
             width=self._width,
             height=self._height,
             fps=self._fps,
-            voice_id=package.audio_mix.voice_id,
+            voice_id=voice_id,
+            narrator=package.narrator if is_v2 else None,
+            visual_continuity=package.visual_continuity if is_v2 else None,
+            target_duration_sec=package.target_duration_sec if is_v2 else None,
+            max_film_duration_sec=max_film_dur,
             bgm_mood=package.audio_mix.bgm_mood,
             target_lufs=package.audio_mix.target_lufs,
             subtitle_margin_v=package.audio_mix.subtitle_margin_v,

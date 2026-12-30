@@ -1,4 +1,4 @@
-"""Strict pre-composition visual asset validator and FFmpeg contact-sheet generator.
+"""Strict pre-composition visual asset validator, semantic audit & continuity contact sheet.
 
 Validates every scene visual BEFORE FFmpeg composition:
 1. Rejects synthetic/placeholder providers unless explicitly opted in for automated tests.
@@ -8,8 +8,10 @@ Validates every scene visual BEFORE FFmpeg composition:
 4. Supports per-scene video enforcement (`required_video_scenes`) for `HYBRID_KEYFRAME_I2V` mode.
 5. Detects duplicate or near-identical assets across scenes via SHA-256, provider ID, and 64-bit
    perceptual dHash Hamming distance.
-6. Evaluates scene-to-visual semantic relevance against narration/scene keywords.
-7. Generates a visual contact sheet PNG from the exact scene assets used in composition.
+6. Separates prompt/metadata keyword overlap (`evaluate_semantic_relevance`) from actual
+   pixel-level semantic auditing (`run_visual_semantic_audit`), marking runs `UNVERIFIED`
+   when no real vision-capable reviewer is configured.
+7. Generates a continuity contact sheet PNG + structured JSON review manifest (zero `drawtext`).
 """
 
 from __future__ import annotations
@@ -22,16 +24,25 @@ import subprocess
 import uuid
 from collections.abc import Collection, Sequence
 from pathlib import Path
+from typing import Any
 
 from pydantic import BaseModel, ConfigDict, Field
 
 from media_platform.core.errors import SecurityViolationError, ValidationGateError
 from media_platform.core.logging import get_logger
-from media_platform.ports.media import SceneVisualPromptSpec, SceneVisualResult
+from media_platform.ports.media import (
+    SceneSemanticAudit,
+    SceneVisualPromptSpec,
+    SceneVisualResult,
+    VisualSemanticAuditReport,
+    VisualSemanticReviewerPort,
+    VisualSemanticStatus,
+)
 from media_platform.production.cancellation import (
     CancellationToken,
     run_cancellable_subprocess,
 )
+from media_platform.production.subtitles import sanitize_ass_text
 
 logger = get_logger(__name__)
 
@@ -64,7 +75,7 @@ class SceneVisualValidationReport(BaseModel):
 
 
 class VisualValidationSummary(BaseModel):
-    """Aggregate visual validation report across all scenes in a production package."""
+    """Aggregate technical visual validation report across all scenes."""
 
     model_config = ConfigDict(frozen=True, extra="forbid")
 
@@ -73,6 +84,71 @@ class VisualValidationSummary(BaseModel):
     require_video_footage: bool
     scene_reports: tuple[SceneVisualValidationReport, ...]
     cross_scene_failures: tuple[str, ...] = Field(default_factory=tuple)
+
+
+def run_visual_semantic_audit(
+    *,
+    visual_results: Sequence[SceneVisualResult],
+    prompt_specs: Sequence[SceneVisualPromptSpec],
+    reviewer: VisualSemanticReviewerPort | None = None,
+) -> VisualSemanticAuditReport:
+    """Audit generated pixels against scene/location/time/lighting expectations.
+
+    Unlike `evaluate_semantic_relevance()` (prompt/metadata keyword overlap only), this function
+    requires a real `VisualSemanticReviewerPort`. When none is configured, it returns
+    `status="UNVERIFIED"` and keeps `human_review_required=True` rather than falsely claiming
+    pixel correctness.
+    """
+    if len(visual_results) != len(prompt_specs):
+        msg = "visual_results and prompt_specs must have equal length for semantic audit."
+        raise ValidationGateError(msg)
+
+    if reviewer is None:
+        audits = tuple(
+            SceneSemanticAudit(
+                scene_index=vis.scene_index,
+                status="UNVERIFIED",
+                score=None,
+                explanation=(
+                    "No local vision-capable semantic reviewer configured; pixel content is "
+                    "UNVERIFIED and requires human contact-sheet review."
+                ),
+            )
+            for vis in visual_results
+        )
+        return VisualSemanticAuditReport(
+            status="UNVERIFIED",
+            reviewer_backend="none",
+            human_review_required=True,
+            scene_audits=audits,
+            summary=(
+                "Prompt-metadata checks ran, but generated pixels are UNVERIFIED because no "
+                "vision-capable reviewer was configured. Inspect visual_contact_sheet.png."
+            ),
+        )
+
+    audits_list: list[SceneSemanticAudit] = []
+    for vis, spec in zip(visual_results, prompt_specs, strict=True):
+        audits_list.append(reviewer.review_scene_visual(visual=vis, spec=spec))
+
+    statuses = {a.status for a in audits_list}
+    if "VERIFIED_FAIL" in statuses:
+        overall: VisualSemanticStatus = "VERIFIED_FAIL"
+        human_req = True
+    elif statuses == {"VERIFIED_PASS"}:
+        overall = "VERIFIED_PASS"
+        human_req = True
+    else:
+        overall = "UNVERIFIED"
+        human_req = True
+
+    return VisualSemanticAuditReport(
+        status=overall,
+        reviewer_backend=type(reviewer).__name__,
+        human_review_required=human_req,
+        scene_audits=tuple(audits_list),
+        summary=f"Visual semantic review completed with status={overall} across {len(audits_list)} scenes.",
+    )
 
 
 def _compute_frame_metrics(frame_bytes: bytes) -> tuple[float, float, float, int]:
@@ -158,7 +234,7 @@ def evaluate_semantic_relevance(
     spec: SceneVisualPromptSpec,
     visual: SceneVisualResult,
 ) -> float:
-    """Evaluate semantic keyword alignment between scene narration/prompt and visual metadata."""
+    """Evaluate prompt/metadata keyword overlap (NOT pixel recognition)."""
     expected = set(spec.expected_keywords)
     if not expected:
         return 1.0
@@ -524,6 +600,42 @@ class VisualAssetValidator:
         return summary
 
 
+def _write_row_label_ass(
+    *,
+    ass_path: Path,
+    width: int,
+    height: int,
+    label_text: str,
+) -> None:
+    """Write a sanitized single-line ASS overlay for a contact-sheet scene row (zero drawtext)."""
+    safe_label = sanitize_ass_text(label_text)[:120]
+    lines = [
+        "[Script Info]",
+        "ScriptType: v4.00+",
+        f"PlayResX: {width}",
+        f"PlayResY: {height}",
+        "ScaledBorderAndShadow: yes",
+        "WrapStyle: 2",
+        "",
+        "[V4+ Styles]",
+        (
+            "Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, "
+            "OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, "
+            "ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, "
+            "Alignment, MarginL, MarginR, MarginV, Encoding"
+        ),
+        (
+            "Style: RowLabel,DejaVu Sans,20,&H00FFFFFF,&H00FFFFFF,"
+            "&H00000000,&HB0000000,-1,0,0,0,100,100,0,0,3,2,0,7,10,10,8,1"
+        ),
+        "",
+        "[Events]",
+        "Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text",
+        f"Dialogue: 0,0:00:00.00,0:00:10.00,RowLabel,,0,0,0,,{safe_label}",
+    ]
+    ass_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+
+
 def generate_visual_contact_sheet(
     *,
     visual_results: Sequence[SceneVisualResult],
@@ -532,74 +644,155 @@ def generate_visual_contact_sheet(
     cell_width: int = 270,
     cell_height: int = 480,
     frames_per_scene: int = 3,
+    prompt_specs: Sequence[SceneVisualPromptSpec] | None = None,
+    validation_summary: VisualValidationSummary | None = None,
+    semantic_audit: VisualSemanticAuditReport | None = None,
+    manifest_output_path: Path | None = None,
     cancellation_token: CancellationToken | None = None,
 ) -> Path:
-    """Render a contact-sheet PNG grid (frames_per_scene columns x N scenes rows) for review."""
+    """Render an annotated continuity contact sheet PNG + optional JSON review sidecar.
+
+    Uses sanitized `.ass` overlays (never FFmpeg `drawtext`) so scene index, location,
+    time of day, description, and validation status are visible directly on each row.
+    """
     if not visual_results:
         msg = "Cannot generate contact sheet with zero scene visuals."
         raise ValidationGateError(msg)
 
     output_path.parent.mkdir(parents=True, exist_ok=True)
-    tmp_out = output_path.with_name(f".{output_path.name}.{uuid.uuid4().hex[:10]}.tmp.png")
+    run_tag = uuid.uuid4().hex[:10]
+    tmp_out = output_path.with_name(f".{output_path.name}.{run_tag}.tmp.png")
     cmd: list[str] = [ffmpeg_bin, "-hide_banner", "-y"]
     filter_parts: list[str] = []
     row_labels: list[str] = []
+    temp_ass_files: list[Path] = []
 
-    for idx, vis in enumerate(visual_results):
-        if vis.media_type == "video":
-            cmd.extend(["-i", str(vis.asset_path.resolve())])
-            dur = max(0.5, float(vis.duration_sec or 3.0))
-            # Oversample slightly (+0.6 frames) so FFmpeg `tile` always emits a complete row
-            sample_fps = max(0.6, (frames_per_scene + 0.6) / dur)
-            filter_parts.append(
-                f"[{idx}:v]fps={sample_fps:.4f},"
-                f"scale={cell_width}:{cell_height}:force_original_aspect_ratio=increase,"
-                f"crop={cell_width}:{cell_height},"
-                f"tile={frames_per_scene}x1:padding=4:margin=4:color=0x111111[r{idx}]"
-            )
-        else:
-            cmd.extend(["-loop", "1", "-t", "1", "-i", str(vis.asset_path.resolve())])
-            filter_parts.append(
-                f"[{idx}:v]fps={frames_per_scene + 1},"
-                f"scale={cell_width}:{cell_height}:force_original_aspect_ratio=increase,"
-                f"crop={cell_width}:{cell_height},"
-                f"tile={frames_per_scene}x1:padding=4:margin=4:color=0x111111[r{idx}]"
-            )
-        row_labels.append(f"[r{idx}]")
-
-    if len(row_labels) == 1:
-        filter_parts.append("[r0]format=rgb24[sheet]")
-    else:
-        filter_parts.append(
-            f"{''.join(row_labels)}vstack=inputs={len(row_labels)},format=rgb24[sheet]"
-        )
-
-    cmd.extend(
-        [
-            "-filter_complex",
-            ";".join(filter_parts),
-            "-map",
-            "[sheet]",
-            "-frames:v",
-            "1",
-            str(tmp_out.resolve()),
-        ]
+    spec_by_idx = (
+        {s.scene_index: s for s in prompt_specs} if prompt_specs is not None else {}
     )
+    val_by_idx = (
+        {r.scene_index: r for r in validation_summary.scene_reports}
+        if validation_summary is not None
+        else {}
+    )
+    sem_by_idx = (
+        {a.scene_index: a for a in semantic_audit.scene_audits}
+        if semantic_audit is not None
+        else {}
+    )
+
+    row_w = (cell_width * frames_per_scene) + (4 * (frames_per_scene + 1))
+    row_h = cell_height + 8
+    review_rows: list[dict[str, Any]] = []
+
     try:
+        for idx, vis in enumerate(visual_results):
+            spec = spec_by_idx.get(vis.scene_index)
+            vrep = val_by_idx.get(vis.scene_index)
+            saudit = sem_by_idx.get(vis.scene_index)
+
+            if vis.media_type == "video":
+                cmd.extend(["-i", str(vis.asset_path.resolve())])
+                dur = max(0.5, float(vis.duration_sec or 3.0))
+                sample_fps = max(0.6, (frames_per_scene + 0.6) / dur)
+                base_filter = (
+                    f"[{idx}:v]fps={sample_fps:.4f},"
+                    f"scale={cell_width}:{cell_height}:force_original_aspect_ratio=increase,"
+                    f"crop={cell_width}:{cell_height},"
+                    f"tile={frames_per_scene}x1:padding=4:margin=4:color=0x111111"
+                )
+            else:
+                cmd.extend(["-loop", "1", "-t", "1", "-i", str(vis.asset_path.resolve())])
+                base_filter = (
+                    f"[{idx}:v]fps={frames_per_scene + 1},"
+                    f"scale={cell_width}:{cell_height}:force_original_aspect_ratio=increase,"
+                    f"crop={cell_width}:{cell_height},"
+                    f"tile={frames_per_scene}x1:padding=4:margin=4:color=0x111111"
+                )
+
+            loc_label = spec.location_id if spec and spec.location_id else "unspecified"
+            time_label = spec.time_of_day if spec and spec.time_of_day else "unspecified"
+            env_label = spec.environment_type if spec and spec.environment_type else "unspecified"
+            desc_label = spec.scene_description[:56] if spec else vis.prompt_used[:56]
+            tech_status = "PASS" if (vrep is None or vrep.passed) else "FAIL"
+            sem_status = saudit.status if saudit is not None else "UNVERIFIED"
+
+            review_rows.append(
+                {
+                    "scene_order": idx,
+                    "scene_index": vis.scene_index,
+                    "location_id": loc_label,
+                    "environment_type": env_label,
+                    "time_of_day": time_label,
+                    "expected_visual_description": spec.scene_description if spec else vis.prompt_used,
+                    "asset_path": str(vis.asset_path),
+                    "technical_validation": tech_status,
+                    "semantic_audit_status": sem_status,
+                }
+            )
+
+            if spec is not None or vrep is not None or saudit is not None:
+                ass_name = f"cs_{run_tag}_{idx:02d}.ass"
+                ass_file = output_path.parent / ass_name
+                label = (
+                    f"S{vis.scene_index:02d} | {loc_label} ({env_label}/{time_label}) | "
+                    f"Tech:{tech_status} Sem:{sem_status} | {desc_label}"
+                )
+                _write_row_label_ass(ass_path=ass_file, width=row_w, height=row_h, label_text=label)
+                temp_ass_files.append(ass_file)
+                filter_parts.append(f"{base_filter},ass={ass_name}[r{idx}]")
+            else:
+                filter_parts.append(f"{base_filter}[r{idx}]")
+
+            row_labels.append(f"[r{idx}]")
+
+        if len(row_labels) == 1:
+            filter_parts.append("[r0]format=rgb24[sheet]")
+        else:
+            filter_parts.append(
+                f"{''.join(row_labels)}vstack=inputs={len(row_labels)},format=rgb24[sheet]"
+            )
+
+        cmd.extend(
+            [
+                "-filter_complex",
+                ";".join(filter_parts),
+                "-map",
+                "[sheet]",
+                "-frames:v",
+                "1",
+                str(tmp_out.resolve()),
+            ]
+        )
         res = run_cancellable_subprocess(
             cmd,
             timeout_sec=60.0,
+            cwd=output_path.parent,
             cancellation_token=cancellation_token,
             stage="visual_contact_sheet",
         )
         if res.returncode != 0 or not tmp_out.is_file():
-            msg = (
-                f"Failed to generate visual contact sheet (exit={res.returncode}): "
-                f"{res.stderr[-400:]}"
-            )
+            msg = f"Failed to generate visual contact sheet (exit={res.returncode}): {res.stderr[-400:]}"
             raise ValidationGateError(msg)
         tmp_out.replace(output_path)
     finally:
         tmp_out.unlink(missing_ok=True)
+        for fpath in temp_ass_files:
+            fpath.unlink(missing_ok=True)
+
+    if manifest_output_path is not None:
+        manifest_output_path.parent.mkdir(parents=True, exist_ok=True)
+        manifest_payload = {
+            "contact_sheet_png": str(output_path),
+            "scene_count": len(review_rows),
+            "semantic_audit_status": (
+                semantic_audit.status if semantic_audit is not None else "UNVERIFIED"
+            ),
+            "scenes": review_rows,
+        }
+        manifest_output_path.write_text(
+            json.dumps(manifest_payload, indent=2, sort_keys=True),
+            encoding="utf-8",
+        )
 
     return output_path

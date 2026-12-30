@@ -3,6 +3,8 @@
 Adapts all generation engines from `Anil-matcha/Open-Generative-AI` behind `VisualGeneratorPort`:
 - `StableDiffusionCppAdapter`: Local `$0.00` `sd-cli` (stable-diffusion.cpp) running Z-Image
   Turbo/Base, FLUX, SDXL, or SD 1.5 via Vulkan (Intel Arc/AMD), Metal (Apple Silicon), CUDA, or CPU.
+  Includes live `probe_sd_cli_capabilities()` checking `--help` before claiming img2img/reference
+  support, plus series-aware deterministic seeds and full visual continuity prompt/negative locks.
 - `MuApiVisualAdapter`: Unified MuAPI.ai REST gateway (`x-api-key` header, `/api/v1/upload_file`,
   2-step submit + `/api/v1/predictions/{id}/result` polling) for 420+ T2I, I2I, T2V, and I2V models.
 - `Wan2GPAdapter`: Local CUDA/ROCm CLI (`wgp.py --process`) or remote MCP (`--mcp` streamable-HTTP)
@@ -27,7 +29,7 @@ from typing import Any, Literal
 from urllib.parse import urlparse
 
 import httpx
-from pydantic import SecretStr
+from pydantic import BaseModel, ConfigDict, SecretStr
 
 from media_platform.core.errors import (
     BudgetEnforcementError,
@@ -52,6 +54,68 @@ logger = get_logger(__name__)
 _CHUNK_SIZE = 1024 * 1024
 _MAX_MEDIA_BYTES = 250 * 1024 * 1024
 _VIDEO_EXTENSIONS = (".mp4", ".mov", ".webm", ".mkv")
+
+
+class SdCliCapabilityReport(BaseModel):
+    """Capabilities detected by inspecting the installed `sd-cli --help` output."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    binary_path: str
+    help_probed: bool
+    supports_init_img: bool = False
+    supports_strength: bool = False
+    supports_control_net: bool = False
+    supports_ref_img: bool = False
+    supports_ip_adapter: bool = False
+    limitation_note: str = ""
+
+
+def probe_sd_cli_capabilities(binary: str, *, timeout_sec: float = 15.0) -> SdCliCapabilityReport:
+    """Inspect `sd-cli --help` (`shell=False`) to verify actual reference-conditioning flags."""
+    try:
+        proc = subprocess.run(
+            [binary, "--help"],
+            capture_output=True,
+            text=True,
+            timeout=timeout_sec,
+            shell=False,
+            check=False,
+        )
+    except (OSError, subprocess.SubprocessError) as exc:
+        return SdCliCapabilityReport(
+            binary_path=binary,
+            help_probed=False,
+            limitation_note=f"Could not probe sd-cli --help: {type(exc).__name__}",
+        )
+
+    help_text = f"{proc.stdout}\n{proc.stderr}"
+    supports_init_img = "--init-img" in help_text or " -i," in help_text
+    supports_strength = "--strength" in help_text
+    supports_control_net = "--control-net" in help_text
+    supports_ref_img = "--ref-img" in help_text or "-r," in help_text
+    supports_ip_adapter = "ip-adapter" in help_text.lower()
+
+    if not any((supports_init_img, supports_control_net, supports_ref_img, supports_ip_adapter)):
+        note = (
+            "Installed sd-cli binary does not advertise reference-image conditioning flags; "
+            "relying on VisualContinuitySpec text/negative-prompt controls."
+        )
+    elif supports_init_img and supports_strength:
+        note = "sd-cli advertises --init-img/--strength; requires explicit opt-in and live test."
+    else:
+        note = "sd-cli advertises partial conditioning flags; verify with a real local render."
+
+    return SdCliCapabilityReport(
+        binary_path=binary,
+        help_probed=True,
+        supports_init_img=supports_init_img,
+        supports_strength=supports_strength,
+        supports_control_net=supports_control_net,
+        supports_ref_img=supports_ref_img,
+        supports_ip_adapter=supports_ip_adapter,
+        limitation_note=note,
+    )
 
 
 def _sha256_file(path: Path) -> str:
@@ -279,6 +343,8 @@ class StableDiffusionCppAdapter:
         sampling_method: str = "euler_a",
         gen_width: int = 576,
         gen_height: int = 1024,
+        enable_reference_conditioning: bool = False,
+        reference_strength: float = 0.65,
         timeout_sec: float = 300.0,
         ffprobe_bin: str = "ffprobe",
     ) -> None:
@@ -292,9 +358,12 @@ class StableDiffusionCppAdapter:
         self._sampling_method = sampling_method.strip() or "euler_a"
         self._gen_width = max(256, (gen_width // 64) * 64)
         self._gen_height = max(256, (gen_height // 64) * 64)
+        self._enable_reference_conditioning = enable_reference_conditioning
+        self._reference_strength = max(0.1, min(0.95, reference_strength))
         self._timeout_sec = timeout_sec
         self._ffprobe_bin = ffprobe_bin
         self._cached_model_sha: str | None = None
+        self._cached_capabilities: SdCliCapabilityReport | None = None
 
     def _resolve_binary(self) -> str:
         if self._explicit_bin:
@@ -342,6 +411,13 @@ class StableDiffusionCppAdapter:
         )
         raise ValidationGateError(msg)
 
+    def probe_capabilities(self) -> SdCliCapabilityReport:
+        """Probe installed `sd-cli --help` once and cache reported conditioning capabilities."""
+        if self._cached_capabilities is None:
+            binary = self._resolve_binary()
+            self._cached_capabilities = probe_sd_cli_capabilities(binary)
+        return self._cached_capabilities
+
     def validate_setup(self) -> dict[str, str]:
         binary = self._resolve_binary()
         model = self._resolve_model()
@@ -371,6 +447,7 @@ class StableDiffusionCppAdapter:
         camera_motion: str = "static",
         target_duration_sec: float = 4.0,
         scene_context: str = "",
+        reference_image_path: Path | None = None,
     ) -> SceneVisualResult:
         _ = (width, height)
         setup = self.validate_setup()
@@ -386,9 +463,16 @@ class StableDiffusionCppAdapter:
             target_duration_sec=target_duration_sec,
             scene_context=scene_context,
         )
-        seed = int(
-            hashlib.sha256(f"{scene_index}:{spec.cinematic_prompt}".encode()).hexdigest()[:8], 16
-        )
+        if spec.series_visual_seed is not None:
+            seed = spec.series_visual_seed + scene_index
+            seed_mode = "series_deterministic"
+        else:
+            seed = int(
+                hashlib.sha256(f"{scene_index}:{spec.cinematic_prompt}".encode()).hexdigest()[:8],
+                16,
+            )
+            seed_mode = "prompt_hash"
+
         png_path = output_path.with_suffix(".png")
         png_path.parent.mkdir(parents=True, exist_ok=True)
         tmp_png = png_path.with_name(f".{png_path.name}.{uuid.uuid4().hex[:10]}.tmp.png")
@@ -420,6 +504,33 @@ class StableDiffusionCppAdapter:
             cmd.extend(["--vae", str(self._vae_path)])
         if self._llm_path is not None:
             cmd.extend(["--llm", str(self._llm_path)])
+
+        reference_used = False
+        reference_note = "Text-only continuity controls active (reference conditioning disabled)."
+        if (
+            self._enable_reference_conditioning
+            and reference_image_path is not None
+            and reference_image_path.is_file()
+        ):
+            caps = self.probe_capabilities()
+            if caps.supports_init_img and caps.supports_strength:
+                cmd.extend(
+                    [
+                        "--init-img",
+                        str(reference_image_path.resolve()),
+                        "--strength",
+                        f"{self._reference_strength:.2f}",
+                    ]
+                )
+                reference_used = True
+                reference_note = (
+                    f"Conditioned on {reference_image_path.name} via verified "
+                    "--init-img/--strength."
+                )
+            else:
+                reference_note = caps.limitation_note or (
+                    "sd-cli binary does not advertise --init-img/--strength; fell back to text."
+                )
 
         env = dict(os.environ)
         bin_dir = str(Path(binary).parent)
@@ -454,14 +565,17 @@ class StableDiffusionCppAdapter:
         sha256_hash = _sha256_file(png_path)
         params_hash = _canonical_params_hash(
             {
-                "adapter": "open_gen_ai_sd_cpp_v1",
+                "adapter": "open_gen_ai_sd_cpp_v2",
                 "model_name": model_path.name,
                 "model_sha256": model_sha,
                 "steps": self._steps,
                 "cfg_scale": self._cfg_scale,
                 "seed": seed,
+                "seed_mode": seed_mode,
                 "size": f"{self._gen_width}x{self._gen_height}",
                 "prompt": spec.cinematic_prompt,
+                "negative_prompt": spec.negative_prompt,
+                "reference_used": reference_used,
             }
         )
         logger.info(
@@ -469,6 +583,8 @@ class StableDiffusionCppAdapter:
             scene_index=scene_index,
             model=model_path.name,
             resolution=f"{img_w}x{img_h}",
+            seed_mode=seed_mode,
+            reference_used=reference_used,
         )
         return SceneVisualResult(
             scene_index=scene_index,
@@ -488,21 +604,20 @@ class StableDiffusionCppAdapter:
                 "engine": "sd.cpp",
                 "model_file": model_path.name,
                 "seed": seed,
+                "seed_mode": seed_mode,
                 "steps": self._steps,
+                "location_id": spec.location_id,
+                "environment_type": spec.environment_type,
+                "time_of_day": spec.time_of_day,
+                "reference_conditioning_used": reference_used,
+                "reference_note": reference_note,
                 "expected_keywords": list(spec.expected_keywords),
             },
         )
 
 
 class MuApiVisualAdapter:
-    """Open-Generative-AI MuAPI.ai REST gateway adapter (420+ T2I, I2I, T2V, and I2V models).
-
-    Protocol (matching `Anil-matcha/Open-Generative-AI/packages/studio/src/muapi.js`):
-    - Auth via `x-api-key` HTTP header (never query string).
-    - Optional `POST /api/v1/upload_file` for local start-frame or reference images.
-    - Submit via `POST /api/v1/{model_endpoint}`.
-    - Poll via `GET /api/v1/predictions/{request_id}/result` until `completed`.
-    """
+    """Open-Generative-AI MuAPI.ai REST gateway adapter (420+ T2I, I2I, T2V, and I2V models)."""
 
     def __init__(
         self,
@@ -1026,13 +1141,7 @@ class Wan2GPAdapter:
 
 
 class HybridKeyframeVideoAdapter:
-    """Two-stage AI Keyframe -> Image-to-Video adapter (Open-Generative-AI / OpenMontage pattern).
-
-    - Generates an exact scene-specific keyframe via `keyframe_adapter` (e.g., `$0.00` `sd_cpp`).
-    - Animates hero scenes (`scene_index in hero_scene_indices`, or all scenes if `animate_all=True`)
-      into live video footage via `video_adapter` (using `animate_keyframe` when supported).
-    - Non-hero scenes return the verified AI keyframe image for smooth FFmpeg 2.5D Ken Burns motion.
-    """
+    """Two-stage AI Keyframe -> Image-to-Video adapter (Open-Generative-AI / OpenMontage)."""
 
     def __init__(
         self,

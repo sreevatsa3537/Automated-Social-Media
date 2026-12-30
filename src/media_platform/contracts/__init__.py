@@ -12,9 +12,19 @@ from media_platform.contracts.asset_manifest import (
 )
 from media_platform.contracts.production_package import (
     AudioMixDirective,
+    EnvironmentType,
+    NarratorVoiceConfig,
+    ProductionPackage,
     ProductionPackageV1,
+    ProductionPackageV2,
+    PropStateSnapshot,
     PublishMetadata,
+    SceneContinuityMetadata,
     SceneDirective,
+    SceneDirectiveV2,
+    TimeOfDay,
+    VisualContinuitySpec,
+    parse_production_package,
 )
 
 __all__ = [
@@ -25,9 +35,19 @@ __all__ = [
     "AssetManifestV2",
     "AudioMixDirective",
     "AudioMixProvenance",
+    "EnvironmentType",
+    "NarratorVoiceConfig",
+    "ProductionPackage",
     "ProductionPackageV1",
+    "ProductionPackageV2",
+    "PropStateSnapshot",
     "PublishMetadata",
     "RenderSpec",
+    "SceneContinuityMetadata",
     "SceneDirective",
+    "SceneDirectiveV2",
+    "TimeOfDay",
+    "VisualContinuitySpec",
     "derive_deterministic_artifact_id",
+    "parse_production_package",
 ]

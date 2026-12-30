@@ -1,12 +1,14 @@
-"""End-to-end deterministic Phase 4 media production pipeline consuming ProductionPackageV1."""
+"""End-to-end deterministic Phase 4 media production pipeline (ProductionPackageV1 & V2)."""
 
 from __future__ import annotations
 
 import hashlib
 import hmac
+import inspect
 import json
 import uuid
 from pathlib import Path
+from typing import Any
 
 from media_platform.contracts.asset_manifest import (
     AssetInputRecord,
@@ -15,8 +17,9 @@ from media_platform.contracts.asset_manifest import (
     RenderSpec,
     derive_deterministic_artifact_id,
 )
-from media_platform.contracts.production_package import ProductionPackageV1
+from media_platform.contracts.production_package import ProductionPackage
 from media_platform.core.config import safe_resolve_path
+from media_platform.core.constants import MAX_FILM_DURATION_FLOAT
 from media_platform.core.errors import SecurityViolationError
 from media_platform.core.logging import bind_log_context, get_logger
 from media_platform.ports.media import (
@@ -27,15 +30,21 @@ from media_platform.ports.media import (
     TTSProviderPort,
     VisualGeneratorPort,
     VisualMediaType,
+    VisualSemanticReviewerPort,
     WordTiming,
     build_scene_visual_prompt,
+    encode_scene_continuity_context,
 )
 from media_platform.ports.storage import (
     ArtifactRef,
     ObjectStoragePort,
     build_content_addressed_key,
 )
-from media_platform.production.audio import FFmpegAudioMixer, build_padded_voice_track
+from media_platform.production.audio import (
+    FFmpegAudioMixer,
+    build_padded_voice_track,
+    split_continuous_narration_to_scenes,
+)
 from media_platform.production.cancellation import CancellationToken
 from media_platform.production.planner import ScenePlanner, resolve_scene_timings
 from media_platform.production.policy import DEFAULT_DURATION_POLICY, ProductionDurationPolicy
@@ -46,6 +55,7 @@ from media_platform.production.subtitles import compile_ass_subtitles
 from media_platform.production.visual_validation import (
     VisualAssetValidator,
     generate_visual_contact_sheet,
+    run_visual_semantic_audit,
 )
 
 logger = get_logger(__name__)
@@ -66,8 +76,16 @@ def _check_cancel(token: CancellationToken | None, stage: str) -> None:
         token.raise_if_cancelled(stage)
 
 
+def _visual_adapter_accepts_reference_image(adapter: VisualGeneratorPort) -> bool:
+    try:
+        sig = inspect.signature(adapter.generate_scene_visual)
+    except (TypeError, ValueError):
+        return False
+    return "reference_image_path" in sig.parameters
+
+
 class MediaProductionPipeline:
-    """Deterministic Production Plane pipeline transforming ProductionPackageV1 into verified MP4."""
+    """Deterministic Production Plane pipeline transforming ProductionPackage into verified MP4."""
 
     def __init__(
         self,
@@ -83,8 +101,10 @@ class MediaProductionPipeline:
         qa_gate: TechnicalQAGate | None = None,
         duration_policy: ProductionDurationPolicy | None = None,
         visual_validator: VisualAssetValidator | None = None,
+        semantic_reviewer: VisualSemanticReviewerPort | None = None,
         allow_placeholder_visuals: bool = False,
         require_video_visuals: bool = False,
+        continuous_narration_fallback: bool = False,
         platform_git_sha: str = "devlocal",
     ) -> None:
         self._tts = tts
@@ -103,6 +123,8 @@ class MediaProductionPipeline:
         self._qa_gate = qa_gate or TechnicalQAGate()
         self._allow_placeholder_visuals = allow_placeholder_visuals
         self._require_video_visuals = require_video_visuals
+        self._continuous_narration_fallback = continuous_narration_fallback
+        self._semantic_reviewer = semantic_reviewer
         self._visual_validator = visual_validator or VisualAssetValidator(
             allow_placeholder_visuals=allow_placeholder_visuals,
             require_video_footage=require_video_visuals,
@@ -171,14 +193,14 @@ class MediaProductionPipeline:
     def produce_package(
         self,
         *,
-        package: ProductionPackageV1,
+        package: ProductionPackage,
         production_run_id: uuid.UUID,
         work_dir: Path,
         prefer_qsv: bool = True,
         destination: str | None = None,
         cancellation_token: CancellationToken | None = None,
     ) -> ProductionResult:
-        """Execute all deterministic stages with visual validation, contact sheet & manifest v2."""
+        """Execute all deterministic stages with continuity locks, QA, and AssetManifestV2."""
         work_dir.mkdir(parents=True, exist_ok=True)
         resolved_work = work_dir.resolve()
         ws_id = package.workspace_id
@@ -188,6 +210,7 @@ class MediaProductionPipeline:
             logger.info(
                 "production_pipeline_started",
                 source_reference_id=package.source_reference_id,
+                package_schema_version=package.schema_version,
                 scene_count=len(package.scenes),
             )
 
@@ -198,94 +221,195 @@ class MediaProductionPipeline:
             manifest_inputs: list[AssetInputRecord] = []
             uploaded_refs: list[ArtifactRef] = []
 
-            # 2. Synthesize per-scene TTS WAVs & word-level forced alignments
+            # 2. Synthesize narration (per-scene with locked profile, or single-pass fallback)
             scene_wav_paths: list[Path] = []
             voice_durations: list[float] = []
             scene_word_timings: list[tuple[WordTiming, ...]] = []
 
-            for scene in plan.scenes:
-                _check_cancel(cancellation_token, f"tts_scene_{scene.scene_index}")
-                wav_path = safe_resolve_path(
-                    resolved_work, f"tts/scene_{scene.scene_index:02d}.wav"
-                )
-                tts_res = self._tts.synthesize(
-                    text=scene.narration_text,
+            use_single_pass = (
+                self._continuous_narration_fallback
+                or bool(getattr(self._tts, "requires_single_pass_narration", False))
+            ) and len(plan.scenes) > 1
+
+            if use_single_pass:
+                _check_cancel(cancellation_token, "tts_single_pass")
+                full_text = " ".join(s.narration_text for s in plan.scenes)
+                full_wav = safe_resolve_path(resolved_work, "tts/full_narration.wav")
+                full_tts_res = self._tts.synthesize(
+                    text=full_text,
                     voice_id=plan.voice_id,
-                    output_path=wav_path,
+                    output_path=full_wav,
                 )
-                _check_cancel(cancellation_token, f"tts_post_scene_{scene.scene_index}")
-                scene_wav_paths.append(tts_res.audio_path)
-                voice_durations.append(tts_res.duration_sec)
-
-                tts_ref = self._upload_content_addressed_verified(
-                    workspace_id=ws_id,
-                    local_path=tts_res.audio_path,
-                    artifact_type="voice_tts",
-                    extension="wav",
-                    content_type="audio/wav",
-                    expected_dto_sha256=tts_res.sha256_hash,
+                _check_cancel(cancellation_token, "align_single_pass")
+                full_align_json = safe_resolve_path(resolved_work, "align/full_narration.json")
+                full_align_res = self._aligner.align(
+                    audio_path=full_tts_res.audio_path,
+                    transcript_text=full_text,
+                    output_json_path=full_align_json,
                 )
-                uploaded_refs.append(tts_ref)
-                manifest_inputs.append(
-                    AssetInputRecord(
-                        role="voice_tts",
-                        artifact_id=derive_deterministic_artifact_id(
-                            workspace_id=ws_id,
-                            production_run_id=production_run_id,
+                seg_dir = safe_resolve_path(resolved_work, "tts/segments")
+                scene_wav_paths, voice_durations, scene_word_timings = (
+                    split_continuous_narration_to_scenes(
+                        full_wav_path=full_tts_res.audio_path,
+                        full_words=full_align_res.words,
+                        scene_texts=[s.narration_text for s in plan.scenes],
+                        output_dir=seg_dir,
+                    )
+                )
+                for idx, (seg_wav, seg_words) in enumerate(
+                    zip(scene_wav_paths, scene_word_timings, strict=True)
+                ):
+                    tts_ref = self._upload_content_addressed_verified(
+                        workspace_id=ws_id,
+                        local_path=seg_wav,
+                        artifact_type="voice_tts",
+                        extension="wav",
+                        content_type="audio/wav",
+                    )
+                    uploaded_refs.append(tts_ref)
+                    manifest_inputs.append(
+                        AssetInputRecord(
                             role="voice_tts",
-                            slot=f"scene_{scene.scene_index:02d}",
+                            artifact_id=derive_deterministic_artifact_id(
+                                workspace_id=ws_id,
+                                production_run_id=production_run_id,
+                                role="voice_tts",
+                                slot=f"scene_{idx:02d}",
+                                sha256_hash=tts_ref.sha256_hash,
+                            ),
+                            object_key=tts_ref.object_key,
                             sha256_hash=tts_ref.sha256_hash,
-                        ),
-                        object_key=tts_ref.object_key,
-                        sha256_hash=tts_ref.sha256_hash,
-                        source_provider=tts_res.source_provider,
-                        model_id=tts_res.model_id,
-                        model_version=tts_res.model_version,
-                        params_hash=tts_res.params_hash,
+                            source_provider=full_tts_res.source_provider,
+                            model_id=full_tts_res.model_id,
+                            model_version=full_tts_res.model_version,
+                            params_hash=full_tts_res.params_hash,
+                        )
                     )
-                )
-
-                _check_cancel(cancellation_token, f"align_scene_{scene.scene_index}")
-                align_path = safe_resolve_path(
-                    resolved_work, f"align/scene_{scene.scene_index:02d}.json"
-                )
-                align_res = self._aligner.align(
-                    audio_path=tts_res.audio_path,
-                    transcript_text=scene.narration_text,
-                    output_json_path=align_path,
-                )
-                _check_cancel(cancellation_token, f"align_post_scene_{scene.scene_index}")
-                scene_word_timings.append(align_res.words)
-
-                align_ref = self._upload_content_addressed_verified(
-                    workspace_id=ws_id,
-                    local_path=align_res.transcript_path,
-                    artifact_type="word_alignment",
-                    extension="json",
-                    content_type="application/json",
-                    expected_dto_sha256=align_res.sha256_hash,
-                )
-                uploaded_refs.append(align_ref)
-                manifest_inputs.append(
-                    AssetInputRecord(
-                        role="word_alignment",
-                        artifact_id=derive_deterministic_artifact_id(
-                            workspace_id=ws_id,
-                            production_run_id=production_run_id,
+                    seg_align_path = safe_resolve_path(
+                        resolved_work, f"align/scene_{idx:02d}.json"
+                    )
+                    seg_align_path.parent.mkdir(parents=True, exist_ok=True)
+                    seg_align_path.write_text(
+                        json.dumps(
+                            {
+                                "mode": "single_pass_segmented",
+                                "words": [w.model_dump(mode="json") for w in seg_words],
+                            },
+                            sort_keys=True,
+                            indent=2,
+                        ),
+                        encoding="utf-8",
+                    )
+                    align_ref = self._upload_content_addressed_verified(
+                        workspace_id=ws_id,
+                        local_path=seg_align_path,
+                        artifact_type="word_alignment",
+                        extension="json",
+                        content_type="application/json",
+                    )
+                    uploaded_refs.append(align_ref)
+                    manifest_inputs.append(
+                        AssetInputRecord(
                             role="word_alignment",
-                            slot=f"scene_{scene.scene_index:02d}",
+                            artifact_id=derive_deterministic_artifact_id(
+                                workspace_id=ws_id,
+                                production_run_id=production_run_id,
+                                role="word_alignment",
+                                slot=f"scene_{idx:02d}",
+                                sha256_hash=align_ref.sha256_hash,
+                            ),
+                            object_key=align_ref.object_key,
                             sha256_hash=align_ref.sha256_hash,
-                        ),
-                        object_key=align_ref.object_key,
-                        sha256_hash=align_ref.sha256_hash,
-                        source_provider=align_res.source_provider,
-                        model_id=align_res.model_id,
-                        model_version=align_res.model_version,
-                        params_hash=align_res.params_hash,
+                            source_provider=full_align_res.source_provider,
+                            model_id=full_align_res.model_id,
+                            model_version=full_align_res.model_version,
+                            params_hash=full_align_res.params_hash,
+                        )
                     )
-                )
+            else:
+                for scene in plan.scenes:
+                    _check_cancel(cancellation_token, f"tts_scene_{scene.scene_index}")
+                    wav_path = safe_resolve_path(
+                        resolved_work, f"tts/scene_{scene.scene_index:02d}.wav"
+                    )
+                    tts_res = self._tts.synthesize(
+                        text=scene.narration_text,
+                        voice_id=plan.voice_id,
+                        output_path=wav_path,
+                    )
+                    _check_cancel(cancellation_token, f"tts_post_scene_{scene.scene_index}")
+                    scene_wav_paths.append(tts_res.audio_path)
+                    voice_durations.append(tts_res.duration_sec)
 
-            # 3. Revalidate actual post-TTS timings against duration policy BEFORE visuals/BGM/mix
+                    tts_ref = self._upload_content_addressed_verified(
+                        workspace_id=ws_id,
+                        local_path=tts_res.audio_path,
+                        artifact_type="voice_tts",
+                        extension="wav",
+                        content_type="audio/wav",
+                        expected_dto_sha256=tts_res.sha256_hash,
+                    )
+                    uploaded_refs.append(tts_ref)
+                    manifest_inputs.append(
+                        AssetInputRecord(
+                            role="voice_tts",
+                            artifact_id=derive_deterministic_artifact_id(
+                                workspace_id=ws_id,
+                                production_run_id=production_run_id,
+                                role="voice_tts",
+                                slot=f"scene_{scene.scene_index:02d}",
+                                sha256_hash=tts_ref.sha256_hash,
+                            ),
+                            object_key=tts_ref.object_key,
+                            sha256_hash=tts_ref.sha256_hash,
+                            source_provider=tts_res.source_provider,
+                            model_id=tts_res.model_id,
+                            model_version=tts_res.model_version,
+                            params_hash=tts_res.params_hash,
+                        )
+                    )
+
+                    _check_cancel(cancellation_token, f"align_scene_{scene.scene_index}")
+                    align_path = safe_resolve_path(
+                        resolved_work, f"align/scene_{scene.scene_index:02d}.json"
+                    )
+                    align_res = self._aligner.align(
+                        audio_path=tts_res.audio_path,
+                        transcript_text=scene.narration_text,
+                        output_json_path=align_path,
+                    )
+                    _check_cancel(cancellation_token, f"align_post_scene_{scene.scene_index}")
+                    scene_word_timings.append(align_res.words)
+
+                    align_ref = self._upload_content_addressed_verified(
+                        workspace_id=ws_id,
+                        local_path=align_res.transcript_path,
+                        artifact_type="word_alignment",
+                        extension="json",
+                        content_type="application/json",
+                        expected_dto_sha256=align_res.sha256_hash,
+                    )
+                    uploaded_refs.append(align_ref)
+                    manifest_inputs.append(
+                        AssetInputRecord(
+                            role="word_alignment",
+                            artifact_id=derive_deterministic_artifact_id(
+                                workspace_id=ws_id,
+                                production_run_id=production_run_id,
+                                role="word_alignment",
+                                slot=f"scene_{scene.scene_index:02d}",
+                                sha256_hash=align_ref.sha256_hash,
+                            ),
+                            object_key=align_ref.object_key,
+                            sha256_hash=align_ref.sha256_hash,
+                            source_provider=align_res.source_provider,
+                            model_id=align_res.model_id,
+                            model_version=align_res.model_version,
+                            params_hash=align_res.params_hash,
+                        )
+                    )
+
+            # 3. Revalidate actual post-TTS timings against duration policy BEFORE visuals/mix
             _check_cancel(cancellation_token, "resolve_timings")
             slot_durations, clip_durations, eff_transitions, xfade_offsets = resolve_scene_timings(
                 plan,
@@ -294,7 +418,6 @@ class MediaProductionPipeline:
                 destination=destination,
             )
 
-            # Assemble padded voice master, independently verify bytes, and upload to storage
             voice_master_path = safe_resolve_path(resolved_work, "audio/voice_master.wav")
             _, total_audio_dur = build_padded_voice_track(
                 scene_wav_paths=scene_wav_paths,
@@ -326,12 +449,11 @@ class MediaProductionPipeline:
                     model_id="padded-voice-master-v1",
                     model_version="1.0",
                     params_hash=hashlib.sha256(
-                        json.dumps(slot_durations, separators=(",", ":")).encode("utf-8")
+                        json.dumps(slot_durations, separators=(",", ":")).encode()
                     ).hexdigest(),
                 )
             )
 
-            # Shift per-scene word timestamps onto global timeline & compile .ass subtitles
             _check_cancel(cancellation_token, "subtitles")
             global_words: list[WordTiming] = []
             scene_offset_sec = 0.0
@@ -389,56 +511,82 @@ class MediaProductionPipeline:
                 )
             )
 
-            # 4. Generate or retrieve scene-specific visuals & validate strictly BEFORE render
+            # 4. Generate continuity-locked scene visuals (NEVER repeating hook_text blindly)
             scene_asset_paths: list[Path] = []
             scene_media_types: list[VisualMediaType] = []
             scene_visual_results: list[SceneVisualResult] = []
             prompt_specs: list[SceneVisualPromptSpec] = []
             visual_shas: list[str] = []
+            supports_ref_img = _visual_adapter_accepts_reference_image(self._visuals)
 
             for scene, clip_dur in zip(plan.scenes, clip_durations, strict=True):
                 _check_cancel(cancellation_token, f"visual_scene_{scene.scene_index}")
+                continuity_ctx = encode_scene_continuity_context(
+                    visual_continuity=plan.visual_continuity,
+                    scene_continuity=scene.continuity,
+                )
                 spec = build_scene_visual_prompt(
                     scene_index=scene.scene_index,
                     visual_prompt=scene.visual_prompt,
                     narration_text=scene.narration_text,
                     camera_motion=scene.camera_motion,
                     target_duration_sec=clip_dur,
-                    scene_context=package.hook_text,
+                    scene_context=continuity_ctx,
                 )
                 prompt_specs.append(spec)
                 requested_out = safe_resolve_path(
                     resolved_work, f"visuals/scene_{scene.scene_index:02d}.png"
                 )
-                vis_res = self._visuals.generate_scene_visual(
-                    scene_index=scene.scene_index,
-                    visual_prompt=scene.visual_prompt,
-                    width=plan.width,
-                    height=plan.height,
-                    output_path=requested_out,
-                    narration_text=scene.narration_text,
-                    camera_motion=scene.camera_motion,
-                    target_duration_sec=clip_dur,
-                    scene_context=package.hook_text,
-                )
+                gen_kwargs: dict[str, Any] = {
+                    "scene_index": scene.scene_index,
+                    "visual_prompt": scene.visual_prompt,
+                    "width": plan.width,
+                    "height": plan.height,
+                    "output_path": requested_out,
+                    "narration_text": scene.narration_text,
+                    "camera_motion": scene.camera_motion,
+                    "target_duration_sec": clip_dur,
+                    "scene_context": continuity_ctx,
+                }
+                if (
+                    supports_ref_img
+                    and scene.continuity is not None
+                    and scene.continuity.reference_scene_index is not None
+                    and 0 <= scene.continuity.reference_scene_index < len(scene_asset_paths)
+                ):
+                    ref_candidate = scene_asset_paths[scene.continuity.reference_scene_index]
+                    if ref_candidate.suffix.lower() in {".png", ".jpg", ".jpeg"}:
+                        gen_kwargs["reference_image_path"] = ref_candidate
+
+                vis_res = self._visuals.generate_scene_visual(**gen_kwargs)
                 _check_cancel(cancellation_token, f"visual_post_scene_{scene.scene_index}")
                 scene_visual_results.append(vis_res)
                 scene_asset_paths.append(vis_res.asset_path)
                 scene_media_types.append(vis_res.media_type)
 
-            # Validate ALL scene visual assets strictly BEFORE uploads & FFmpeg composition
             visual_validation = self._visual_validator.validate_scene_assets(
                 visual_results=scene_visual_results,
                 prompt_specs=prompt_specs,
                 cancellation_token=cancellation_token,
                 strict=True,
             )
+            semantic_audit = run_visual_semantic_audit(
+                visual_results=scene_visual_results,
+                prompt_specs=prompt_specs,
+                reviewer=self._semantic_reviewer,
+            )
 
-            # Generate visual contact sheet from the exact validated footage
             contact_sheet_path = safe_resolve_path(resolved_work, "output/visual_contact_sheet.png")
+            contact_sheet_manifest_path = safe_resolve_path(
+                resolved_work, "output/visual_contact_sheet_review.json"
+            )
             generate_visual_contact_sheet(
                 visual_results=scene_visual_results,
                 output_path=contact_sheet_path,
+                prompt_specs=prompt_specs,
+                validation_summary=visual_validation,
+                semantic_audit=semantic_audit,
+                manifest_output_path=contact_sheet_manifest_path,
                 cancellation_token=cancellation_token,
             )
             contact_sheet_ref = self._upload_content_addressed_verified(
@@ -582,14 +730,22 @@ class MediaProductionPipeline:
                 cancellation_token=cancellation_token,
             )
 
-            # 7. Run automated Technical QA Gate (fail-closed)
+            # 7. Run automated Technical QA Gate including independent <=300s duration check
             _check_cancel(cancellation_token, "qa_gate")
+            effective_max_dur = min(
+                MAX_FILM_DURATION_FLOAT,
+                self._duration_policy.effective_max_total_duration_sec(
+                    destination,
+                    package_max_duration_sec=float(plan.max_film_duration_sec),
+                ),
+            )
             qa_report = self._qa_gate.inspect(
                 video_path=render_res.video_path,
                 expected_width=plan.width,
                 expected_height=plan.height,
                 expected_fps=plan.fps,
                 target_lufs=plan.target_lufs,
+                max_duration_sec=effective_max_dur,
                 strict=True,
                 cancellation_token=cancellation_token,
             )
@@ -661,6 +817,7 @@ class MediaProductionPipeline:
                 workspace_id=ws_id,
                 production_run_id=production_run_id,
                 platform_git_sha=self._platform_git_sha,
+                package_schema_version=plan.package_schema_version,
                 production_package_sha256=plan.production_package_sha256,
                 inputs=tuple(manifest_inputs),
                 audio_mix=audio_provenance,
@@ -704,6 +861,7 @@ class MediaProductionPipeline:
                 mixed_audio_sha256=mixed_audio_ref.sha256_hash,
                 manifest_sha256=manifest_sha,
                 contact_sheet_key=contact_sheet_ref.object_key,
+                semantic_audit_status=semantic_audit.status,
                 av_sync_delta_ms=qa_report.av_sync_delta_ms,
                 integrated_lufs=qa_report.integrated_lufs,
             )
@@ -724,7 +882,9 @@ class MediaProductionPipeline:
                 render_result=render_res,
                 uploaded_input_refs=tuple(uploaded_refs),
                 visual_validation=visual_validation,
+                visual_semantic_audit=semantic_audit,
                 contact_sheet_path=contact_sheet_path,
                 contact_sheet_ref=contact_sheet_ref,
+                contact_sheet_manifest_path=contact_sheet_manifest_path,
                 scene_visual_results=tuple(scene_visual_results),
             )

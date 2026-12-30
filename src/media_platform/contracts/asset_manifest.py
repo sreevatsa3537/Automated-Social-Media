@@ -127,7 +127,7 @@ class AssetManifestV1(BaseModel):
             sort_keys=True,
             separators=(",", ":"),
             ensure_ascii=True,
-        ).encode("utf-8")
+        ).encode()
         return hashlib.sha256(raw).hexdigest()
 
 
@@ -140,7 +140,7 @@ class AssetManifestV2(BaseModel):
     workspace_id: uuid.UUID
     production_run_id: uuid.UUID
     platform_git_sha: str = Field(min_length=7, max_length=64)
-    package_schema_version: Literal["1.0"] = "1.0"
+    package_schema_version: Literal["1.0", "2.0"] = "1.0"
     production_package_sha256: str = Field(min_length=64, max_length=64)
     inputs: tuple[AssetInputRecord, ...] = Field(min_length=1)
     audio_mix: AudioMixProvenance
@@ -164,5 +164,5 @@ class AssetManifestV2(BaseModel):
             sort_keys=True,
             separators=(",", ":"),
             ensure_ascii=True,
-        ).encode("utf-8")
+        ).encode()
         return hashlib.sha256(raw).hexdigest()
