@@ -118,7 +118,9 @@ def _make_causal_snapshot() -> StoryBibleSnapshot:
         series_id=uuid.uuid4(),
         series_slug="cellar-frequency",
         series_title="Cellar Frequency",
-        premise="An acoustic tech trapped in her basement decodes a live tape proving who locked her in.",
+        premise=(
+            "An acoustic tech trapped in her basement decodes a live tape proving who locked her in."
+        ),
         tone_guide="Grounded enclosed psychological thriller.",
         total_planned_episodes=5,
         as_of_episode=0,
@@ -308,7 +310,12 @@ def test_voicestudio_probe_voice_validation_and_supported_parameter_gating(
         if req.url.path == "/health":
             return httpx.Response(
                 200,
-                json={"status": "ok", "version": "0.6.3", "engine": "omnivoice-gguf", "device": "vulkan"},
+                json={
+                    "status": "ok",
+                    "version": "0.6.3",
+                    "engine": "omnivoice-gguf",
+                    "device": "vulkan",
+                },
             )
         if req.url.path == "/openapi.json":
             return httpx.Response(
@@ -366,11 +373,15 @@ def test_voicestudio_probe_voice_validation_and_supported_parameter_gating(
 
     # Rejects foreign Kokoro ID and reserved OpenAI alias (never silently picks first profile)
     with pytest.raises(ValidationGateError, match="Cross-provider"):
-        adapter.synthesize(text="Hello world.", voice_id="kokoro_am_onyx", output_path=tmp_path / "a.wav")
+        adapter.synthesize(
+            text="Hello world.", voice_id="kokoro_am_onyx", output_path=tmp_path / "a.wav"
+        )
     with pytest.raises(ValidationGateError, match="reserved unconditioned alias"):
         adapter.synthesize(text="Hello world.", voice_id="onyx", output_path=tmp_path / "b.wav")
     with pytest.raises(ValidationGateError, match="was not found in saved profiles"):
-        adapter.synthesize(text="Hello world.", voice_id="nonexistent_prof", output_path=tmp_path / "c.wav")
+        adapter.synthesize(
+            text="Hello world.", voice_id="nonexistent_prof", output_path=tmp_path / "c.wav"
+        )
 
     # Explicit valid profile succeeds; seed sent (supported), instructions omitted (unsupported)
     res = adapter.synthesize(
@@ -730,9 +741,9 @@ def test_in_memory_story_bible_persists_settings_and_hard_300s_duration_cap() ->
     with pytest.raises(ValidationError):
         ProductionDurationPolicy(destination_max_durations_sec={"film": 301.0})
 
-    # 300.0s film accepted, 300.1s rejected at both preflight/post-TTS and TechnicalQAGate
+    # 300.0s film accepted, 300.1s rejected at both post-TTS total limit and TechnicalQAGate
     planner = ScenePlanner(duration_policy=FILM_DURATION_POLICY)
-    ten_scenes_300s = ProductionPackageV2(
+    twelve_scenes_300s = ProductionPackageV2(
         workspace_id=ws_id,
         channel_id=ch_id,
         engine_type="FICTION",
@@ -743,9 +754,9 @@ def test_in_memory_story_bible_persists_settings_and_hard_300s_duration_cap() ->
                 scene_index=i,
                 narration_text="A crisp tense sentence spoken steadily.",
                 visual_prompt=f"Basement scene {i}",
-                min_duration_sec=30.0,
+                min_duration_sec=25.0,
             )
-            for i in range(10)
+            for i in range(12)
         ),
         audio_mix=AudioMixDirective(voice_id="prof_vault_01"),
         narrator=NarratorVoiceConfig(
@@ -756,16 +767,16 @@ def test_in_memory_story_bible_persists_settings_and_hard_300s_duration_cap() ->
         max_film_duration_sec=300,
         publish_metadata=PublishMetadata(title="Five Minute Film"),
     )
-    plan_300 = planner.plan(ten_scenes_300s)
+    plan_300 = planner.plan(twelve_scenes_300s)
     slots, _, _, _ = resolve_scene_timings(
-        plan_300, [29.0] * 10, duration_policy=FILM_DURATION_POLICY
+        plan_300, [24.75] * 12, duration_policy=FILM_DURATION_POLICY
     )
     assert sum(slots) == pytest.approx(300.0)
 
-    # 300.1s rejected at post-TTS
-    with pytest.raises(ValidationGateError, match="exceeds limit"):
+    # 300.1s rejected specifically on total film duration limit (each scene <= 25.1s < 30.0s cap)
+    with pytest.raises(ValidationGateError, match=r"actual total duration.*exceeds limit"):
         resolve_scene_timings(
-            plan_300, [29.75] * 9 + [29.85], duration_policy=FILM_DURATION_POLICY
+            plan_300, [24.75] * 11 + [24.85], duration_policy=FILM_DURATION_POLICY
         )
 
     # TechnicalQAGate independently rejects rendered files > 300.0s
