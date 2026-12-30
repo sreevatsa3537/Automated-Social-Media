@@ -1,16 +1,24 @@
-"""Media production ports (TTS, forced alignment, visuals, BGM) and scene prompt builder."""
+"""Media production ports (TTS, alignment, visuals, BGM, semantic review) & prompt compiler."""
 
 from __future__ import annotations
 
+import json
 import re
 from pathlib import Path
 from typing import Any, Literal, Protocol
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
+from media_platform.contracts.production_package import (
+    SceneContinuityMetadata,
+    VisualContinuitySpec,
+)
 from media_platform.ports.storage import validate_sha256_hex
 
 VisualMediaType = Literal["image", "video"]
+VisualSemanticStatus = Literal["VERIFIED_PASS", "VERIFIED_FAIL", "UNVERIFIED"]
+
+_CONTINUITY_CONTEXT_PREFIX = "__CONTINUITY_V2__:"
 
 _TOKEN_RE = re.compile(r"[a-zA-Z0-9]+")
 _TIME_WORDS_RE = re.compile(
@@ -90,7 +98,7 @@ _STOPWORDS = frozenset(
 _CAMERA_MOTION_DESCRIPTIONS: dict[str, str] = {
     "static": "locked-off tripod framing with subtle natural micro-movement",
     "zoom_in": "slow creeping push-in camera movement toward the central subject",
-    "zoom_out": "slow unsettling pull-back camera movement revealing dark surroundings",
+    "zoom_out": "slow unsettling pull-back camera movement revealing surroundings",
     "pan_left": "slow controlled horizontal pan left across physical textures",
     "pan_right": "slow controlled horizontal pan right revealing details in shadow",
 }
@@ -98,10 +106,18 @@ _DEFAULT_NEGATIVE_PROMPT = (
     "abstract geometric rectangles, solid color gradient, color bars, flat placeholder, "
     "text overlay, subtitles, watermark, logo, cartoon, low quality, static freeze frame"
 )
+_NIGHT_NEGATIVE_ADDITIONS = (
+    "daylight, sunlight, sunny, daytime, morning light, midday sun, blue sky, bright outdoor sky"
+)
+_INTERIOR_NEGATIVE_ADDITIONS = (
+    "exterior, outside of house, house exterior, building facade, outdoor street, "
+    "front yard, driveway, trees, open sky, clouds"
+)
+_DAY_NEGATIVE_ADDITIONS = "pitch black midnight darkness, heavy night shadows"
 
 
 class SceneVisualPromptSpec(BaseModel):
-    """Scene-specific semantic visual brief derived from narration and scene context."""
+    """Scene-specific semantic visual brief derived from visual bible, scene, and narration."""
 
     model_config = ConfigDict(frozen=True, extra="forbid")
 
@@ -109,12 +125,59 @@ class SceneVisualPromptSpec(BaseModel):
     narration_text: str = Field(default="", max_length=1200)
     scene_description: str = Field(min_length=1, max_length=1200)
     cinematic_prompt: str = Field(min_length=1, max_length=2400)
-    negative_prompt: str = Field(default=_DEFAULT_NEGATIVE_PROMPT, max_length=600)
+    negative_prompt: str = Field(default=_DEFAULT_NEGATIVE_PROMPT, max_length=1200)
     search_queries: tuple[str, ...] = Field(min_length=1, max_length=5)
     expected_keywords: tuple[str, ...] = Field(min_length=1, max_length=24)
     camera_motion: str = Field(default="static", max_length=32)
     target_duration_sec: float = Field(default=4.0, gt=0.0, le=60.0)
     aspect_ratio: str = Field(default="9:16", min_length=3, max_length=16)
+    location_id: str = Field(default="", max_length=96)
+    environment_type: str = Field(default="", max_length=32)
+    time_of_day: str = Field(default="", max_length=32)
+    series_visual_seed: int | None = Field(default=None, ge=0)
+    estimated_word_count: int = Field(default=0, ge=0)
+
+
+def encode_scene_continuity_context(
+    *,
+    visual_continuity: VisualContinuitySpec | None,
+    scene_continuity: SceneContinuityMetadata | None,
+) -> str:
+    """Serialize structured continuity metadata into `scene_context` for port compatibility."""
+    if visual_continuity is None and scene_continuity is None:
+        return ""
+    payload = {
+        "visual_continuity": (
+            visual_continuity.model_dump(mode="json") if visual_continuity is not None else None
+        ),
+        "scene_continuity": (
+            scene_continuity.model_dump(mode="json") if scene_continuity is not None else None
+        ),
+    }
+    return _CONTINUITY_CONTEXT_PREFIX + json.dumps(
+        payload, sort_keys=True, separators=(",", ":"), ensure_ascii=True
+    )
+
+
+def decode_scene_continuity_context(
+    scene_context: str,
+) -> tuple[VisualContinuitySpec | None, SceneContinuityMetadata | None, str]:
+    """Extract structured continuity metadata if encoded in `scene_context`, else plain text."""
+    stripped = scene_context.strip()
+    if not stripped.startswith(_CONTINUITY_CONTEXT_PREFIX):
+        return None, None, stripped
+    raw_json = stripped[len(_CONTINUITY_CONTEXT_PREFIX) :]
+    try:
+        parsed = json.loads(raw_json)
+    except json.JSONDecodeError:
+        return None, None, ""
+    if not isinstance(parsed, dict):
+        return None, None, ""
+    vc_raw = parsed.get("visual_continuity")
+    sc_raw = parsed.get("scene_continuity")
+    vc = VisualContinuitySpec.model_validate(vc_raw) if isinstance(vc_raw, dict) else None
+    sc = SceneContinuityMetadata.model_validate(sc_raw) if isinstance(sc_raw, dict) else None
+    return vc, sc, ""
 
 
 def _extract_content_tokens(text: str) -> list[str]:
@@ -129,6 +192,19 @@ def _extract_content_tokens(text: str) -> list[str]:
     return tokens
 
 
+def _dedup_comma_terms(parts: list[str]) -> str:
+    seen: set[str] = set()
+    out: list[str] = []
+    for part in parts:
+        for item in part.split(","):
+            cleaned = item.strip()
+            key = cleaned.lower()
+            if cleaned and key not in seen:
+                seen.add(key)
+                out.append(cleaned)
+    return ", ".join(out)
+
+
 def build_scene_visual_prompt(
     *,
     scene_index: int,
@@ -137,14 +213,60 @@ def build_scene_visual_prompt(
     camera_motion: str = "static",
     target_duration_sec: float = 4.0,
     scene_context: str = "",
+    visual_continuity: VisualContinuitySpec | None = None,
+    scene_continuity: SceneContinuityMetadata | None = None,
 ) -> SceneVisualPromptSpec:
-    """Derive concrete cinematic prompt, stock queries, and relevance keywords from narration."""
+    """Derive continuity-locked visual prompt, environment negative prompt, and search queries.
+
+    Essential setting, environment lock, time-of-day, lighting, character signatures, and prop
+    states are placed BEFORE decorative cinematography terms.
+    """
     clean_desc = visual_prompt.strip()
     clean_narr = narration_text.strip()
-    clean_ctx = scene_context.strip()
     if not clean_desc:
         msg = "visual_prompt must be non-empty."
         raise ValueError(msg)
+
+    ctx_vc, ctx_sc, plain_ctx = decode_scene_continuity_context(scene_context)
+    eff_vc = visual_continuity or ctx_vc
+    eff_sc = scene_continuity or ctx_sc
+
+    eff_loc_id = ""
+    eff_loc_desc = ""
+    eff_env = ""
+    eff_time = ""
+    eff_lighting = ""
+    eff_grade = ""
+    eff_style = ""
+    series_seed: int | None = None
+
+    if eff_vc is not None:
+        eff_loc_id = eff_vc.primary_location_id
+        eff_loc_desc = eff_vc.primary_location_description
+        eff_env = eff_vc.environment_type
+        eff_time = eff_vc.time_of_day
+        light_bits = [
+            b
+            for b in (
+                eff_vc.lighting_palette,
+                eff_vc.lighting_source,
+                eff_vc.lighting_direction,
+                eff_vc.lighting_intensity_and_temp,
+            )
+            if b.strip()
+        ]
+        eff_lighting = ", ".join(light_bits)
+        eff_grade = eff_vc.color_grade
+        eff_style = eff_vc.cinematic_style_anchor
+        series_seed = eff_vc.series_visual_seed
+
+    if eff_sc is not None:
+        eff_loc_id = eff_sc.location_id or eff_loc_id
+        eff_loc_desc = eff_sc.location_description or eff_loc_desc
+        eff_env = eff_sc.environment_type
+        eff_time = eff_sc.time_of_day
+        if eff_sc.lighting_override.strip():
+            eff_lighting = eff_sc.lighting_override.strip()
 
     combined = f"{clean_desc} {clean_narr}".strip()
     motion_desc = _CAMERA_MOTION_DESCRIPTIONS.get(
@@ -154,42 +276,84 @@ def build_scene_visual_prompt(
     framing_cues: list[str] = []
     if _MACRO_CUES_RE.search(combined):
         framing_cues.append(
-            "extreme macro cinematography, crisp metallic/physical surface detail, shallow depth "
-            "of field, directional practical beam lighting"
+            "extreme macro cinematography, crisp physical surface detail, shallow depth of field"
         )
     if _TIME_WORDS_RE.search(combined):
-        framing_cues.append(
-            "late-night low-key lighting, glowing digital clock or dark nocturnal interior shadows"
-        )
+        framing_cues.append("low-key nocturnal shadows")
     if not framing_cues:
-        framing_cues.append(
-            "photorealistic live-action vertical cinema, practical atmospheric lighting, "
-            "natural film grain, shallow depth of field"
-        )
+        framing_cues.append("photorealistic vertical live-action film still, natural grain")
 
-    prompt_parts = [
-        f"Vertical 9:16 photorealistic cinematic video footage: {clean_desc}.",
-    ]
-    if clean_narr:
-        prompt_parts.append(f"Visualizing the narrative moment: {clean_narr}")
-    if clean_ctx:
-        prompt_parts.append(f"Story atmosphere: {clean_ctx}.")
-    prompt_parts.append(f"Cinematography: {'; '.join(framing_cues)}.")
-    prompt_parts.append(f"Camera movement: {motion_desc}.")
-    prompt_parts.append("Continuous real-world physical motion, no on-screen text or watermarks.")
+    # Build positive prompt with setting & lighting FIRST, decorative framing AFTER
+    prompt_parts: list[str] = []
+    if eff_vc is not None or eff_sc is not None:
+        setting_prefix = [
+            p
+            for p in (
+                f"{eff_time}time" if eff_time == "night" else eff_time,
+                eff_env,
+                eff_loc_desc or eff_loc_id,
+            )
+            if p
+        ]
+        if setting_prefix:
+            prompt_parts.append(f"{', '.join(setting_prefix)}.")
+        prompt_parts.append(f"{clean_desc}.")
+        if eff_lighting:
+            prompt_parts.append(f"Lighting: {eff_lighting}.")
+        if eff_grade or eff_style:
+            style_line = ", ".join(p for p in (eff_grade, eff_style) if p)
+            prompt_parts.append(f"Look: {style_line}.")
+        if eff_sc is not None and eff_sc.characters_present and eff_vc is not None:
+            char_descs = [
+                f"{name}: {eff_vc.character_visual_signatures[name]}"
+                for name in eff_sc.characters_present
+                if name in eff_vc.character_visual_signatures
+            ]
+            if char_descs:
+                prompt_parts.append(f"Subjects: {'; '.join(char_descs)}.")
+        if eff_sc is not None and eff_sc.prop_states:
+            prop_bits = [f"{p.description} ({p.state})" for p in eff_sc.prop_states[:3]]
+            prompt_parts.append(f"Props: {'; '.join(prop_bits)}.")
+        if eff_vc is not None and eff_vc.recurring_environment_details:
+            prompt_parts.append(
+                f"Details: {', '.join(eff_vc.recurring_environment_details[:3])}."
+            )
+        prompt_parts.append(f"Cinematography: {'; '.join(framing_cues)}. {motion_desc}.")
+    else:
+        prompt_parts.append(f"Vertical 9:16 photorealistic cinematic video footage: {clean_desc}.")
+        if clean_narr:
+            prompt_parts.append(f"Visualizing the narrative moment: {clean_narr}")
+        if plain_ctx:
+            prompt_parts.append(f"Scene context: {plain_ctx}.")
+        prompt_parts.append(f"Cinematography: {'; '.join(framing_cues)}.")
+        prompt_parts.append(f"Camera movement: {motion_desc}.")
+        prompt_parts.append("No on-screen text or watermarks.")
+
     cinematic_prompt = " ".join(prompt_parts)[:2400]
+
+    # Environment- and time-specific negative prompt (always preserving placeholder bans)
+    neg_parts: list[str] = [_DEFAULT_NEGATIVE_PROMPT]
+    if eff_time == "night":
+        neg_parts.append(_NIGHT_NEGATIVE_ADDITIONS)
+    elif eff_time == "day":
+        neg_parts.append(_DAY_NEGATIVE_ADDITIONS)
+    if eff_env == "interior":
+        neg_parts.append(_INTERIOR_NEGATIVE_ADDITIONS)
+    if eff_vc is not None and eff_vc.forbidden_visual_elements:
+        neg_parts.append(", ".join(eff_vc.forbidden_visual_elements))
+    negative_prompt = _dedup_comma_terms(neg_parts)[:1200]
 
     desc_tokens = _extract_content_tokens(clean_desc)
     narr_tokens = _extract_content_tokens(clean_narr)
+    loc_tokens = _extract_content_tokens(f"{eff_loc_id} {eff_loc_desc}")
     merged_tokens: list[str] = []
-    for tok in [*desc_tokens, *narr_tokens]:
+    for tok in [*desc_tokens, *narr_tokens, *loc_tokens]:
         if tok not in merged_tokens:
             merged_tokens.append(tok)
 
     if not merged_tokens:
         merged_tokens = ["cinematic", "scene"]
 
-    # Build targeted, non-generic stock video search queries prioritized by specificity.
     queries: list[str] = []
     if len(desc_tokens) >= 2:
         queries.append(" ".join(desc_tokens[:4]))
@@ -211,12 +375,17 @@ def build_scene_visual_prompt(
         narration_text=clean_narr[:1200],
         scene_description=clean_desc[:1200],
         cinematic_prompt=cinematic_prompt,
-        negative_prompt=_DEFAULT_NEGATIVE_PROMPT,
+        negative_prompt=negative_prompt,
         search_queries=tuple(queries[:5]),
         expected_keywords=tuple(merged_tokens[:20]),
         camera_motion=camera_motion,
         target_duration_sec=max(0.5, float(target_duration_sec)),
         aspect_ratio="9:16",
+        location_id=eff_loc_id[:96],
+        environment_type=eff_env[:32],
+        time_of_day=eff_time[:32],
+        series_visual_seed=series_seed,
+        estimated_word_count=len(cinematic_prompt.split()),
     )
 
 
@@ -225,31 +394,33 @@ class WordTiming(BaseModel):
 
     model_config = ConfigDict(frozen=True, extra="forbid")
 
-    word: str = Field(min_length=1, max_length=128)
+    word: str = Field(min_length=1, max_length=120)
     start_sec: float = Field(ge=0.0)
     end_sec: float = Field(gt=0.0)
 
     @model_validator(mode="after")
     def _validate_interval(self) -> WordTiming:
         if self.end_sec <= self.start_sec:
-            msg = f"WordTiming end_sec ({self.end_sec}) must be > start_sec ({self.start_sec})."
+            msg = f"WordTiming end_sec ({self.end_sec}) must exceed start_sec ({self.start_sec})."
             raise ValueError(msg)
         return self
 
 
 class SpeechSynthesisResult(BaseModel):
-    """Verified local WAV audio artifact produced by a TTSProviderPort adapter."""
+    """Verified 48 kHz mono 16-bit PCM WAV output from a TTSProviderPort."""
 
     model_config = ConfigDict(frozen=True, extra="forbid")
 
     audio_path: Path
     duration_sec: float = Field(gt=0.0)
-    sample_rate_hz: int = Field(ge=8000, le=96000)
+    sample_rate_hz: int = Field(default=48_000, ge=8000, le=96000)
     sha256_hash: str = Field(min_length=64, max_length=64)
     source_provider: str = Field(min_length=1, max_length=64)
     model_id: str = Field(min_length=1, max_length=128)
     model_version: str = Field(default="1.0", min_length=1, max_length=64)
     params_hash: str = Field(min_length=64, max_length=64)
+    voice_profile_id: str | None = Field(default=None, max_length=128)
+    generation_params: dict[str, Any] = Field(default_factory=dict)
 
     @model_validator(mode="after")
     def _validate_hashes(self) -> SpeechSynthesisResult:
@@ -259,7 +430,7 @@ class SpeechSynthesisResult(BaseModel):
 
 
 class AlignmentResult(BaseModel):
-    """Word-level forced alignment result and serialized JSON artifact."""
+    """Word-level forced alignment result anchored to an audio WAV."""
 
     model_config = ConfigDict(frozen=True, extra="forbid")
 
@@ -316,13 +487,13 @@ class SceneVisualResult(BaseModel):
 
 
 class BGMAudioResult(BaseModel):
-    """Verified background music WAV stem ready for sidechain-ducked mixing."""
+    """Verified 48 kHz background music bed WAV produced by a BGMProviderPort."""
 
     model_config = ConfigDict(frozen=True, extra="forbid")
 
     audio_path: Path
     duration_sec: float = Field(gt=0.0)
-    sample_rate_hz: int = Field(ge=8000, le=96000)
+    sample_rate_hz: int = Field(default=48_000, ge=8000, le=96000)
     sha256_hash: str = Field(min_length=64, max_length=64)
     source_provider: str = Field(min_length=1, max_length=64)
     model_id: str = Field(min_length=1, max_length=128)
@@ -336,8 +507,35 @@ class BGMAudioResult(BaseModel):
         return self
 
 
+class SceneSemanticAudit(BaseModel):
+    """Pixel-level semantic audit result for one generated scene image/video."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    scene_index: int = Field(ge=0)
+    status: VisualSemanticStatus
+    score: float | None = Field(default=None, ge=0.0, le=1.0)
+    location_match: bool | None = None
+    environment_match: bool | None = None
+    time_of_day_match: bool | None = None
+    lighting_match: bool | None = None
+    explanation: str = Field(min_length=3, max_length=600)
+
+
+class VisualSemanticAuditReport(BaseModel):
+    """Aggregate visual-semantic pixel audit distinguishing true vision review from UNVERIFIED."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    status: VisualSemanticStatus
+    reviewer_backend: str = Field(min_length=1, max_length=128)
+    human_review_required: bool = True
+    scene_audits: tuple[SceneSemanticAudit, ...] = Field(default_factory=tuple)
+    summary: str = Field(default="", max_length=600)
+
+
 class TTSProviderPort(Protocol):
-    """Synthesize narration text into a 48 kHz mono PCM WAV file."""
+    """Synthesize narration text to a verified 48 kHz mono 16-bit PCM WAV file."""
 
     def synthesize(
         self,
@@ -351,7 +549,7 @@ class TTSProviderPort(Protocol):
 
 
 class ForcedAlignmentPort(Protocol):
-    """Align spoken narration audio to exact word-level timestamps."""
+    """Produce word-level timestamps aligned to a synthesized voiceover WAV."""
 
     def align(
         self,
@@ -360,7 +558,7 @@ class ForcedAlignmentPort(Protocol):
         transcript_text: str,
         output_json_path: Path,
     ) -> AlignmentResult:
-        """Produce word-level timestamps for `audio_path` and persist JSON to `output_json_path`."""
+        """Align `transcript_text` to `audio_path` and persist canonical JSON."""
         ...
 
 
@@ -384,8 +582,21 @@ class VisualGeneratorPort(Protocol):
         ...
 
 
+class VisualSemanticReviewerPort(Protocol):
+    """Inspect rendered image/video pixels against scene continuity expectations."""
+
+    def review_scene_visual(
+        self,
+        *,
+        visual: SceneVisualResult,
+        spec: SceneVisualPromptSpec,
+    ) -> SceneSemanticAudit:
+        """Evaluate actual visual content against expected scene/location/time/lighting."""
+        ...
+
+
 class BGMProviderPort(Protocol):
-    """Provide a mood-matched background music WAV stem for a target duration."""
+    """Generate or retrieve a background music WAV bed for a target mood and duration."""
 
     def generate_bgm(
         self,
@@ -394,5 +605,5 @@ class BGMProviderPort(Protocol):
         duration_sec: float,
         output_path: Path,
     ) -> BGMAudioResult:
-        """Generate or retrieve a BGM stem lasting at least `duration_sec`."""
+        """Produce a 48 kHz WAV BGM bed of at least `duration_sec` seconds."""
         ...
