@@ -4,17 +4,19 @@ from __future__ import annotations
 
 import uuid
 from dataclasses import dataclass, field
-from typing import Protocol
+from typing import Any, Protocol
 
 from sqlalchemy import delete, select
 from sqlalchemy.orm import Session, sessionmaker
 
+from media_platform.contracts.production_package import VisualContinuitySpec
+from media_platform.core.constants import MAX_FILM_DURATION_SEC
 from media_platform.core.errors import ValidationGateError
 from media_platform.db.models.fiction import (
     CharacterKnowledgeState,
     CharacterRole,
-    EpisodeStatus,
     EpistemicState,
+    EpisodeStatus,
     FactCategory,
     SeriesStatus,
     StoryCharacter,
@@ -35,6 +37,14 @@ from media_platform.engines.fiction.schemas import (
     TimelineEventSpec,
 )
 
+_UNSET: Any = object()
+
+
+def _parse_visual_continuity_dict(raw: Any) -> VisualContinuitySpec | None:
+    if not isinstance(raw, dict) or not raw:
+        return None
+    return VisualContinuitySpec.model_validate(raw)
+
 
 class StoryBibleRepositoryPort(Protocol):
     """Persistence contract for loading Story Bible snapshots and committing episode mutations."""
@@ -46,7 +56,7 @@ class StoryBibleRepositoryPort(Protocol):
         channel_id: uuid.UUID,
         arc: SeasonArcPlan,
     ) -> uuid.UUID:
-        """Persist a new series, its cast, initial facts, epistemic matrix, and outlines."""
+        """Persist a new series, its cast, narrator/visual settings, facts, and outlines."""
         ...
 
     def load_snapshot(
@@ -57,6 +67,22 @@ class StoryBibleRepositoryPort(Protocol):
         up_to_episode: int,
     ) -> StoryBibleSnapshot:
         """Load immutable Story Bible state valid prior to scripting episode `up_to_episode + 1`."""
+        ...
+
+    def update_series_production_settings(
+        self,
+        *,
+        workspace_id: uuid.UUID,
+        series_id: uuid.UUID,
+        narrator_tts_provider: str | None = _UNSET,
+        narrator_tts_model: str | None = _UNSET,
+        narrator_voice_profile_id: str | None = _UNSET,
+        voice_seed: int | None = _UNSET,
+        voice_instructions: str = _UNSET,
+        visual_continuity: VisualContinuitySpec | None = _UNSET,
+        max_film_duration_sec: int = _UNSET,
+    ) -> None:
+        """Persist updated narrator lock, visual continuity bible, or duration cap on a series."""
         ...
 
     def commit_episode_mutations(
@@ -81,6 +107,13 @@ class _InMemorySeriesState:
     premise: str
     tone_guide: str
     total_planned_episodes: int
+    narrator_tts_provider: str | None = None
+    narrator_tts_model: str | None = None
+    narrator_voice_profile_id: str | None = None
+    voice_seed: int | None = None
+    voice_instructions: str = ""
+    visual_continuity: VisualContinuitySpec | None = None
+    max_film_duration_sec: int = MAX_FILM_DURATION_SEC
     characters: dict[str, CharacterProfile] = field(default_factory=dict)
     facts: dict[str, StoryFactSpec] = field(default_factory=dict)
     knowledge_history: list[CharacterKnowledgeEntry] = field(default_factory=list)
@@ -90,7 +123,7 @@ class _InMemorySeriesState:
 
 
 class InMemoryStoryBibleRepository:
-    """Zero-DB Story Bible repository for fast unit tests and offline local prototyping."""
+    """Zero-DB Story Bible repository mirroring PostgreSQL persistence semantics exactly."""
 
     def __init__(self) -> None:
         self._series: dict[tuple[uuid.UUID, uuid.UUID], _InMemorySeriesState] = {}
@@ -112,6 +145,13 @@ class InMemoryStoryBibleRepository:
             premise=arc.premise,
             tone_guide=arc.tone_guide,
             total_planned_episodes=len(arc.episodes),
+            narrator_tts_provider=arc.narrator_tts_provider,
+            narrator_tts_model=arc.narrator_tts_model,
+            narrator_voice_profile_id=arc.narrator_voice_profile_id,
+            voice_seed=arc.voice_seed,
+            voice_instructions=arc.voice_instructions,
+            visual_continuity=arc.visual_continuity,
+            max_film_duration_sec=arc.max_film_duration_sec,
             characters={c.name: c for c in arc.characters},
             facts={f.fact_key: f for f in arc.initial_facts},
             knowledge_history=list(arc.initial_knowledge),
@@ -119,6 +159,47 @@ class InMemoryStoryBibleRepository:
         )
         self._series[(workspace_id, series_id)] = state
         return series_id
+
+    def update_series_production_settings(
+        self,
+        *,
+        workspace_id: uuid.UUID,
+        series_id: uuid.UUID,
+        narrator_tts_provider: str | None = _UNSET,
+        narrator_tts_model: str | None = _UNSET,
+        narrator_voice_profile_id: str | None = _UNSET,
+        voice_seed: int | None = _UNSET,
+        voice_instructions: str = _UNSET,
+        visual_continuity: VisualContinuitySpec | None = _UNSET,
+        max_film_duration_sec: int = _UNSET,
+    ) -> None:
+        state = self._series.get((workspace_id, series_id))
+        if state is None:
+            msg = f"StorySeries not found: {series_id} in workspace {workspace_id}"
+            raise LookupError(msg)
+        if max_film_duration_sec is not _UNSET:
+            if max_film_duration_sec < 1 or max_film_duration_sec > MAX_FILM_DURATION_SEC:
+                msg = (
+                    f"max_film_duration_sec must be in 1..{MAX_FILM_DURATION_SEC}, "
+                    f"got {max_film_duration_sec}."
+                )
+                raise ValidationGateError(msg)
+            state.max_film_duration_sec = max_film_duration_sec
+        if voice_seed is not _UNSET:
+            if voice_seed is not None and voice_seed < 0:
+                msg = f"voice_seed must be >= 0, got {voice_seed}."
+                raise ValidationGateError(msg)
+            state.voice_seed = voice_seed
+        if narrator_tts_provider is not _UNSET:
+            state.narrator_tts_provider = narrator_tts_provider
+        if narrator_tts_model is not _UNSET:
+            state.narrator_tts_model = narrator_tts_model
+        if narrator_voice_profile_id is not _UNSET:
+            state.narrator_voice_profile_id = narrator_voice_profile_id
+        if voice_instructions is not _UNSET:
+            state.voice_instructions = voice_instructions
+        if visual_continuity is not _UNSET:
+            state.visual_continuity = visual_continuity
 
     def load_snapshot(
         self,
@@ -158,6 +239,13 @@ class InMemoryStoryBibleRepository:
             knowledge_history=visible_knowledge,
             outlines=dict(state.outlines),
             timeline_events=visible_timeline,
+            narrator_tts_provider=state.narrator_tts_provider,
+            narrator_tts_model=state.narrator_tts_model,
+            narrator_voice_profile_id=state.narrator_voice_profile_id,
+            voice_seed=state.voice_seed,
+            voice_instructions=state.voice_instructions,
+            visual_continuity=state.visual_continuity,
+            max_film_duration_sec=state.max_film_duration_sec,
         )
 
     def commit_episode_mutations(
@@ -214,6 +302,20 @@ class InMemoryStoryBibleRepository:
                 update={"is_alive": False, "died_episode_num": draft.episode_number}
             )
 
+        existing_outline = state.outlines.get(draft.episode_number)
+        if existing_outline is not None:
+            state.outlines[draft.episode_number] = existing_outline.model_copy(
+                update={
+                    "title": draft.title,
+                    "target_duration_sec": draft.target_duration_sec,
+                    "visual_continuity_override": (
+                        draft.visual_continuity_override
+                        if draft.visual_continuity_override is not None
+                        else existing_outline.visual_continuity_override
+                    ),
+                }
+            )
+
         state.timeline_events = [
             ev for ev in state.timeline_events if ev.episode_number != draft.episode_number
         ]
@@ -244,6 +346,17 @@ class PostgresStoryBibleRepository:
                 premise=arc.premise,
                 tone_guide=arc.tone_guide,
                 total_planned_episodes=len(arc.episodes),
+                narrator_tts_provider=arc.narrator_tts_provider,
+                narrator_tts_model=arc.narrator_tts_model,
+                narrator_voice_profile_id=arc.narrator_voice_profile_id,
+                voice_seed=arc.voice_seed,
+                voice_instructions=arc.voice_instructions,
+                visual_continuity_json=(
+                    arc.visual_continuity.model_dump(mode="json")
+                    if arc.visual_continuity is not None
+                    else {}
+                ),
+                max_film_duration_sec=arc.max_film_duration_sec,
                 status=SeriesStatus.ACTIVE.value,
             )
             session.add(series)
@@ -296,6 +409,12 @@ class PostgresStoryBibleRepository:
                         cliffhanger_hook=ep.cliffhanger_hook,
                         featured_characters_json=list(ep.featured_characters),
                         facts_to_reveal_json=list(ep.facts_to_reveal),
+                        visual_continuity_override_json=(
+                            ep.visual_continuity_override.model_dump(mode="json")
+                            if ep.visual_continuity_override is not None
+                            else None
+                        ),
+                        target_duration_sec=ep.target_duration_sec,
                         status=EpisodeStatus.OUTLINED.value,
                     )
                 )
@@ -317,6 +436,64 @@ class PostgresStoryBibleRepository:
                 )
             session.flush()
             return series.id
+
+    def update_series_production_settings(
+        self,
+        *,
+        workspace_id: uuid.UUID,
+        series_id: uuid.UUID,
+        narrator_tts_provider: str | None = _UNSET,
+        narrator_tts_model: str | None = _UNSET,
+        narrator_voice_profile_id: str | None = _UNSET,
+        voice_seed: int | None = _UNSET,
+        voice_instructions: str = _UNSET,
+        visual_continuity: VisualContinuitySpec | None = _UNSET,
+        max_film_duration_sec: int = _UNSET,
+    ) -> None:
+        if max_film_duration_sec is not _UNSET and (
+            max_film_duration_sec < 1 or max_film_duration_sec > MAX_FILM_DURATION_SEC
+        ):
+            msg = (
+                f"max_film_duration_sec must be in 1..{MAX_FILM_DURATION_SEC}, "
+                f"got {max_film_duration_sec}."
+            )
+            raise ValidationGateError(msg)
+        if voice_seed is not _UNSET and voice_seed is not None and voice_seed < 0:
+            msg = f"voice_seed must be >= 0, got {voice_seed}."
+            raise ValidationGateError(msg)
+
+        with session_scope(self._session_factory) as session:
+            series = session.scalar(
+                select(StorySeries)
+                .where(
+                    StorySeries.workspace_id == workspace_id,
+                    StorySeries.id == series_id,
+                )
+                .with_for_update()
+            )
+            if series is None:
+                msg = f"StorySeries not found: {series_id} in workspace {workspace_id}"
+                raise LookupError(msg)
+
+            if narrator_tts_provider is not _UNSET:
+                series.narrator_tts_provider = narrator_tts_provider
+            if narrator_tts_model is not _UNSET:
+                series.narrator_tts_model = narrator_tts_model
+            if narrator_voice_profile_id is not _UNSET:
+                series.narrator_voice_profile_id = narrator_voice_profile_id
+            if voice_seed is not _UNSET:
+                series.voice_seed = voice_seed
+            if voice_instructions is not _UNSET:
+                series.voice_instructions = voice_instructions
+            if visual_continuity is not _UNSET:
+                series.visual_continuity_json = (
+                    visual_continuity.model_dump(mode="json")
+                    if visual_continuity is not None
+                    else {}
+                )
+            if max_film_duration_sec is not _UNSET:
+                series.max_film_duration_sec = max_film_duration_sec
+            session.flush()
 
     def load_snapshot(
         self,
@@ -427,6 +604,10 @@ class PostgresStoryBibleRepository:
                     cliffhanger_hook=ep.cliffhanger_hook or "Unresolved suspense cliffhanger.",
                     featured_characters=stored_cast or default_cast,
                     facts_to_reveal=stored_reveals,
+                    target_duration_sec=ep.target_duration_sec,
+                    visual_continuity_override=_parse_visual_continuity_dict(
+                        ep.visual_continuity_override_json
+                    ),
                 )
 
             tl_rows = list(
@@ -470,6 +651,13 @@ class PostgresStoryBibleRepository:
                 knowledge_history=knowledge_history,
                 outlines=outlines,
                 timeline_events=timeline_events,
+                narrator_tts_provider=series.narrator_tts_provider,
+                narrator_tts_model=series.narrator_tts_model,
+                narrator_voice_profile_id=series.narrator_voice_profile_id,
+                voice_seed=series.voice_seed,
+                voice_instructions=series.voice_instructions or "",
+                visual_continuity=_parse_visual_continuity_dict(series.visual_continuity_json),
+                max_film_duration_sec=series.max_film_duration_sec,
             )
 
     def commit_episode_mutations(
@@ -571,7 +759,6 @@ class PostgresStoryBibleRepository:
                 char_row.is_alive = False
                 char_row.died_episode_num = draft.episode_number
 
-            # Replace timeline events for this episode idempotently inside the series lock.
             session.execute(
                 delete(StoryTimelineEvent).where(
                     StoryTimelineEvent.workspace_id == workspace_id,
@@ -603,6 +790,11 @@ class PostgresStoryBibleRepository:
                 )
                 .with_for_update()
             )
+            override_json = (
+                draft.visual_continuity_override.model_dump(mode="json")
+                if draft.visual_continuity_override is not None
+                else None
+            )
             if episode_row is None:
                 episode_row = StoryEpisode(
                     id=uuid.uuid4(),
@@ -617,6 +809,8 @@ class PostgresStoryBibleRepository:
                         {c for b in draft.beats for c in b.characters_present}
                     ),
                     facts_to_reveal_json=sorted({m.fact_key for m in draft.epistemic_mutations}),
+                    visual_continuity_override_json=override_json,
+                    target_duration_sec=draft.target_duration_sec,
                     status=EpisodeStatus.VALIDATED.value,
                     script_json=draft.model_dump(mode="json"),
                     production_package_sha256=production_package_sha256,
@@ -624,6 +818,9 @@ class PostgresStoryBibleRepository:
                 session.add(episode_row)
             else:
                 episode_row.title = draft.title
+                episode_row.target_duration_sec = draft.target_duration_sec
+                if override_json is not None:
+                    episode_row.visual_continuity_override_json = override_json
                 episode_row.status = EpisodeStatus.VALIDATED.value
                 episode_row.script_json = draft.model_dump(mode="json")
                 episode_row.production_package_sha256 = production_package_sha256

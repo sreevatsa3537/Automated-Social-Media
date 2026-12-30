@@ -1,4 +1,4 @@
-"""FictionEngine orchestrator: season arc planning, epistemic-validated scripting, and packaging."""
+"""FictionEngine orchestrator: causal narrative planning, continuity validation & packaging."""
 
 from __future__ import annotations
 
@@ -7,22 +7,33 @@ from decimal import Decimal
 
 from media_platform.contracts.production_package import (
     AudioMixDirective,
+    EnvironmentType,
+    NarratorVoiceConfig,
+    ProductionPackage,
     ProductionPackageV1,
+    ProductionPackageV2,
+    PropStateSnapshot,
     PublishMetadata,
+    SceneContinuityMetadata,
     SceneDirective,
+    SceneDirectiveV2,
+    TimeOfDay,
 )
+from media_platform.core.constants import MAX_FILM_DURATION_SEC
 from media_platform.core.errors import ValidationGateError
 from media_platform.core.logging import bind_log_context, get_logger
 from media_platform.db.models.fiction import EpistemicState
 from media_platform.engines.fiction.continuity import (
     DeterministicContinuityValidator,
     NarrativeContinuityCritic,
+    ValidatorConfig,
 )
 from media_platform.engines.fiction.schemas import (
     ContinuityReport,
     ContinuityViolation,
     EpisodeScriptDraft,
     FictionEpisodeResult,
+    PropRecord,
     SeasonArcPlan,
     StoryBibleSnapshot,
 )
@@ -35,16 +46,71 @@ MAX_SCRIPT_REVISIONS = 2  # Hard cap per Risk Register R-03
 _ZERO_USD = Decimal("0.000000")
 
 
+def _build_episode_system_prompt(
+    *,
+    target_duration_sec: int,
+    max_duration_sec: int,
+) -> str:
+    """Duration-aware causal storytelling prompt replacing the legacy fixed 45s prompt."""
+    bounded_max = min(MAX_FILM_DURATION_SEC, max(15, max_duration_sec))
+    bounded_target = min(bounded_max, max(15, target_duration_sec))
+    return (
+        f"You are writing a tightly plotted, causally connected vertical thriller film targeting "
+        f"~{bounded_target} seconds (absolute hard maximum {bounded_max} seconds; never exceed "
+        f"{MAX_FILM_DURATION_SEC}s). Structure the arc through clear causal progression adapted "
+        "to the target length: (1) hook anomaly, (2) protagonist goal, (3) personal stakes, "
+        "(4) discovery, (5) escalation, (6) consequential decision, (7) consequence, "
+        "(8) reversal reframing an earlier clue, and (9) payoff tied back to the opening hook. "
+        "Every beat MUST connect causally from the previous beat (`cause_from_previous_beat`) "
+        "and produce concrete information or consequence — never write a disconnected sequence "
+        "of eerie props. Track recurring props in `initial_props` and `prop_changes` with explicit "
+        "reasons. Obey the Story Bible epistemic matrix and Visual Continuity Bible strictly: "
+        "preserve location, interior/exterior lock, and time of day unless a beat declares an "
+        "explicit `transition_reason`. Zero AI thriller cliches. Return strict "
+        "EpisodeScriptDraft JSON."
+    )
+
+
 def _format_story_bible_context(snapshot: StoryBibleSnapshot, episode_number: int) -> str:
-    """Render a compact, structured Story Bible prompt block including the epistemic matrix."""
+    """Render a compact, structured Story Bible prompt block including voice & visual bible."""
     lines = [
         f"SERIES: {snapshot.series_title} (slug={snapshot.series_slug})",
         f"PREMISE: {snapshot.premise}",
         f"TONE GUIDE: {snapshot.tone_guide}",
         f"TARGET EPISODE: {episode_number} of {snapshot.total_planned_episodes}",
-        "",
-        "CHARACTERS:",
+        f"MAX FILM DURATION CAP: {min(MAX_FILM_DURATION_SEC, snapshot.max_film_duration_sec)}s",
     ]
+    if snapshot.narrator_voice_profile_id:
+        lines.append(
+            f"LOCKED SERIES NARRATOR: provider={snapshot.narrator_tts_provider or 'configured'} "
+            f"profile={snapshot.narrator_voice_profile_id} (DO NOT override)"
+        )
+
+    outline = snapshot.outlines.get(episode_number)
+    effective_bible = (
+        (outline.visual_continuity_override if outline is not None else None)
+        or snapshot.visual_continuity
+    )
+    if effective_bible is not None:
+        lines.extend(
+            [
+                "",
+                "VISUAL CONTINUITY BIBLE (AUTHORITATIVE WORLD LOCK):",
+                f"- Primary Location: {effective_bible.primary_location_id} "
+                f"({effective_bible.primary_location_description})",
+                f"- Environment: {effective_bible.environment_type} | "
+                f"Time of Day: {effective_bible.time_of_day}",
+                f"- Lighting Palette: {effective_bible.lighting_palette}",
+                f"- Color Grade: {effective_bible.color_grade}",
+                f"- Style Anchor: {effective_bible.cinematic_style_anchor}",
+            ]
+        )
+        if effective_bible.forbidden_visual_elements:
+            lines.append(
+                f"- Forbidden Visual Elements: {', '.join(effective_bible.forbidden_visual_elements)}"
+            )
+
+    lines.extend(["", "CHARACTERS:"])
     for char in snapshot.characters.values():
         alive_label = (
             "ALIVE"
@@ -68,12 +134,11 @@ def _format_story_bible_context(snapshot: StoryBibleSnapshot, episode_number: in
         knower_str = ", ".join(knowers) if knowers else "NOBODY YET"
         lines.append(f"- {fact.fact_key}: {fact.summary} | known_by: [{knower_str}]")
 
-    outline = snapshot.outlines.get(episode_number)
     if outline is not None:
         lines.extend(
             [
                 "",
-                f"EPISODE {episode_number} OUTLINE:",
+                f"EPISODE {episode_number} OUTLINE (target ~{outline.target_duration_sec}s):",
                 f"Title: {outline.title}",
                 f"Synopsis: {outline.synopsis}",
                 f"Hook Premise: {outline.hook_premise}",
@@ -96,7 +161,8 @@ def _build_continuity_revision_prompt(
     ]
     return (
         "Your previous EpisodeScriptDraft failed deterministic continuity validation.\n"
-        "Fix EVERY violation below without introducing new epistemic leaks or cliches:\n"
+        "Fix EVERY violation below without introducing new epistemic leaks, causal gaps, "
+        "location/lighting drift, or cliches:\n"
         + "\n".join(bullet_lines)
         + "\n\nPrevious draft JSON:\n"
         + previous_draft.model_dump_json()
@@ -106,49 +172,190 @@ def _build_continuity_revision_prompt(
     )
 
 
+def _resolve_locked_voice_id(snapshot: StoryBibleSnapshot, draft: EpisodeScriptDraft) -> str:
+    """Enforce series-level narrator lock so the LLM cannot silently change voice_id."""
+    if snapshot.narrator_voice_profile_id and snapshot.narrator_voice_profile_id.strip():
+        return snapshot.narrator_voice_profile_id.strip()
+    return draft.voice_id.strip()
+
+
 def compile_production_package(
     *,
     snapshot: StoryBibleSnapshot,
     draft: EpisodeScriptDraft,
     subtitle_margin_v: int = 440,
-) -> ProductionPackageV1:
-    """Compile a validated EpisodeScriptDraft into an engine-agnostic ProductionPackageV1."""
-    scenes: list[SceneDirective] = []
-    for beat in draft.beats:
-        signatures = [
-            f"{cname} ({snapshot.characters[cname].visual_signature})"
-            for cname in beat.characters_present
-            if cname in snapshot.characters
-        ]
-        enriched_visual = beat.visual_prompt
-        if signatures:
-            cue = "; ".join(signatures)
-            enriched_visual = f"{beat.visual_prompt} | Consistency cues: {cue}"[:1200]
+    emit_v2: bool | None = None,
+) -> ProductionPackage:
+    """Compile a validated EpisodeScriptDraft into ProductionPackageV1 or ProductionPackageV2.
 
-        scenes.append(
-            SceneDirective(
+    - Series-level `narrator_voice_profile_id` ALWAYS takes precedence over LLM `draft.voice_id`.
+    - Emits `ProductionPackageV2` whenever a `VisualContinuitySpec` is active (series or episode
+      override) or `emit_v2=True`.
+    - Preserves `ProductionPackageV1` for legacy snapshots without visual continuity settings
+      so existing V1 hashes and callers stay 100% backward compatible.
+    """
+    locked_voice_id = _resolve_locked_voice_id(snapshot, draft)
+    ep_outline = snapshot.outlines.get(draft.episode_number)
+    active_bible = (
+        draft.visual_continuity_override
+        or (ep_outline.visual_continuity_override if ep_outline is not None else None)
+        or snapshot.visual_continuity
+    )
+    should_emit_v2 = bool(emit_v2) if emit_v2 is not None else (active_bible is not None)
+
+    if not should_emit_v2 or active_bible is None:
+        v1_scenes: list[SceneDirective] = []
+        for beat in draft.beats:
+            signatures = [
+                f"{cname} ({snapshot.characters[cname].visual_signature})"
+                for cname in beat.characters_present
+                if cname in snapshot.characters
+            ]
+            enriched_visual = beat.visual_prompt
+            if signatures:
+                cue = "; ".join(signatures)
+                enriched_visual = f"{beat.visual_prompt} | Consistency cues: {cue}"[:1200]
+
+            v1_scenes.append(
+                SceneDirective(
+                    scene_index=beat.scene_index,
+                    narration_text=beat.narration_text,
+                    visual_prompt=enriched_visual,
+                    camera_motion=beat.camera_motion,
+                    transition_in=beat.transition_in,
+                    min_duration_sec=beat.target_duration_sec,
+                )
+            )
+        return ProductionPackageV1(
+            workspace_id=snapshot.workspace_id,
+            channel_id=snapshot.channel_id,
+            engine_type="FICTION",
+            source_reference_id=f"{snapshot.series_slug}:ep-{draft.episode_number:03d}",
+            hook_text=draft.hook_line,
+            scenes=tuple(v1_scenes),
+            audio_mix=AudioMixDirective(
+                voice_id=locked_voice_id,
+                bgm_mood=draft.bgm_mood,
+                target_lufs=-14.0,
+                subtitle_margin_v=max(420, subtitle_margin_v),
+            ),
+            publish_metadata=PublishMetadata(
+                title=draft.publish_title,
+                description=draft.publish_description,
+                tags=draft.publish_tags,
+                contains_synthetic_media=True,
+            ),
+        )
+
+    # Track prop state evolution across beats so each SceneDirectiveV2 gets exact prop states
+    prop_ledger: dict[str, PropRecord] = {p.prop_id: p for p in draft.initial_props}
+    cur_loc = active_bible.primary_location_id
+    cur_loc_desc = active_bible.primary_location_description
+    cur_env: EnvironmentType = active_bible.environment_type
+    cur_time: TimeOfDay = active_bible.time_of_day
+
+    merged_char_sigs = {
+        **{c.name: c.visual_signature for c in snapshot.characters.values()},
+        **active_bible.character_visual_signatures,
+    }
+    merged_prop_descs = {
+        **{p.prop_id: p.description for p in draft.initial_props},
+        **active_bible.recurring_prop_descriptions,
+    }
+    resolved_bible = active_bible.model_copy(
+        update={
+            "character_visual_signatures": merged_char_sigs,
+            "recurring_prop_descriptions": merged_prop_descs,
+        }
+    )
+
+    v2_scenes: list[SceneDirectiveV2] = []
+    for beat in draft.beats:
+        if beat.location_id.strip():
+            cur_loc = beat.location_id.strip()
+        if beat.location_description.strip():
+            cur_loc_desc = beat.location_description.strip()
+        if beat.environment_type is not None:
+            cur_env = beat.environment_type
+        if beat.time_of_day is not None:
+            cur_time = beat.time_of_day
+
+        for pchange in beat.prop_changes:
+            if pchange.prop_id in prop_ledger:
+                existing_p = prop_ledger[pchange.prop_id]
+                prop_ledger[pchange.prop_id] = existing_p.model_copy(
+                    update={
+                        "state": pchange.new_state,
+                        "location_id": pchange.new_location_id or existing_p.location_id,
+                        "holder": (
+                            pchange.new_holder
+                            if pchange.new_holder is not None
+                            else existing_p.holder
+                        ),
+                    }
+                )
+
+        scene_props = tuple(
+            PropStateSnapshot(
+                prop_id=p.prop_id,
+                description=p.description,
+                location_id=p.location_id,
+                state=p.state,
+                holder=p.holder,
+            )
+            for p in prop_ledger.values()
+            if p.location_id == cur_loc or p.holder in beat.characters_present
+        )
+        continuity_meta = SceneContinuityMetadata(
+            location_id=cur_loc,
+            location_description=cur_loc_desc,
+            environment_type=cur_env,
+            time_of_day=cur_time,
+            lighting_override=beat.lighting_override,
+            characters_present=beat.characters_present,
+            prop_states=scene_props,
+            transition_reason=beat.transition_reason,
+            reference_scene_index=0 if beat.scene_index > 0 and not beat.transition_reason else None,
+            reference_asset_ids=resolved_bible.reference_asset_ids,
+        )
+        v2_scenes.append(
+            SceneDirectiveV2(
                 scene_index=beat.scene_index,
                 narration_text=beat.narration_text,
-                visual_prompt=enriched_visual,
+                visual_prompt=beat.visual_prompt,
                 camera_motion=beat.camera_motion,
                 transition_in=beat.transition_in,
                 min_duration_sec=beat.target_duration_sec,
+                continuity=continuity_meta,
             )
         )
 
-    return ProductionPackageV1(
+    max_dur = min(MAX_FILM_DURATION_SEC, snapshot.max_film_duration_sec)
+    target_dur = min(max_dur, draft.target_duration_sec)
+    narrator_cfg = NarratorVoiceConfig(
+        tts_provider=(snapshot.narrator_tts_provider or "configured").strip(),
+        tts_model=(snapshot.narrator_tts_model or "").strip(),
+        voice_profile_id=locked_voice_id,
+        voice_seed=snapshot.voice_seed,
+        voice_instructions=snapshot.voice_instructions,
+    )
+    return ProductionPackageV2(
         workspace_id=snapshot.workspace_id,
         channel_id=snapshot.channel_id,
         engine_type="FICTION",
         source_reference_id=f"{snapshot.series_slug}:ep-{draft.episode_number:03d}",
         hook_text=draft.hook_line,
-        scenes=tuple(scenes),
+        scenes=tuple(v2_scenes),
         audio_mix=AudioMixDirective(
-            voice_id=draft.voice_id,
+            voice_id=locked_voice_id,
             bgm_mood=draft.bgm_mood,
             target_lufs=-14.0,
             subtitle_margin_v=max(420, subtitle_margin_v),
         ),
+        narrator=narrator_cfg,
+        visual_continuity=resolved_bible,
+        target_duration_sec=target_dur,
+        max_film_duration_sec=max_dur,
         publish_metadata=PublishMetadata(
             title=draft.publish_title,
             description=draft.publish_description,
@@ -159,7 +366,7 @@ def compile_production_package(
 
 
 class FictionEngine:
-    """Content Plane engine for serialized psychological thrillers with relational memory."""
+    """Content Plane engine for serialized causal thrillers with relational memory."""
 
     def __init__(
         self,
@@ -175,7 +382,7 @@ class FictionEngine:
             raise ValueError(msg)
         self._llm = llm
         self._repo = repository
-        self._validator = validator or DeterministicContinuityValidator()
+        self._validator = validator
         self._critic = critic
         self._max_revisions = max_revisions
 
@@ -190,21 +397,21 @@ class FictionEngine:
         num_episodes: int = 10,
         use_cache: bool = True,
     ) -> tuple[uuid.UUID, SeasonArcPlan, Decimal]:
-        """Generate and persist a structured N-episode psychological thriller season arc."""
+        """Generate and persist a structured N-episode serialized thriller season arc."""
         if num_episodes < 1 or num_episodes > 30:
             msg = "num_episodes must be between 1 and 30."
             raise ValueError(msg)
 
         system_prompt = (
             "You are a showrunner designing a tight serialized psychological thriller for "
-            "vertical short-form video (YouTube Shorts & Instagram Reels). "
+            "vertical short-form films (up to 300 seconds maximum per episode). "
             "Every character needs a distinct visual_signature. Every hidden secret must be "
             "tracked in initial_facts and initial_knowledge. Return strict SeasonArcPlan JSON."
         )
         user_prompt = (
             f"Create a {num_episodes}-episode serialized psychological thriller arc.\n"
             f"Concept seed: {concept_seed}\n"
-            "Ensure episodes are numbered 1..N with escalating epistemic reveals and sharp hooks."
+            "Ensure episodes are numbered 1..N with escalating causal reveals and sharp hooks."
         )
         res = self._llm.generate_structured(
             workspace_id=workspace_id,
@@ -241,6 +448,7 @@ class FictionEngine:
         episode_number: int,
         production_run_id: uuid.UUID | None,
         profile_name: str,
+        target_duration_sec: int | None = None,
         enable_llm_critic: bool = False,
         use_cache: bool = True,
     ) -> FictionEpisodeResult:
@@ -254,12 +462,36 @@ class FictionEngine:
             series_id=series_id,
             up_to_episode=episode_number - 1,
         )
+        outline = snapshot.outlines.get(episode_number)
+        max_dur = min(MAX_FILM_DURATION_SEC, snapshot.max_film_duration_sec)
+        resolved_target = (
+            target_duration_sec
+            if target_duration_sec is not None
+            else (outline.target_duration_sec if outline is not None else 60)
+        )
+        if resolved_target > max_dur:
+            msg = (
+                f"Requested target_duration_sec ({resolved_target}s) exceeds series "
+                f"max_film_duration_sec ({max_dur}s)."
+            )
+            raise ValidationGateError(msg)
+
+        validator = self._validator or (
+            DeterministicContinuityValidator(
+                ValidatorConfig.for_target_duration(
+                    resolved_target,
+                    max_duration_sec=max_dur,
+                    strict_causal_validation=snapshot.visual_continuity is not None,
+                )
+            )
+            if target_duration_sec is not None or snapshot.visual_continuity is not None
+            else DeterministicContinuityValidator()
+        )
+
         base_prompt = _format_story_bible_context(snapshot, episode_number)
-        system_prompt = (
-            "You are writing a high-retention 45-second vertical psychological thriller Short. "
-            "Respect the Story Bible epistemic matrix strictly: NO character may reference a "
-            "secret fact unless they already know/suspect it or learn it via an EpistemicMutation "
-            "at or before that beat. Zero AI thriller cliches. Return strict EpisodeScriptDraft JSON."
+        system_prompt = _build_episode_system_prompt(
+            target_duration_sec=resolved_target,
+            max_duration_sec=max_dur,
         )
 
         current_prompt = base_prompt
@@ -278,10 +510,15 @@ class FictionEngine:
             )
             total_cost += gen.total_cost_usd
             draft = gen.parsed
+            updates: dict[str, object] = {}
             if draft.episode_number != episode_number:
-                draft = draft.model_copy(update={"episode_number": episode_number})
+                updates["episode_number"] = episode_number
+            if snapshot.narrator_voice_profile_id:
+                updates["voice_id"] = snapshot.narrator_voice_profile_id
+            if updates:
+                draft = draft.model_copy(update=updates)
 
-            report = self._validator.validate(snapshot=snapshot, draft=draft)
+            report = validator.validate(snapshot=snapshot, draft=draft)
 
             if report.passed and enable_llm_critic and self._critic is not None:
                 verdict = self._critic.review(
@@ -318,6 +555,7 @@ class FictionEngine:
                         "fiction_episode_packaged",
                         series_id=str(series_id),
                         episode_number=episode_number,
+                        package_schema_version=package.schema_version,
                         revisions_used=revision_idx,
                         package_sha256=package_sha,
                         total_cost_usd=str(total_cost),
