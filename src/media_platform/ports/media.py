@@ -5,11 +5,12 @@ from __future__ import annotations
 import json
 import re
 from pathlib import Path
-from typing import Any, Literal, Protocol
+from typing import Any, Literal, Protocol, runtime_checkable
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from media_platform.contracts.production_package import (
+    NarratorVoiceConfig,
     SceneContinuityMetadata,
     VisualContinuitySpec,
 )
@@ -283,7 +284,6 @@ def build_scene_visual_prompt(
     if not framing_cues:
         framing_cues.append("photorealistic vertical live-action film still, natural grain")
 
-    # Build positive prompt with setting & lighting FIRST, decorative framing AFTER
     prompt_parts: list[str] = []
     if eff_vc is not None or eff_sc is not None:
         setting_prefix = [
@@ -331,7 +331,6 @@ def build_scene_visual_prompt(
 
     cinematic_prompt = " ".join(prompt_parts)[:2400]
 
-    # Environment- and time-specific negative prompt (always preserving placeholder bans)
     neg_parts: list[str] = [_DEFAULT_NEGATIVE_PROMPT]
     if eff_time == "night":
         neg_parts.append(_NIGHT_NEGATIVE_ADDITIONS)
@@ -545,6 +544,20 @@ class TTSProviderPort(Protocol):
         output_path: Path,
     ) -> SpeechSynthesisResult:
         """Synthesize `text` using `voice_id` into `output_path`."""
+        ...
+
+
+@runtime_checkable
+class NarratorConfigurableTTSPort(Protocol):
+    """Optional TTS protocol enabling per-run/per-speaker NarratorVoiceConfig propagation."""
+
+    @property
+    def tts_provider_name(self) -> str:
+        """Canonical provider identifier (e.g. 'voicestudio', 'kokoro', 'piper')."""
+        ...
+
+    def with_narrator_config(self, narrator: NarratorVoiceConfig) -> TTSProviderPort:
+        """Return a TTS adapter bound to `narrator` (model, seed, instructions) fail-closed."""
         ...
 
 

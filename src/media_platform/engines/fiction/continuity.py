@@ -7,7 +7,7 @@ Enforces:
 - Prop continuity ledger (no unintroduced props or unexplained prop state/location changes).
 - Visual continuity locks (unmotivated location/environment/time transitions, exterior drift
   inside locked interiors, daylight drift inside locked nighttime worlds).
-- Hard 300-second maximum film duration ceiling.
+- Hard 300-second maximum film duration ceiling and per-beat duration ceiling (<=30s).
 """
 
 from __future__ import annotations
@@ -108,6 +108,7 @@ class ValidatorConfig:
     words_per_second: float = 2.75
     min_duration_sec: float = 28.0
     max_duration_sec: float = 62.0
+    max_beat_duration_sec: float = 30.0
     strict_causal_validation: bool = False
 
     @classmethod
@@ -132,6 +133,7 @@ class ValidatorConfig:
             words_per_second=wps,
             min_duration_sec=min_dur,
             max_duration_sec=max_dur,
+            max_beat_duration_sec=min(30.0, float(bounded_max)),
             strict_causal_validation=strict_causal_validation,
         )
 
@@ -175,7 +177,6 @@ class DeterministicContinuityValidator:
         all_valid_facts: set[str],
         violations: list[ContinuityViolation],
     ) -> None:
-        # A. Protagonist objective & personal stakes
         has_goal = bool(draft.protagonist_goal.strip()) or any(
             bool(b.protagonist_objective.strip()) for b in draft.beats
         )
@@ -201,7 +202,6 @@ class DeterministicContinuityValidator:
                 )
             )
 
-        # B. Prop continuity ledger
         prop_ledger: dict[str, PropRecord] = {}
         for prop in draft.initial_props:
             if prop.prop_id in prop_ledger:
@@ -216,7 +216,6 @@ class DeterministicContinuityValidator:
                 )
             prop_ledger[prop.prop_id] = prop
 
-        # C. Visual continuity baseline (episode override > series bible)
         ep_outline = snapshot.outlines.get(draft.episode_number)
         active_bible = (
             draft.visual_continuity_override
@@ -229,11 +228,9 @@ class DeterministicContinuityValidator:
         )
         prev_time: TimeOfDay | None = active_bible.time_of_day if active_bible is not None else None
 
-        # D. Clue setup catalog (facts & props present prior to payoff)
         setup_clues: set[str] = set(all_valid_facts) | set(prop_ledger.keys())
 
         for beat in draft.beats:
-            # 1. Beat contribution & causal chain
             has_contribution = bool(
                 beat.information_revealed.strip()
                 or beat.consequence.strip()
@@ -272,7 +269,6 @@ class DeterministicContinuityValidator:
                     )
                 )
 
-            # 2. Clue setup & earned reversal check
             for clue in beat.clue_setup_keys:
                 setup_clues.add(clue)
 
@@ -310,7 +306,6 @@ class DeterministicContinuityValidator:
                     )
                 )
 
-            # 3. Prop continuity mutations
             for pchange in beat.prop_changes:
                 if pchange.prop_id not in prop_ledger:
                     violations.append(
@@ -355,7 +350,6 @@ class DeterministicContinuityValidator:
                     }
                 )
 
-            # 4. Location, environment_type, and time_of_day transition locking
             eff_loc = beat.location_id.strip() or prev_location
             eff_env = beat.environment_type or prev_env
             eff_time = beat.time_of_day or prev_time
@@ -383,7 +377,6 @@ class DeterministicContinuityValidator:
                     )
                 )
 
-            # 5. Visual prompt drift vs effective interior/night locks
             if eff_env == "interior" and _EXTERIOR_DRIFT_RE.search(beat.visual_prompt):
                 violations.append(
                     ContinuityViolation(
@@ -476,11 +469,33 @@ class DeterministicContinuityValidator:
                 )
             )
 
-        # 3. Total word count, pacing bounds, and hard 300s ceiling
+        # 3. Total word count, per-beat duration ceiling, pacing bounds, and hard 300s ceiling
         full_narration = " ".join(b.narration_text for b in draft.beats)
         word_count = _count_words(full_narration)
         est_duration = round(word_count / self._cfg.words_per_second, 2)
         hard_series_cap = float(min(MAX_FILM_DURATION_SEC, snapshot.max_film_duration_sec))
+        max_beat_cap = min(self._cfg.max_beat_duration_sec, hard_series_cap)
+
+        for beat in draft.beats:
+            beat_words = _count_words(beat.narration_text)
+            beat_est_sec = round(beat_words / self._cfg.words_per_second, 2)
+            if beat_est_sec > max_beat_cap:
+                violations.append(
+                    ContinuityViolation(
+                        code="BEAT_DURATION_EXCEEDED",
+                        severity="ERROR",
+                        scene_index=beat.scene_index,
+                        message=(
+                            f"Beat {beat.scene_index} narration ({beat_words} words, "
+                            f"~{beat_est_sec}s) exceeds per-scene ceiling ({max_beat_cap:.1f}s)."
+                        ),
+                        repair_hint=(
+                            f"Split or trim beat {beat.scene_index} narration below "
+                            f"{int(max_beat_cap)}s."
+                        ),
+                    )
+                )
+
         if est_duration > hard_series_cap or draft.target_duration_sec > hard_series_cap:
             violations.append(
                 ContinuityViolation(
@@ -550,7 +565,7 @@ class DeterministicContinuityValidator:
                     )
                 )
 
-        # 5. Fact catalog consistency (existing + new facts in this episode)
+        # 5. Fact catalog consistency
         known_facts = set(snapshot.facts.keys())
         new_fact_keys: set[str] = set()
         for nf in draft.new_facts:

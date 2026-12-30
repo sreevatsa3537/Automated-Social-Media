@@ -7,8 +7,8 @@ Versioning guarantee:
 - `ProductionPackageV1` (`schema_version="1.0"`) is strictly preserved without extra serialized
   default fields so already-persisted V1 packages retain identical `canonical_sha256()` digests.
 - `ProductionPackageV2` (`schema_version="2.0"`) adds persistent narrator identity locking,
-  series/scene visual continuity bible, prop state tracking, and explicit duration bounds capped
-  at `MAX_FILM_DURATION_SEC` (300s).
+  optional multi-character voice map, optional series/scene visual continuity bible, prop state
+  tracking, and explicit duration bounds capped at `MAX_FILM_DURATION_SEC` (300s).
 """
 
 from __future__ import annotations
@@ -99,7 +99,7 @@ class ProductionPackageV1(BaseModel):
 
 
 class NarratorVoiceConfig(BaseModel):
-    """Immutable series/film narrator lock persisted in PostgreSQL and ProductionPackageV2."""
+    """Immutable series/film narrator or character voice lock persisted in PostgreSQL & V2."""
 
     model_config = ConfigDict(frozen=True, extra="forbid")
 
@@ -167,15 +167,16 @@ class SceneContinuityMetadata(BaseModel):
 
 
 class SceneDirectiveV2(SceneDirective):
-    """v2 scene directive carrying explicit per-scene visual/location/prop continuity metadata."""
+    """v2 scene directive carrying speaker identity and per-scene visual/location/prop metadata."""
 
     model_config = ConfigDict(frozen=True, extra="forbid")
 
+    speaker: str = Field(default="NARRATOR", min_length=1, max_length=120)
     continuity: SceneContinuityMetadata | None = None
 
 
 class ProductionPackageV2(BaseModel):
-    """v2 contract adding locked narrator identity, visual continuity bible, and <=300s bounds."""
+    """v2 contract adding locked narrator/character voices, visual bible, and <=300s bounds."""
 
     model_config = ConfigDict(frozen=True, extra="forbid")
 
@@ -188,7 +189,8 @@ class ProductionPackageV2(BaseModel):
     scenes: tuple[SceneDirectiveV2, ...] = Field(min_length=1, max_length=20)
     audio_mix: AudioMixDirective
     narrator: NarratorVoiceConfig
-    visual_continuity: VisualContinuitySpec
+    character_voices: dict[str, NarratorVoiceConfig] = Field(default_factory=dict)
+    visual_continuity: VisualContinuitySpec | None = None
     target_duration_sec: int = Field(default=60, ge=1, le=MAX_FILM_DURATION_SEC)
     max_film_duration_sec: int = Field(
         default=MAX_FILM_DURATION_SEC, ge=1, le=MAX_FILM_DURATION_SEC

@@ -7,6 +7,8 @@ natively via Vulkan on Intel Arc / AMD / NVIDIA or CPU at `$0.00`.
 Narrator consistency guarantees:
 - Provides explicit `probe_capabilities()` inspecting `/health`, `/openapi.json`, and `/profiles`
   instead of guessing schema fields or assuming an alias locks speaker identity.
+- Implements `NarratorConfigurableTTSPort.with_narrator_config()` so persisted
+  `ProductionPackageV2.narrator` settings (model, seed, instructions) reach `/v1/audio/speech`.
 - Rejects cross-provider voice IDs (`kokoro_*`, `piper_*`) and unconditioned OpenAI aliases
   (`onyx`, `alloy`, `default`, ...) fail-closed unless explicitly opted into diagnostic mode.
 - NEVER silently picks the first returned profile from `/profiles`.
@@ -27,6 +29,7 @@ from typing import Any
 import httpx
 from pydantic import BaseModel, ConfigDict, Field, SecretStr
 
+from media_platform.contracts.production_package import NarratorVoiceConfig
 from media_platform.core.errors import SecurityViolationError, ValidationGateError
 from media_platform.core.logging import get_logger
 from media_platform.core.visual_config import DEFAULT_VOICESTUDIO_MODEL
@@ -163,6 +166,7 @@ class VoiceStudioTTSAdapter:
         ffmpeg_bin: str = "ffmpeg",
         timeout_sec: float = 120.0,
         transport: httpx.BaseTransport | None = None,
+        cached_capabilities: VoiceStudioCapabilityReport | None = None,
     ) -> None:
         cleaned = base_url.strip().rstrip("/")
         if not cleaned.startswith(("http://", "https://")):
@@ -182,7 +186,12 @@ class VoiceStudioTTSAdapter:
         self._ffmpeg_bin = ffmpeg_bin
         self._timeout_sec = timeout_sec
         self._transport = transport
-        self._capabilities: VoiceStudioCapabilityReport | None = None
+        self._capabilities: VoiceStudioCapabilityReport | None = cached_capabilities
+
+    @property
+    def tts_provider_name(self) -> str:
+        """Canonical provider identifier for NarratorConfigurableTTSPort."""
+        return "voicestudio"
 
     @property
     def capabilities(self) -> VoiceStudioCapabilityReport | None:
@@ -194,9 +203,39 @@ class VoiceStudioTTSAdapter:
         """True when persistent speaker profiles are unavailable and single-pass fallback is needed."""
         if self._allow_unconditioned_alias:
             return True
-        if self._capabilities is not None and not self._capabilities.supports_persistent_profiles:
-            return True
-        return False
+        return bool(
+            self._capabilities is not None and not self._capabilities.supports_persistent_profiles
+        )
+
+    def with_narrator_config(self, narrator: NarratorVoiceConfig) -> VoiceStudioTTSAdapter:
+        """Bind persisted NarratorVoiceConfig (model, seed, instructions) fail-closed."""
+        req_provider = narrator.tts_provider.strip().lower()
+        if req_provider not in {"", "configured", "voicestudio"}:
+            msg = (
+                f"NarratorVoiceConfig requests tts_provider='{narrator.tts_provider}', "
+                "which is incompatible with active VoiceStudioTTSAdapter."
+            )
+            raise ValidationGateError(
+                msg,
+                context={
+                    "requested_tts_provider": narrator.tts_provider,
+                    "active_tts_provider": "voicestudio",
+                },
+            )
+        return VoiceStudioTTSAdapter(
+            base_url=self._base_url,
+            model=narrator.tts_model.strip() or self._model,
+            api_key=self._api_key,
+            speed=self._speed,
+            seed=narrator.voice_seed if narrator.voice_seed is not None else self._seed,
+            instructions=narrator.voice_instructions.strip() or self._instructions,
+            allow_unconditioned_alias=self._allow_unconditioned_alias,
+            verify_profile_exists=self._verify_profile_exists,
+            ffmpeg_bin=self._ffmpeg_bin,
+            timeout_sec=self._timeout_sec,
+            transport=self._transport,
+            cached_capabilities=self._capabilities,
+        )
 
     def _auth_headers(self) -> dict[str, str]:
         headers: dict[str, str] = {}
@@ -219,7 +258,9 @@ class VoiceStudioTTSAdapter:
         profile_ids: list[str] = []
         profile_names: list[str] = []
 
-        with httpx.Client(timeout=min(15.0, self._timeout_sec), transport=self._transport) as client:
+        with httpx.Client(
+            timeout=min(15.0, self._timeout_sec), transport=self._transport
+        ) as client:
             try:
                 health_resp = client.get(f"{self._base_url}/health", headers=headers)
             except httpx.HTTPError as exc:
@@ -405,7 +446,6 @@ class VoiceStudioTTSAdapter:
             "speed": self._speed,
         }
 
-        # Only attach seed/instructions when explicitly configured AND not contradicted by probe
         caps = self._capabilities
         sent_seed: int | None = None
         sent_instructions = ""
@@ -480,7 +520,6 @@ class VoiceStudioTTSAdapter:
                 "text_sha256": hashlib.sha256(cleaned.encode()).hexdigest(),
             }
         )
-        # Never log complete narration text; log only provenance metadata and word count.
         logger.info(
             "voicestudio_tts_synthesized",
             model=self._model,
