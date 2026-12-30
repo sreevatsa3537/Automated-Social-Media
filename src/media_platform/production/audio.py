@@ -1,10 +1,12 @@
-"""Deterministic voice track assembly and two-pass FFmpeg EBU R128 sidechain audio mixer."""
+"""Deterministic voice track assembly, single-pass narration slicing, and two-pass LUFS mix."""
 
 from __future__ import annotations
 
+import array
 import hashlib
 import json
 import math
+import re
 import uuid
 import wave
 from collections.abc import Sequence
@@ -12,6 +14,7 @@ from pathlib import Path
 
 from media_platform.core.errors import ValidationGateError
 from media_platform.core.logging import get_logger
+from media_platform.ports.media import WordTiming
 from media_platform.production.cancellation import (
     CancellationToken,
     run_cancellable_subprocess,
@@ -22,6 +25,7 @@ logger = get_logger(__name__)
 
 _CHUNK_SIZE = 1024 * 1024
 _DEFAULT_SAMPLE_RATE = 48_000
+_WORD_SPLIT_RE = re.compile(r"\S+")
 
 
 def _sha256_file(path: Path) -> str:
@@ -30,6 +34,122 @@ def _sha256_file(path: Path) -> str:
         while chunk := fh.read(_CHUNK_SIZE):
             digest.update(chunk)
     return digest.hexdigest()
+
+
+def split_continuous_narration_to_scenes(
+    *,
+    full_wav_path: Path,
+    full_words: Sequence[WordTiming],
+    scene_texts: Sequence[str],
+    output_dir: Path,
+    sample_rate_hz: int = _DEFAULT_SAMPLE_RATE,
+) -> tuple[list[Path], list[float], list[tuple[WordTiming, ...]]]:
+    """Slice a single-pass full-film narration WAV into scene WAVs & shifted WordTimings.
+
+    Used as a fallback when a TTS engine cannot guarantee consistent speaker identity across
+    independent per-scene requests: synthesizes once, aligns the complete transcript, maps
+    aligned words back to each scene boundary, and derives sample-accurate scene WAV segments
+    with short 5 ms click-free ramps.
+    """
+    if not full_wav_path.is_file():
+        msg = f"Missing continuous narration WAV: {full_wav_path}"
+        raise FileNotFoundError(msg)
+    if not scene_texts:
+        msg = "scene_texts must be non-empty for continuous narration segmentation."
+        raise ValidationGateError(msg)
+
+    scene_word_counts = [len(_WORD_SPLIT_RE.findall(txt.strip())) for txt in scene_texts]
+    if any(c <= 0 for c in scene_word_counts):
+        msg = "Every scene must contain at least one spoken word for narration segmentation."
+        raise ValidationGateError(msg)
+    expected_total = sum(scene_word_counts)
+    if len(full_words) != expected_total:
+        msg = (
+            f"Continuous alignment word count ({len(full_words)}) does not match total scene "
+            f"narration word count ({expected_total})."
+        )
+        raise ValidationGateError(msg)
+
+    with wave.open(str(full_wav_path), "rb") as wf:
+        channels = wf.getnchannels()
+        sampwidth = wf.getsampwidth()
+        rate = wf.getframerate()
+        total_frames = wf.getnframes()
+        if channels != 1 or sampwidth != 2 or rate != sample_rate_hz:
+            msg = (
+                f"Continuous narration WAV must be mono 16-bit {sample_rate_hz} Hz PCM, "
+                f"got ch={channels}, width={sampwidth}, rate={rate}."
+            )
+            raise ValidationGateError(msg)
+        raw_bytes = wf.readframes(total_frames)
+
+    all_samples = array.array("h")
+    all_samples.frombytes(raw_bytes)
+    total_dur_sec = total_frames / float(sample_rate_hz)
+
+    # Partition aligned words per scene and derive monotonic cut boundaries
+    scene_word_slices: list[Sequence[WordTiming]] = []
+    cursor = 0
+    for count in scene_word_counts:
+        scene_word_slices.append(full_words[cursor : cursor + count])
+        cursor += count
+
+    cut_times: list[float] = [0.0]
+    for idx in range(len(scene_word_slices) - 1):
+        prev_end = scene_word_slices[idx][-1].end_sec
+        next_start = scene_word_slices[idx + 1][0].start_sec
+        midpoint = (prev_end + next_start) / 2.0 if next_start >= prev_end else prev_end
+        bounded = max(cut_times[-1] + 0.05, min(total_dur_sec - 0.05, midpoint))
+        cut_times.append(bounded)
+    cut_times.append(total_dur_sec)
+
+    output_dir.mkdir(parents=True, exist_ok=True)
+    scene_wav_paths: list[Path] = []
+    scene_durations: list[float] = []
+    scene_word_timings: list[tuple[WordTiming, ...]] = []
+    ramp_frames = max(1, round(0.005 * sample_rate_hz))  # 5 ms anti-click ramp
+
+    for idx, words in enumerate(scene_word_slices):
+        start_sec = cut_times[idx]
+        end_sec = cut_times[idx + 1]
+        start_frame = max(0, min(total_frames - 1, round(start_sec * sample_rate_hz)))
+        end_frame = max(start_frame + 1, min(total_frames, round(end_sec * sample_rate_hz)))
+        seg_samples = array.array("h", all_samples[start_frame:end_frame])
+
+        fade = min(ramp_frames, len(seg_samples) // 4)
+        for k in range(fade):
+            scale = k / float(max(1, fade))
+            seg_samples[k] = round(seg_samples[k] * scale)
+            seg_samples[-(k + 1)] = round(seg_samples[-(k + 1)] * scale)
+
+        seg_path = output_dir / f"scene_{idx:02d}.wav"
+        tmp_path = seg_path.with_name(f".{seg_path.name}.{uuid.uuid4().hex[:10]}.tmp.wav")
+        try:
+            with wave.open(str(tmp_path), "wb") as out_wf:
+                out_wf.setnchannels(1)
+                out_wf.setsampwidth(2)
+                out_wf.setframerate(sample_rate_hz)
+                out_wf.writeframes(seg_samples.tobytes())
+            tmp_path.replace(seg_path)
+        finally:
+            tmp_path.unlink(missing_ok=True)
+
+        seg_dur = round(len(seg_samples) / float(sample_rate_hz), 4)
+        rel_words: list[WordTiming] = []
+        prev_rel_end = 0.0
+        for wt in words:
+            rel_s = round(max(prev_rel_end, wt.start_sec - start_sec), 3)
+            rel_e = round(max(rel_s + 0.02, min(seg_dur, wt.end_sec - start_sec)), 3)
+            if rel_e <= rel_s:
+                rel_e = round(rel_s + 0.02, 3)
+            rel_words.append(WordTiming(word=wt.word, start_sec=rel_s, end_sec=rel_e))
+            prev_rel_end = rel_e
+
+        scene_wav_paths.append(seg_path)
+        scene_durations.append(seg_dur)
+        scene_word_timings.append(tuple(rel_words))
+
+    return scene_wav_paths, scene_durations, scene_word_timings
 
 
 def build_padded_voice_track(
@@ -147,7 +267,7 @@ def _build_sidechain_mix_prefix(*, duration_sec: float, bgm_volume: float) -> st
         f"atrim=0:{dur},asetpts=PTS-STARTPTS,asplit=2[v_sc][v_mix];"
         f"[1:a]aresample=48000:dither_method=none,aformat=sample_fmts=fltp:channel_layouts=stereo,"
         f"atrim=0:{dur},asetpts=PTS-STARTPTS,volume={bgm_volume:.2f}[bgm_bed];"
-        f"[bgm_bed][v_sc]sidechaincompress=threshold=0.04:ratio=6:attack=25:release=250[bgm_ducked];"
+        f"[bgm_bed][v_sc]sidechaincompress=threshold=0.03:ratio=8:attack=20:release=300[bgm_ducked];"
         f"[v_mix][bgm_ducked]amix=inputs=2:duration=first:dropout_transition=0:normalize=0,"
         f"atrim=0:{dur},asetpts=PTS-STARTPTS"
     )
@@ -161,7 +281,7 @@ class FFmpegAudioMixer:
         *,
         ffmpeg_bin: str = "ffmpeg",
         timeout_sec: int = 120,
-        bgm_volume: float = 0.28,
+        bgm_volume: float = 0.10,
     ) -> None:
         self._ffmpeg_bin = ffmpeg_bin
         self._timeout_sec = timeout_sec
@@ -309,11 +429,12 @@ class FFmpegAudioMixer:
             tmp_wav.unlink(missing_ok=True)
 
         sha256_hash = _sha256_file(output_wav)
-        fg_sha = hashlib.sha256(pass2_filter.encode("utf-8")).hexdigest()
+        fg_sha = hashlib.sha256(pass2_filter.encode()).hexdigest()
         logger.info(
             "audio_mixed_two_pass",
             duration_sec=round(duration_sec, 3),
             target_lufs=target_lufs,
+            bgm_volume=self._bgm_volume,
             pass1_input_i=stats.input_i,
         )
         return AudioMixResult(

@@ -1,4 +1,4 @@
-"""Automated Technical QA Gate verifying ffprobe streams, A/V sync, LUFS, black, and silence."""
+"""Automated Technical QA Gate verifying ffprobe streams, <=300s cap, sync, LUFS & blanks."""
 
 from __future__ import annotations
 
@@ -7,6 +7,7 @@ import re
 from pathlib import Path
 from typing import Any
 
+from media_platform.core.constants import MAX_FILM_DURATION_FLOAT
 from media_platform.core.errors import ValidationGateError
 from media_platform.core.logging import get_logger
 from media_platform.production.cancellation import (
@@ -123,7 +124,7 @@ def parse_silencedetect_max_sec(ffmpeg_stderr: str) -> float:
 
 
 class TechnicalQAGate:
-    """Deterministic media QA gate enforcing Shorts/Reels stream, sync, loudness, and blank checks."""
+    """Deterministic media QA gate enforcing stream, sync, loudness, blank, and <=300s checks."""
 
     def __init__(
         self,
@@ -135,7 +136,14 @@ class TechnicalQAGate:
         lufs_tolerance: float = 1.5,
         max_black_sec: float = 1.0,
         max_silence_sec: float = 2.5,
+        max_duration_sec: float = MAX_FILM_DURATION_FLOAT,
     ) -> None:
+        if max_duration_sec <= 0.0 or max_duration_sec > MAX_FILM_DURATION_FLOAT:
+            msg = (
+                f"TechnicalQAGate max_duration_sec ({max_duration_sec}s) must be in "
+                f"(0, {MAX_FILM_DURATION_FLOAT}]."
+            )
+            raise ValueError(msg)
         self._ffmpeg_bin = ffmpeg_bin
         self._ffprobe_bin = ffprobe_bin
         self._timeout_sec = timeout_sec
@@ -143,6 +151,7 @@ class TechnicalQAGate:
         self._lufs_tolerance = lufs_tolerance
         self._max_black_sec = max_black_sec
         self._max_silence_sec = max_silence_sec
+        self._max_duration_sec = max_duration_sec
 
     def evaluate_parsed(
         self,
@@ -155,10 +164,17 @@ class TechnicalQAGate:
         expected_height: int = 1920,
         expected_fps: int = 30,
         target_lufs: float = -14.0,
+        max_duration_sec: float | None = None,
     ) -> TechnicalQAReport:
-        """Apply deterministic QA pass/fail thresholds to parsed probe and filter metrics."""
+        """Apply deterministic QA pass/fail thresholds including hard <=300s duration limit."""
         failures: list[str] = []
         warnings: list[str] = []
+
+        effective_max_dur = min(
+            MAX_FILM_DURATION_FLOAT,
+            self._max_duration_sec,
+            float(max_duration_sec) if max_duration_sec is not None else MAX_FILM_DURATION_FLOAT,
+        )
 
         if not probe["has_video"]:
             failures.append("Missing video stream.")
@@ -190,11 +206,17 @@ class TechnicalQAGate:
             failures.append(f"Audio sample rate mismatch: got {audio_sr} Hz, expected 48000 Hz.")
         if video_dur <= 0.0 or audio_dur <= 0.0:
             failures.append("Non-positive stream duration detected.")
-        elif av_delta_ms >= self._max_av_sync_delta_ms:
-            failures.append(
-                f"A/V sync delta {av_delta_ms:.2f}ms exceeds limit "
-                f"(< {self._max_av_sync_delta_ms}ms)."
-            )
+        else:
+            if video_dur > effective_max_dur or audio_dur > effective_max_dur:
+                failures.append(
+                    f"Rendered duration (video={video_dur:.3f}s, audio={audio_dur:.3f}s) "
+                    f"exceeds maximum allowed duration ({effective_max_dur:.3f}s)."
+                )
+            if av_delta_ms >= self._max_av_sync_delta_ms:
+                failures.append(
+                    f"A/V sync delta {av_delta_ms:.2f}ms exceeds limit "
+                    f"(< {self._max_av_sync_delta_ms}ms)."
+                )
 
         if integrated_lufs is None:
             failures.append("Could not measure EBU R128 integrated loudness.")
@@ -246,6 +268,7 @@ class TechnicalQAGate:
         expected_height: int = 1920,
         expected_fps: int = 30,
         target_lufs: float = -14.0,
+        max_duration_sec: float | None = None,
         strict: bool = True,
         cancellation_token: CancellationToken | None = None,
     ) -> TechnicalQAReport:
@@ -316,6 +339,7 @@ class TechnicalQAGate:
             expected_height=expected_height,
             expected_fps=expected_fps,
             target_lufs=target_lufs,
+            max_duration_sec=max_duration_sec,
         )
         logger.info(
             "technical_qa_completed",
