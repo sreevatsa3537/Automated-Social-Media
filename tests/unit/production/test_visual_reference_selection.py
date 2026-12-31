@@ -55,6 +55,7 @@ def _target_scene(
     wardrobe: str = "damp charcoal raincoat",
     prop_state: str = "handset lifted",
 ) -> PlannedScene:
+    prev_ref_scene = 0 if scene_index > 0 else None
     shot = ShotPlan(
         shot_id=f"cellar:ep002:s{scene_index:02d}:v1",
         episode_number=2,
@@ -101,7 +102,7 @@ def _target_scene(
             location_id=location_id,
             environment_type=environment_type,  # type: ignore[arg-type]
             time_of_day=time_of_day,  # type: ignore[arg-type]
-            previous_reference_scene=0,
+            previous_reference_scene=prev_ref_scene,
         ),
     )
     return PlannedScene(
@@ -127,7 +128,7 @@ def _target_scene(
                     holder="Mara",
                 ),
             ),
-            reference_scene_index=0,
+            reference_scene_index=prev_ref_scene,
         ),
         shot_plan=shot,
     )
