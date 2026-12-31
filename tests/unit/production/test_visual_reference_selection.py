@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import uuid
 from pathlib import Path
+from typing import Any
 
 from media_platform.adapters.media import (
     ProportionalAlignmentAdapter,
@@ -34,8 +35,13 @@ from media_platform.production import (
     MediaProductionPipeline,
     PlannedScene,
     ScenePlanner,
+    VisualAssetValidator,
     evaluate_reference_compatibility,
     select_compatible_visual_reference,
+)
+from media_platform.production.visual_validation import (
+    SceneVisualValidationReport,
+    VisualValidationSummary,
 )
 
 
@@ -44,6 +50,37 @@ def _write_png(path: Path, tag: str) -> tuple[Path, str]:
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_bytes(data)
     return path, hashlib.sha256(data).hexdigest()
+
+
+class _PassThroughValidator(VisualAssetValidator):
+    """Zero-ffprobe validator double for unit-testing pipeline reference gating."""
+
+    def validate_scene_assets(self, **kwargs: Any) -> VisualValidationSummary:
+        vlist = kwargs["visual_results"]
+        reps = tuple(
+            SceneVisualValidationReport(
+                scene_index=v.scene_index,
+                media_type=v.media_type,
+                source_provider=v.source_provider,
+                width=v.width,
+                height=v.height,
+                frames_sampled=1,
+                color_std=20.0,
+                horizontal_flat_ratio=0.1,
+                horizontal_edge_energy=10.0,
+                semantic_relevance_score=0.9,
+                relevance_evidence_source="prompt_echo_only",
+                pixel_semantics_verified=False,
+                passed=True,
+            )
+            for v in vlist
+        )
+        return VisualValidationSummary(
+            passed=True,
+            allow_placeholder_visuals=True,
+            require_video_footage=False,
+            scene_reports=reps,
+        )
 
 
 def _target_scene(
@@ -316,6 +353,7 @@ def test_pipeline_never_passes_reference_to_unsupported_adapter_and_works_withou
         visuals=no_ref_adapter,
         bgm=SyntheticBGMAdapter(),
         storage=store,
+        visual_validator=_PassThroughValidator(),
         allow_placeholder_visuals=True,
     )
     p_cand, s_cand = _write_png(tmp_path / "cand.png", "cand")
@@ -376,6 +414,7 @@ def test_pipeline_never_passes_reference_to_unsupported_adapter_and_works_withou
         visuals=ref_adapter,
         bgm=SyntheticBGMAdapter(),
         storage=store,
+        visual_validator=_PassThroughValidator(),
         allow_placeholder_visuals=True,
     )
     pipe_ref._generate_and_review_scene_visual(
