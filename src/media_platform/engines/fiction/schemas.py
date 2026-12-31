@@ -59,6 +59,38 @@ class PropStateChange(BaseModel):
     reason: str = Field(default="", max_length=300)
 
 
+class HistoricalPropState(BaseModel):
+    """Immutable cross-episode recurring prop state reconstructed from committed scripts."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    prop_id: str = Field(min_length=1, max_length=64, pattern=r"^[a-z0-9_-]+$")
+    description: str = Field(min_length=3, max_length=300)
+    location_id: str = Field(min_length=1, max_length=96)
+    state: str = Field(min_length=1, max_length=120)
+    holder: str | None = Field(default=None, max_length=120)
+    introduced_episode_num: int = Field(ge=1)
+    introduced_scene_index: int = Field(default=0, ge=0)
+    last_changed_episode_num: int = Field(ge=1)
+    last_changed_scene_index: int = Field(default=0, ge=0)
+    last_change_reason: str = Field(default="", max_length=300)
+    is_removed_or_destroyed: bool = False
+
+
+class HistoricalClueRecord(BaseModel):
+    """Immutable cross-episode clue setup & payoff ledger entry."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    clue_key: str = Field(min_length=1, max_length=96)
+    setup_episode_num: int = Field(ge=1)
+    setup_scene_index: int = Field(ge=0)
+    source: str = Field(default="", max_length=300)
+    paid_off: bool = False
+    paid_off_episode_num: int | None = Field(default=None, ge=1)
+    paid_off_scene_index: int | None = Field(default=None, ge=0)
+
+
 class CharacterProfile(BaseModel):
     """Canonical character definition tracked in the relational Story Bible."""
 
@@ -294,6 +326,8 @@ class StoryBibleSnapshot(BaseModel):
     knowledge_history: tuple[CharacterKnowledgeEntry, ...]
     outlines: dict[int, EpisodeOutline]
     timeline_events: tuple[TimelineEventSpec, ...]
+    active_props: dict[str, HistoricalPropState] = Field(default_factory=dict)
+    historical_clues: dict[str, HistoricalClueRecord] = Field(default_factory=dict)
     narrator_tts_provider: str | None = None
     narrator_tts_model: str | None = None
     narrator_voice_profile_id: str | None = None
@@ -327,15 +361,13 @@ class StoryBibleSnapshot(BaseModel):
         return state
 
     def is_character_alive_entering_episode(self, character_name: str, episode_number: int) -> bool:
-        """Return False if character died in any episode strictly before `episode_number`."""
+        """Return True iff character is introduced by `episode_number` and did not die prior."""
         char = self.characters.get(character_name)
-        if char is None:
+        if char is None or char.introduced_episode_num > episode_number:
             return False
-        if char.died_episode_num is not None and char.died_episode_num < episode_number:
-            return False
-        return char.is_alive or (
-            char.died_episode_num is not None and char.died_episode_num >= episode_number
-        )
+        if char.died_episode_num is not None:
+            return char.died_episode_num >= episode_number
+        return char.is_alive
 
 
 class ContinuityViolation(BaseModel):

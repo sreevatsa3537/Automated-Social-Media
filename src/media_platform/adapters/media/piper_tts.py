@@ -1,4 +1,4 @@
-"""Local Piper ONNX CLI adapter obeying TTSProviderPort (zero-shell, 48 kHz normalized WAV)."""
+"""Local Piper ONNX CLI adapter obeying TTSProviderPort & ConfigurableTTSProviderPort."""
 
 from __future__ import annotations
 
@@ -11,6 +11,7 @@ import wave
 from pathlib import Path
 from typing import Any
 
+from media_platform.contracts.production_package import NarratorVoiceConfig
 from media_platform.core.errors import ValidationGateError
 from media_platform.core.logging import get_logger
 from media_platform.ports.media import SpeechSynthesisResult
@@ -19,6 +20,7 @@ logger = get_logger(__name__)
 
 _TARGET_SAMPLE_RATE_HZ = 48_000
 _CHUNK_SIZE = 1024 * 1024
+_ACCEPTED_PROVIDER_NAMES = frozenset({"", "configured", "piper", "local_piper_tts"})
 
 
 def _sha256_file(path: Path) -> str:
@@ -30,9 +32,7 @@ def _sha256_file(path: Path) -> str:
 
 
 def _canonical_params_hash(payload: dict[str, Any]) -> str:
-    raw = json.dumps(payload, sort_keys=True, separators=(",", ":"), ensure_ascii=True).encode(
-        "utf-8"
-    )
+    raw = json.dumps(payload, sort_keys=True, separators=(",", ":"), ensure_ascii=True).encode()
     return hashlib.sha256(raw).hexdigest()
 
 
@@ -214,7 +214,7 @@ class PiperTTSAdapter:
                 "config_sha256": config_sha256,
                 "voice_id": voice_id,
                 "length_scale": self._length_scale,
-                "text_sha256": hashlib.sha256(cleaned.encode("utf-8")).hexdigest(),
+                "text_sha256": hashlib.sha256(cleaned.encode()).hexdigest(),
             }
         )
         model_version = f"piper:{piper_version}+{model_sha256[:12]}"[:64]
@@ -234,4 +234,33 @@ class PiperTTSAdapter:
             model_id=self._model_path.stem[:128],
             model_version=model_version,
             params_hash=params_hash,
+            voice_profile_id=voice_id.strip() or self._model_path.stem,
+            generation_params={
+                "tts_provider": "piper",
+                "length_scale": self._length_scale,
+            },
+        )
+
+    def synthesize_with_config(
+        self,
+        *,
+        text: str,
+        voice_config: NarratorVoiceConfig,
+        output_path: Path,
+    ) -> SpeechSynthesisResult:
+        """Synthesize honoring persisted `NarratorVoiceConfig` and blocking provider mismatch."""
+        provider_norm = voice_config.tts_provider.strip().lower()
+        if provider_norm not in _ACCEPTED_PROVIDER_NAMES:
+            msg = (
+                f"NarratorVoiceConfig tts_provider='{voice_config.tts_provider}' is incompatible "
+                "with PiperTTSAdapter."
+            )
+            raise ValidationGateError(
+                msg,
+                context={"requested_provider": provider_norm, "active_provider": "piper"},
+            )
+        return self.synthesize(
+            text=text,
+            voice_id=voice_config.voice_profile_id,
+            output_path=output_path,
         )

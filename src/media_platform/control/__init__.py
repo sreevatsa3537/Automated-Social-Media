@@ -12,6 +12,10 @@ from media_platform.control.budget import (
     BudgetPolicyEnforcer,
     InMemoryBudgetPolicyEnforcer,
 )
+from media_platform.control.checkpoints import (
+    InMemoryProductionCheckpointStore,
+    PostgresProductionCheckpointStore,
+)
 from media_platform.control.job_queue import (
     MIN_LEASE_SECONDS,
     PostgresJobQueue,
@@ -46,6 +50,7 @@ from media_platform.control.storage_gc import (
     ArtifactGarbageCollector,
     GarbageCollectionReport,
 )
+from media_platform.control.visual_references import PostgresVisualReferenceResolver
 from media_platform.control.workers import (
     ALLOWED_WORKER_STATUS_TRANSITIONS,
     MIN_WORKER_TOKEN_LENGTH,
@@ -83,7 +88,10 @@ __all__ = [
     "BudgetPolicyEnforcer",
     "GarbageCollectionReport",
     "InMemoryBudgetPolicyEnforcer",
+    "InMemoryProductionCheckpointStore",
     "PostgresJobQueue",
+    "PostgresProductionCheckpointStore",
+    "PostgresVisualReferenceResolver",
     "ProductionRunLifecycleService",
     "ProductionRunSnapshot",
     "ProviderPolicy",

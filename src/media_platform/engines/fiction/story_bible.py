@@ -3,9 +3,11 @@
 from __future__ import annotations
 
 import uuid
+from collections.abc import Sequence
 from dataclasses import dataclass, field
 from typing import Any, Protocol
 
+from pydantic import ValidationError
 from sqlalchemy import delete, select
 from sqlalchemy.orm import Session, sessionmaker
 
@@ -15,8 +17,8 @@ from media_platform.core.errors import ValidationGateError
 from media_platform.db.models.fiction import (
     CharacterKnowledgeState,
     CharacterRole,
-    EpistemicState,
     EpisodeStatus,
+    EpistemicState,
     FactCategory,
     SeriesStatus,
     StoryCharacter,
@@ -31,6 +33,8 @@ from media_platform.engines.fiction.schemas import (
     CharacterProfile,
     EpisodeOutline,
     EpisodeScriptDraft,
+    HistoricalClueRecord,
+    HistoricalPropState,
     SeasonArcPlan,
     StoryBibleSnapshot,
     StoryFactSpec,
@@ -39,11 +43,182 @@ from media_platform.engines.fiction.schemas import (
 
 _UNSET: Any = object()
 
+_PROP_DESTROYED_OR_REMOVED_MARKERS: tuple[str, ...] = (
+    "destroyed",
+    "shattered",
+    "smashed",
+    "burned",
+    "incinerated",
+    "melted",
+    "removed permanently",
+    "discarded",
+    "thrown away",
+    "lost permanently",
+)
+
+
+def is_prop_state_destroyed_or_removed(state_text: str) -> bool:
+    """Return True when a prop's canonical state explicitly indicates destruction or removal."""
+    norm = " ".join(state_text.strip().lower().split())
+    return any(marker in norm for marker in _PROP_DESTROYED_OR_REMOVED_MARKERS)
+
 
 def _parse_visual_continuity_dict(raw: Any) -> VisualContinuitySpec | None:
     if not isinstance(raw, dict) or not raw:
         return None
     return VisualContinuitySpec.model_validate(raw)
+
+
+def _derive_character_at_episode(
+    char: CharacterProfile,
+    *,
+    up_to_episode: int,
+) -> CharacterProfile | None:
+    """Project a character to the temporal boundary entering episode `max(1, up_to_episode + 1)`.
+
+    - Excludes characters introduced strictly after `target_episode`.
+    - Derives `is_alive` strictly from `died_episode_num` vs `up_to_episode` so a character
+      dying in episode N is still alive when entering episode N and dead entering episode N+1.
+    """
+    target_episode = max(1, up_to_episode + 1)
+    if char.introduced_episode_num > target_episode:
+        return None
+
+    if char.died_episode_num is not None:
+        if char.died_episode_num <= up_to_episode:
+            eff_alive = False
+            eff_died: int | None = char.died_episode_num
+        else:
+            eff_alive = True
+            eff_died = None
+    else:
+        eff_alive = char.is_alive
+        eff_died = None
+
+    if eff_alive == char.is_alive and eff_died == char.died_episode_num:
+        return char
+    return char.model_copy(update={"is_alive": eff_alive, "died_episode_num": eff_died})
+
+
+def _extract_future_episode_new_fact_keys(
+    episode_scripts: Sequence[tuple[int, dict[str, Any] | EpisodeScriptDraft | None]],
+    *,
+    up_to_episode: int,
+) -> set[str]:
+    """Collect `new_facts` keys declared by episodes strictly after `up_to_episode`."""
+    future_keys: set[str] = set()
+    for ep_num, raw_script in episode_scripts:
+        if ep_num <= up_to_episode or raw_script is None:
+            continue
+        if isinstance(raw_script, EpisodeScriptDraft):
+            for nf in raw_script.new_facts:
+                future_keys.add(nf.fact_key)
+        elif isinstance(raw_script, dict):
+            raw_new_facts = raw_script.get("new_facts")
+            if isinstance(raw_new_facts, list):
+                for item in raw_new_facts:
+                    if isinstance(item, dict) and isinstance(item.get("fact_key"), str):
+                        future_keys.add(item["fact_key"])
+    return future_keys
+
+
+def replay_historical_episode_scripts(
+    episode_scripts: Sequence[tuple[int, dict[str, Any] | EpisodeScriptDraft | None]],
+) -> tuple[dict[str, HistoricalPropState], dict[str, HistoricalClueRecord]]:
+    """Deterministically reconstruct recurring props and clue setups from committed scripts.
+
+    Replays episodes strictly in ascending `episode_number` order:
+    - `initial_props` register new props (never silently resetting already-tracked props).
+    - Non-flashback `prop_changes` evolve state, location, holder, and destruction markers.
+    - `clue_payoff_keys` mark previously set-up clues paid off before registering the beat's
+      `clue_setup_keys`.
+    - Legacy/V1 scripts lacking prop/clue fields replay cleanly with zero errors.
+    """
+    props: dict[str, HistoricalPropState] = {}
+    clues: dict[str, HistoricalClueRecord] = {}
+
+    for ep_num, raw_script in sorted(episode_scripts, key=lambda pair: pair[0]):
+        if raw_script is None:
+            continue
+        if isinstance(raw_script, EpisodeScriptDraft):
+            draft: EpisodeScriptDraft | None = raw_script
+        elif isinstance(raw_script, dict) and raw_script:
+            try:
+                draft = EpisodeScriptDraft.model_validate(raw_script)
+            except ValidationError:
+                draft = None
+        else:
+            draft = None
+
+        if draft is None:
+            continue
+
+        for init_prop in draft.initial_props:
+            if init_prop.prop_id in props:
+                continue
+            props[init_prop.prop_id] = HistoricalPropState(
+                prop_id=init_prop.prop_id,
+                description=init_prop.description,
+                location_id=init_prop.location_id,
+                state=init_prop.state,
+                holder=init_prop.holder,
+                introduced_episode_num=ep_num,
+                introduced_scene_index=init_prop.introduced_scene_index,
+                last_changed_episode_num=ep_num,
+                last_changed_scene_index=init_prop.introduced_scene_index,
+                last_change_reason=init_prop.last_change_reason or "introduced",
+                is_removed_or_destroyed=is_prop_state_destroyed_or_removed(init_prop.state),
+            )
+
+        for beat in sorted(draft.beats, key=lambda b: b.scene_index):
+            if not beat.is_flashback:
+                for pchange in beat.prop_changes:
+                    cur = props.get(pchange.prop_id)
+                    if cur is None:
+                        continue
+                    new_holder = (
+                        pchange.new_holder if pchange.new_holder is not None else cur.holder
+                    )
+                    props[pchange.prop_id] = cur.model_copy(
+                        update={
+                            "state": pchange.new_state,
+                            "location_id": pchange.new_location_id or cur.location_id,
+                            "holder": new_holder,
+                            "last_changed_episode_num": ep_num,
+                            "last_changed_scene_index": beat.scene_index,
+                            "last_change_reason": pchange.reason.strip(),
+                            "is_removed_or_destroyed": is_prop_state_destroyed_or_removed(
+                                pchange.new_state
+                            ),
+                        }
+                    )
+
+            for payoff_key in beat.clue_payoff_keys:
+                existing_clue = clues.get(payoff_key)
+                if existing_clue is not None and not existing_clue.paid_off:
+                    clues[payoff_key] = existing_clue.model_copy(
+                        update={
+                            "paid_off": True,
+                            "paid_off_episode_num": ep_num,
+                            "paid_off_scene_index": beat.scene_index,
+                        }
+                    )
+
+            for setup_key in beat.clue_setup_keys:
+                if setup_key not in clues:
+                    source_desc = (
+                        beat.information_revealed.strip()
+                        or beat.action.strip()
+                        or f"Episode {ep_num} scene {beat.scene_index}"
+                    )
+                    clues[setup_key] = HistoricalClueRecord(
+                        clue_key=setup_key,
+                        setup_episode_num=ep_num,
+                        setup_scene_index=beat.scene_index,
+                        source=source_desc[:300],
+                    )
+
+    return props, clues
 
 
 class StoryBibleRepositoryPort(Protocol):
@@ -120,6 +295,7 @@ class _InMemorySeriesState:
     outlines: dict[int, EpisodeOutline] = field(default_factory=dict)
     timeline_events: list[TimelineEventSpec] = field(default_factory=list)
     episode_packages: dict[int, str] = field(default_factory=dict)
+    episode_drafts: dict[int, EpisodeScriptDraft] = field(default_factory=dict)
 
 
 class InMemoryStoryBibleRepository:
@@ -213,17 +389,47 @@ class InMemoryStoryBibleRepository:
             msg = f"StorySeries not found: {series_id} in workspace {workspace_id}"
             raise LookupError(msg)
 
+        visible_characters: dict[str, CharacterProfile] = {}
+        for name, char in state.characters.items():
+            projected = _derive_character_at_episode(char, up_to_episode=up_to_episode)
+            if projected is not None:
+                visible_characters[name] = projected
+
+        all_scripts: list[tuple[int, dict[str, Any] | EpisodeScriptDraft | None]] = [
+            (ep_num, draft) for ep_num, draft in sorted(state.episode_drafts.items())
+        ]
+        future_fact_keys = _extract_future_episode_new_fact_keys(
+            all_scripts, up_to_episode=up_to_episode
+        )
+        fact_cutoff = 1 if up_to_episode <= 0 else up_to_episode
         visible_facts = {
             k: f
             for k, f in state.facts.items()
-            if f.introduced_episode_num <= max(1, up_to_episode + 1)
+            if f.introduced_episode_num <= fact_cutoff and k not in future_fact_keys
         }
         visible_knowledge = tuple(
-            e for e in state.knowledge_history if e.learned_in_episode_num <= max(0, up_to_episode)
+            sorted(
+                (
+                    e
+                    for e in state.knowledge_history
+                    if e.learned_in_episode_num <= max(0, up_to_episode)
+                    and e.character_name in visible_characters
+                    and e.fact_key in visible_facts
+                ),
+                key=lambda e: (e.learned_in_episode_num, e.character_name, e.fact_key),
+            )
         )
         visible_timeline = tuple(
-            ev for ev in state.timeline_events if ev.episode_number <= up_to_episode
+            sorted(
+                (ev for ev in state.timeline_events if ev.episode_number <= up_to_episode),
+                key=lambda ev: (ev.episode_number, ev.sequence_order),
+            )
         )
+        historical_scripts = [
+            (ep_num, draft) for ep_num, draft in all_scripts if ep_num <= up_to_episode
+        ]
+        active_props, historical_clues = replay_historical_episode_scripts(historical_scripts)
+
         return StoryBibleSnapshot(
             workspace_id=state.workspace_id,
             channel_id=state.channel_id,
@@ -234,11 +440,13 @@ class InMemoryStoryBibleRepository:
             tone_guide=state.tone_guide,
             total_planned_episodes=state.total_planned_episodes,
             as_of_episode=up_to_episode,
-            characters=dict(state.characters),
+            characters=visible_characters,
             facts=visible_facts,
             knowledge_history=visible_knowledge,
             outlines=dict(state.outlines),
             timeline_events=visible_timeline,
+            active_props=active_props,
+            historical_clues=historical_clues,
             narrator_tts_provider=state.narrator_tts_provider,
             narrator_tts_model=state.narrator_tts_model,
             narrator_voice_profile_id=state.narrator_voice_profile_id,
@@ -265,7 +473,9 @@ class InMemoryStoryBibleRepository:
             if new_fact.fact_key in state.facts:
                 msg = f"Duplicate fact_key '{new_fact.fact_key}' already exists in Story Bible."
                 raise ValidationGateError(msg)
-            state.facts[new_fact.fact_key] = new_fact
+            state.facts[new_fact.fact_key] = new_fact.model_copy(
+                update={"introduced_episode_num": draft.episode_number}
+            )
 
         for mut in draft.epistemic_mutations:
             if mut.character_name not in state.characters:
@@ -321,6 +531,7 @@ class InMemoryStoryBibleRepository:
         ]
         state.timeline_events.extend(draft.timeline_events)
         state.episode_packages[draft.episode_number] = production_package_sha256
+        state.episode_drafts[draft.episode_number] = draft
 
 
 class PostgresStoryBibleRepository:
@@ -521,9 +732,10 @@ class PostgresStoryBibleRepository:
                     )
                 )
             )
-            char_name_by_id: dict[uuid.UUID, str] = {c.id: c.name for c in char_rows}
-            characters: dict[str, CharacterProfile] = {
-                c.name: CharacterProfile(
+            char_name_by_id: dict[uuid.UUID, str] = {}
+            characters: dict[str, CharacterProfile] = {}
+            for c in char_rows:
+                raw_char = CharacterProfile(
                     name=c.name,
                     role=CharacterRole(c.role),
                     voice_id=c.voice_id,
@@ -533,21 +745,44 @@ class PostgresStoryBibleRepository:
                     introduced_episode_num=c.introduced_episode_num,
                     died_episode_num=c.died_episode_num,
                 )
-                for c in char_rows
-            }
+                projected = _derive_character_at_episode(raw_char, up_to_episode=up_to_episode)
+                if projected is not None:
+                    char_name_by_id[c.id] = c.name
+                    characters[c.name] = projected
 
+            ep_rows = list(
+                session.scalars(
+                    select(StoryEpisode)
+                    .where(
+                        StoryEpisode.workspace_id == workspace_id,
+                        StoryEpisode.series_id == series_id,
+                    )
+                    .order_by(StoryEpisode.episode_number.asc())
+                )
+            )
+            all_scripts: list[tuple[int, dict[str, Any] | EpisodeScriptDraft | None]] = [
+                (ep.episode_number, ep.script_json) for ep in ep_rows
+            ]
+            future_fact_keys = _extract_future_episode_new_fact_keys(
+                all_scripts, up_to_episode=up_to_episode
+            )
+            fact_cutoff = 1 if up_to_episode <= 0 else up_to_episode
             fact_rows = list(
                 session.scalars(
                     select(StoryFact).where(
                         StoryFact.workspace_id == workspace_id,
                         StoryFact.series_id == series_id,
-                        StoryFact.introduced_episode_num <= max(1, up_to_episode + 1),
+                        StoryFact.introduced_episode_num <= fact_cutoff,
                     )
                 )
             )
-            fact_key_by_id: dict[uuid.UUID, str] = {f.id: f.fact_key for f in fact_rows}
-            facts: dict[str, StoryFactSpec] = {
-                f.fact_key: StoryFactSpec(
+            fact_key_by_id: dict[uuid.UUID, str] = {}
+            facts: dict[str, StoryFactSpec] = {}
+            for f in fact_rows:
+                if f.fact_key in future_fact_keys:
+                    continue
+                fact_key_by_id[f.id] = f.fact_key
+                facts[f.fact_key] = StoryFactSpec(
                     fact_key=f.fact_key,
                     summary=f.summary,
                     category=FactCategory(f.category),
@@ -555,8 +790,6 @@ class PostgresStoryBibleRepository:
                     introduced_episode_num=f.introduced_episode_num,
                     revealed_to_audience_episode_num=f.revealed_to_audience_episode_num,
                 )
-                for f in fact_rows
-            }
 
             ks_rows = list(
                 session.scalars(
@@ -570,27 +803,22 @@ class PostgresStoryBibleRepository:
                 )
             )
             knowledge_history = tuple(
-                CharacterKnowledgeEntry(
-                    character_name=char_name_by_id[row.character_id],
-                    fact_key=fact_key_by_id[row.fact_id],
-                    epistemic_state=EpistemicState(row.epistemic_state),
-                    learned_in_episode_num=row.learned_in_episode_num,
-                    source_note=row.source_note,
+                sorted(
+                    (
+                        CharacterKnowledgeEntry(
+                            character_name=char_name_by_id[row.character_id],
+                            fact_key=fact_key_by_id[row.fact_id],
+                            epistemic_state=EpistemicState(row.epistemic_state),
+                            learned_in_episode_num=row.learned_in_episode_num,
+                            source_note=row.source_note,
+                        )
+                        for row in ks_rows
+                        if row.character_id in char_name_by_id and row.fact_id in fact_key_by_id
+                    ),
+                    key=lambda e: (e.learned_in_episode_num, e.character_name, e.fact_key),
                 )
-                for row in ks_rows
-                if row.character_id in char_name_by_id and row.fact_id in fact_key_by_id
             )
 
-            ep_rows = list(
-                session.scalars(
-                    select(StoryEpisode)
-                    .where(
-                        StoryEpisode.workspace_id == workspace_id,
-                        StoryEpisode.series_id == series_id,
-                    )
-                    .order_by(StoryEpisode.episode_number.asc())
-                )
-            )
             default_cast = tuple(sorted(characters.keys())[:3]) or ("Protagonist",)
             outlines: dict[int, EpisodeOutline] = {}
             for ep in ep_rows:
@@ -636,6 +864,13 @@ class PostgresStoryBibleRepository:
                 for ev in tl_rows
             )
 
+            historical_scripts = [
+                (ep_num, script_raw)
+                for ep_num, script_raw in all_scripts
+                if ep_num <= up_to_episode
+            ]
+            active_props, historical_clues = replay_historical_episode_scripts(historical_scripts)
+
             return StoryBibleSnapshot(
                 workspace_id=series.workspace_id,
                 channel_id=series.channel_id,
@@ -651,6 +886,8 @@ class PostgresStoryBibleRepository:
                 knowledge_history=knowledge_history,
                 outlines=outlines,
                 timeline_events=timeline_events,
+                active_props=active_props,
+                historical_clues=historical_clues,
                 narrator_tts_provider=series.narrator_tts_provider,
                 narrator_tts_model=series.narrator_tts_model,
                 narrator_voice_profile_id=series.narrator_voice_profile_id,

@@ -278,6 +278,7 @@ class ProductionRunLifecycleService:
         actor: str = "system",
         episode_id: uuid.UUID | None = None,
         package_schema_version: str = "1.0",
+        production_run_id: uuid.UUID | None = None,
     ) -> ProductionRunSnapshot:
         """Create a new ProductionRun in CREATED status inside an existing workspace channel."""
         clean_actor = self._validate_actor(actor)
@@ -297,7 +298,7 @@ class ProductionRunLifecycleService:
             raise LookupError(msg)
 
         run = ProductionRun(
-            id=uuid.uuid4(),
+            id=production_run_id if production_run_id is not None else uuid.uuid4(),
             workspace_id=workspace_id,
             channel_id=channel_id,
             engine_type=clean_engine,
@@ -343,6 +344,7 @@ class ProductionRunLifecycleService:
         actor: str = "system",
         episode_id: uuid.UUID | None = None,
         package_schema_version: str = "1.0",
+        production_run_id: uuid.UUID | None = None,
     ) -> ProductionRunSnapshot:
         with session_scope(self._session_factory) as session:
             return self.create_run_in_session(
@@ -353,6 +355,7 @@ class ProductionRunLifecycleService:
                 actor=actor,
                 episode_id=episode_id,
                 package_schema_version=package_schema_version,
+                production_run_id=production_run_id,
             )
 
     def transition_run_in_session(

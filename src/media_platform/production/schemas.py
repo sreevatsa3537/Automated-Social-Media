@@ -6,7 +6,7 @@ import hashlib
 import json
 import uuid
 from pathlib import Path
-from typing import Literal
+from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
@@ -16,6 +16,8 @@ from media_platform.contracts.production_package import (
     SceneContinuityMetadata,
     VisualContinuitySpec,
 )
+from media_platform.contracts.shot_plan import ShotPlan
+from media_platform.contracts.visual_qa import BatchVisualQAReport
 from media_platform.core.constants import MAX_FILM_DURATION_SEC
 from media_platform.ports.media import SceneVisualResult, VisualSemanticAuditReport
 from media_platform.ports.storage import ArtifactRef, validate_sha256_hex
@@ -28,13 +30,15 @@ class PlannedScene(BaseModel):
     model_config = ConfigDict(frozen=True, extra="forbid")
 
     scene_index: int = Field(ge=0)
+    speaker: str = Field(default="NARRATOR", min_length=1, max_length=120)
     narration_text: str = Field(min_length=1, max_length=1200)
-    visual_prompt: str = Field(min_length=1, max_length=1200)
+    visual_prompt: str = Field(min_length=1, max_length=4000)
     camera_motion: Literal["static", "zoom_in", "zoom_out", "pan_left", "pan_right"]
     transition_in: Literal["cut", "fade", "dissolve"]
     min_duration_sec: float = Field(gt=0.0, le=30.0)
     transition_duration_sec: float = Field(ge=0.0, le=2.0)
     continuity: SceneContinuityMetadata | None = None
+    shot_plan: ShotPlan | None = None
 
 
 class SceneBuildPlan(BaseModel):
@@ -52,6 +56,7 @@ class SceneBuildPlan(BaseModel):
     fps: int = Field(default=30, ge=24, le=60)
     voice_id: str = Field(min_length=1, max_length=128)
     narrator: NarratorVoiceConfig | None = None
+    character_voices: dict[str, NarratorVoiceConfig] = Field(default_factory=dict)
     visual_continuity: VisualContinuitySpec | None = None
     target_duration_sec: int | None = Field(default=None, ge=1, le=MAX_FILM_DURATION_SEC)
     max_film_duration_sec: int = Field(
@@ -180,10 +185,13 @@ class ProductionResult(BaseModel):
     uploaded_input_refs: tuple[ArtifactRef, ...]
     visual_validation: VisualValidationSummary | None = None
     visual_semantic_audit: VisualSemanticAuditReport | None = None
+    visual_qa_report: BatchVisualQAReport | None = None
+    visual_qa_report_ref: ArtifactRef | None = None
     contact_sheet_path: Path | None = None
     contact_sheet_ref: ArtifactRef | None = None
     contact_sheet_manifest_path: Path | None = None
     scene_visual_results: tuple[SceneVisualResult, ...] = Field(default_factory=tuple)
+    scene_visual_provenance: dict[int, dict[str, Any]] = Field(default_factory=dict)
 
     def all_uploaded_object_keys(self) -> list[str]:
         """Return deduplicated sorted object keys uploaded during this production attempt."""
@@ -197,4 +205,6 @@ class ProductionResult(BaseModel):
         }
         if self.contact_sheet_ref is not None:
             keys.add(self.contact_sheet_ref.object_key)
+        if self.visual_qa_report_ref is not None:
+            keys.add(self.visual_qa_report_ref.object_key)
         return sorted(keys)

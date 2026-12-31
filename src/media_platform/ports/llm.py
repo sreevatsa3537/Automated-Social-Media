@@ -1,15 +1,17 @@
-"""LLM provider, pricing profile, structured generator, and budget enforcement ports."""
+"""LLM provider, pricing profile, multimodal request, structured generator & budget ports."""
 
 from __future__ import annotations
 
 import hashlib
 import json
 import math
+import re
 import uuid
+from collections.abc import Sequence
 from dataclasses import dataclass
 from decimal import ROUND_CEILING, Decimal
 from pathlib import Path
-from typing import Any, Protocol
+from typing import Any, Literal, Protocol
 
 import yaml
 from pydantic import BaseModel, ConfigDict, Field, model_validator
@@ -18,7 +20,68 @@ from media_platform.core.errors import BudgetEnforcementError
 
 _ONE_MILLION = Decimal("1000000")
 _MICRO_USD = Decimal("0.000001")
+_SHA256_HEX_RE = re.compile(r"^[0-9a-f]{64}$")
+
 LLM_CACHE_KEY_VERSION = "v2"
+ALLOWED_LLM_IMAGE_MIME_TYPES: frozenset[str] = frozenset(
+    {"image/jpeg", "image/png", "image/webp"}
+)
+LLMImageMimeType = Literal["image/jpeg", "image/png", "image/webp"]
+MAX_LLM_IMAGES_PER_REQUEST = 4
+MAX_LLM_IMAGE_BYTES = 4 * 1024 * 1024  # 4 MiB per image
+MAX_LLM_TOTAL_IMAGE_BYTES = 10 * 1024 * 1024  # 10 MiB total across request images
+ESTIMATED_TOKENS_PER_IMAGE = 258
+
+
+class LLMMediaInput(BaseModel):
+    """Validated immutable raster image payload attached to a multimodal LLMRequest."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    mime_type: LLMImageMimeType
+    data: bytes = Field(repr=False)
+    sha256_hash: str = Field(min_length=64, max_length=64)
+    byte_size: int = Field(gt=0, le=MAX_LLM_IMAGE_BYTES)
+
+    @classmethod
+    def from_bytes(cls, data: bytes, *, mime_type: LLMImageMimeType) -> LLMMediaInput:
+        """Construct a verified `LLMMediaInput` from raw raster image bytes."""
+        if not data:
+            msg = "LLMMediaInput image data must be non-empty."
+            raise ValueError(msg)
+        return cls(
+            mime_type=mime_type,
+            data=data,
+            sha256_hash=hashlib.sha256(data).hexdigest(),
+            byte_size=len(data),
+        )
+
+    @model_validator(mode="after")
+    def _validate_media_payload(self) -> LLMMediaInput:
+        if self.mime_type not in ALLOWED_LLM_IMAGE_MIME_TYPES:
+            msg = f"Unsupported LLMMediaInput mime_type: '{self.mime_type}'."
+            raise ValueError(msg)
+        actual_len = len(self.data)
+        if actual_len <= 0:
+            msg = "LLMMediaInput image data must be non-empty."
+            raise ValueError(msg)
+        if actual_len > MAX_LLM_IMAGE_BYTES:
+            msg = f"LLMMediaInput image size ({actual_len} bytes) exceeds {MAX_LLM_IMAGE_BYTES}."
+            raise ValueError(msg)
+        if actual_len != self.byte_size:
+            msg = (
+                f"LLMMediaInput byte_size ({self.byte_size}) does not match actual data length "
+                f"({actual_len})."
+            )
+            raise ValueError(msg)
+        if not _SHA256_HEX_RE.match(self.sha256_hash):
+            msg = "LLMMediaInput sha256_hash must be a 64-character lowercase hex digest."
+            raise ValueError(msg)
+        actual_sha = hashlib.sha256(self.data).hexdigest()
+        if actual_sha != self.sha256_hash:
+            msg = "LLMMediaInput sha256_hash does not match actual image bytes."
+            raise ValueError(msg)
+        return self
 
 
 class ModelProfile(BaseModel):
@@ -73,10 +136,16 @@ class ModelProfile(BaseModel):
         output_cost = (Decimal(output_tokens) * self.output_cost_per_1m_usd) / _ONE_MILLION
         return (input_cost + output_cost).quantize(_MICRO_USD, rounding=ROUND_CEILING)
 
-    def estimate_worst_case_input_tokens(self, system_prompt: str, user_prompt: str) -> int:
-        """Conservatively over-estimate input tokens (~3 chars/token + framing overhead)."""
+    def estimate_worst_case_input_tokens(
+        self,
+        system_prompt: str,
+        user_prompt: str,
+        *,
+        image_count: int = 0,
+    ) -> int:
+        """Conservatively over-estimate input tokens (~3 chars/token + framing + image tokens)."""
         total_chars = len(system_prompt) + len(user_prompt)
-        return math.ceil(total_chars / 3) + 256
+        return math.ceil(total_chars / 3) + 256 + (max(0, image_count) * ESTIMATED_TOKENS_PER_IMAGE)
 
 
 class ModelProfileRegistry:
@@ -129,7 +198,7 @@ class ModelProfileRegistry:
 
 
 class LLMRequest(BaseModel):
-    """Provider-agnostic text/JSON generation request."""
+    """Provider-agnostic text/JSON/multimodal generation request."""
 
     model_config = ConfigDict(frozen=True)
 
@@ -137,8 +206,23 @@ class LLMRequest(BaseModel):
     system_prompt: str
     user_prompt: str
     json_schema: dict[str, Any] | None = None
+    media_inputs: tuple[LLMMediaInput, ...] = Field(
+        default_factory=tuple,
+        max_length=MAX_LLM_IMAGES_PER_REQUEST,
+    )
     temperature: float | None = Field(default=None, ge=0.0, le=2.0)
     max_output_tokens: int | None = Field(default=None, ge=1, le=65536)
+
+    @model_validator(mode="after")
+    def _validate_total_media_bytes(self) -> LLMRequest:
+        total_bytes = sum(m.byte_size for m in self.media_inputs)
+        if total_bytes > MAX_LLM_TOTAL_IMAGE_BYTES:
+            msg = (
+                f"Total attached image bytes ({total_bytes}) exceeds limit "
+                f"({MAX_LLM_TOTAL_IMAGE_BYTES})."
+            )
+            raise ValueError(msg)
+        return self
 
     @property
     def effective_temperature(self) -> float:
@@ -153,18 +237,28 @@ class LLMRequest(BaseModel):
         )
 
     def prompt_hash(self) -> str:
+        payload: dict[str, Any] = {
+            "cache_version": LLM_CACHE_KEY_VERSION,
+            "profile_name": self.profile.profile_name,
+            "provider": self.profile.provider,
+            "model_name": self.profile.model_name,
+            "system_prompt": self.system_prompt,
+            "user_prompt": self.user_prompt,
+            "json_schema": self.json_schema,
+            "temperature": self.effective_temperature,
+            "max_output_tokens": self.effective_max_output_tokens,
+        }
+        if self.media_inputs:
+            payload["media_inputs"] = [
+                {
+                    "mime_type": m.mime_type,
+                    "sha256_hash": m.sha256_hash,
+                    "byte_size": m.byte_size,
+                }
+                for m in self.media_inputs
+            ]
         canonical = json.dumps(
-            {
-                "cache_version": LLM_CACHE_KEY_VERSION,
-                "profile_name": self.profile.profile_name,
-                "provider": self.profile.provider,
-                "model_name": self.profile.model_name,
-                "system_prompt": self.system_prompt,
-                "user_prompt": self.user_prompt,
-                "json_schema": self.json_schema,
-                "temperature": self.effective_temperature,
-                "max_output_tokens": self.effective_max_output_tokens,
-            },
+            payload,
             sort_keys=True,
             separators=(",", ":"),
             ensure_ascii=True,
@@ -237,7 +331,7 @@ class LLMProviderPort(Protocol):
 
 
 class StructuredLLMGeneratorPort(Protocol):
-    """High-level budget-gated structured generation contract for Content Plane engines."""
+    """High-level budget-gated structured generation contract for Content & Production planes."""
 
     def generate_structured[ModelT: BaseModel](
         self,
@@ -252,6 +346,7 @@ class StructuredLLMGeneratorPort(Protocol):
         use_cache: bool = True,
         temperature: float | None = None,
         max_output_tokens: int | None = None,
+        media_inputs: Sequence[LLMMediaInput] = (),
     ) -> StructuredGenerationResult[ModelT]:
         """Generate and validate a Pydantic model under budget guardrails."""
         ...

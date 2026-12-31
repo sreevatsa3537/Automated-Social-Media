@@ -1,22 +1,28 @@
-"""Media production ports (TTS, alignment, visuals, BGM, semantic review) & prompt compiler."""
+"""Media production ports (TTS, alignment, visuals, BGM, references, semantic & ShotPlan QA)."""
 
 from __future__ import annotations
 
 import json
 import re
+import uuid
+from collections.abc import Sequence
 from pathlib import Path
-from typing import Any, Literal, Protocol
+from typing import Any, Literal, Protocol, runtime_checkable
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from media_platform.contracts.production_package import (
+    NarratorVoiceConfig,
     SceneContinuityMetadata,
     VisualContinuitySpec,
 )
+from media_platform.contracts.shot_plan import ShotPlan
+from media_platform.contracts.visual_qa import ShotVisualQAResult
 from media_platform.ports.storage import validate_sha256_hex
 
 VisualMediaType = Literal["image", "video"]
 VisualSemanticStatus = Literal["VERIFIED_PASS", "VERIFIED_FAIL", "UNVERIFIED"]
+VisualReferenceSourceKind = Literal["current_episode_scene", "cross_episode_artifact"]
 
 _CONTINUITY_CONTEXT_PREFIX = "__CONTINUITY_V2__:"
 
@@ -123,8 +129,8 @@ class SceneVisualPromptSpec(BaseModel):
 
     scene_index: int = Field(ge=0)
     narration_text: str = Field(default="", max_length=1200)
-    scene_description: str = Field(min_length=1, max_length=1200)
-    cinematic_prompt: str = Field(min_length=1, max_length=2400)
+    scene_description: str = Field(min_length=1, max_length=4000)
+    cinematic_prompt: str = Field(min_length=1, max_length=4800)
     negative_prompt: str = Field(default=_DEFAULT_NEGATIVE_PROMPT, max_length=1200)
     search_queries: tuple[str, ...] = Field(min_length=1, max_length=5)
     expected_keywords: tuple[str, ...] = Field(min_length=1, max_length=24)
@@ -216,11 +222,7 @@ def build_scene_visual_prompt(
     visual_continuity: VisualContinuitySpec | None = None,
     scene_continuity: SceneContinuityMetadata | None = None,
 ) -> SceneVisualPromptSpec:
-    """Derive continuity-locked visual prompt, environment negative prompt, and search queries.
-
-    Essential setting, environment lock, time-of-day, lighting, character signatures, and prop
-    states are placed BEFORE decorative cinematography terms.
-    """
+    """Derive continuity-locked visual prompt, environment negative prompt, and search queries."""
     clean_desc = visual_prompt.strip()
     clean_narr = narration_text.strip()
     if not clean_desc:
@@ -283,7 +285,6 @@ def build_scene_visual_prompt(
     if not framing_cues:
         framing_cues.append("photorealistic vertical live-action film still, natural grain")
 
-    # Build positive prompt with setting & lighting FIRST, decorative framing AFTER
     prompt_parts: list[str] = []
     if eff_vc is not None or eff_sc is not None:
         setting_prefix = [
@@ -329,9 +330,8 @@ def build_scene_visual_prompt(
         prompt_parts.append(f"Camera movement: {motion_desc}.")
         prompt_parts.append("No on-screen text or watermarks.")
 
-    cinematic_prompt = " ".join(prompt_parts)[:2400]
+    cinematic_prompt = " ".join(prompt_parts)[:4800]
 
-    # Environment- and time-specific negative prompt (always preserving placeholder bans)
     neg_parts: list[str] = [_DEFAULT_NEGATIVE_PROMPT]
     if eff_time == "night":
         neg_parts.append(_NIGHT_NEGATIVE_ADDITIONS)
@@ -373,7 +373,7 @@ def build_scene_visual_prompt(
     return SceneVisualPromptSpec(
         scene_index=scene_index,
         narration_text=clean_narr[:1200],
-        scene_description=clean_desc[:1200],
+        scene_description=clean_desc[:4000],
         cinematic_prompt=cinematic_prompt,
         negative_prompt=negative_prompt,
         search_queries=tuple(queries[:5]),
@@ -466,7 +466,7 @@ class SceneVisualResult(BaseModel):
     model_id: str = Field(min_length=1, max_length=128)
     model_version: str = Field(default="1.0", min_length=1, max_length=64)
     params_hash: str = Field(min_length=64, max_length=64)
-    prompt_used: str = Field(default="", max_length=2400)
+    prompt_used: str = Field(default="", max_length=4800)
     provider_asset_id: str = Field(default="", max_length=256)
     is_placeholder: bool = Field(default=False)
     provider_metadata: dict[str, Any] = Field(default_factory=dict)
@@ -483,6 +483,36 @@ class SceneVisualResult(BaseModel):
         if self.media_type == "video" and (self.duration_sec is None or self.duration_sec <= 0.0):
             msg = "SceneVisualResult with media_type='video' requires positive duration_sec."
             raise ValueError(msg)
+        return self
+
+
+class VisualReferenceCandidate(BaseModel):
+    """Typed, integrity-bound visual reference candidate for deterministic compatibility checks."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    reference_id: str = Field(min_length=1, max_length=128)
+    source_kind: VisualReferenceSourceKind
+    image_path: Path
+    sha256_hash: str = Field(min_length=64, max_length=64)
+    scene_index: int | None = Field(default=None, ge=0)
+    episode_number: int | None = Field(default=None, ge=1)
+    series_slug: str = Field(default="", max_length=128)
+    location_id: str = Field(default="", max_length=96)
+    environment_type: str = Field(default="", max_length=32)
+    time_of_day: str = Field(default="", max_length=32)
+    lighting_summary: str = Field(default="", max_length=300)
+    characters_present: tuple[str, ...] = Field(default_factory=tuple, max_length=16)
+    wardrobe_anchors: dict[str, str] = Field(default_factory=dict)
+    prop_states: dict[str, str] = Field(default_factory=dict)
+    shot_plan_sha256: str = Field(default="", max_length=64)
+    recency_rank: int = Field(default=0, ge=0)
+
+    @model_validator(mode="after")
+    def _validate_sha(self) -> VisualReferenceCandidate:
+        validate_sha256_hex(self.sha256_hash)
+        if self.shot_plan_sha256:
+            validate_sha256_hex(self.shot_plan_sha256)
         return self
 
 
@@ -548,6 +578,21 @@ class TTSProviderPort(Protocol):
         ...
 
 
+@runtime_checkable
+class ConfigurableTTSProviderPort(TTSProviderPort, Protocol):
+    """Extended TTS port receiving full persisted `NarratorVoiceConfig` per scene/film."""
+
+    def synthesize_with_config(
+        self,
+        *,
+        text: str,
+        voice_config: NarratorVoiceConfig,
+        output_path: Path,
+    ) -> SpeechSynthesisResult:
+        """Synthesize `text` honoring provider, model, profile, seed, and instructions."""
+        ...
+
+
 class ForcedAlignmentPort(Protocol):
     """Produce word-level timestamps aligned to a synthesized voiceover WAV."""
 
@@ -582,6 +627,22 @@ class VisualGeneratorPort(Protocol):
         ...
 
 
+class VisualReferenceResolverPort(Protocol):
+    """Tenant-scoped resolver retrieving verified persisted reference images across episodes."""
+
+    def resolve_reference_artifacts(
+        self,
+        *,
+        workspace_id: uuid.UUID,
+        reference_asset_ids: Sequence[str],
+        destination_dir: Path,
+        series_slug: str | None = None,
+        max_episode_number: int | None = None,
+    ) -> tuple[VisualReferenceCandidate, ...]:
+        """Resolve and hash-verify persisted reference artifacts strictly within `workspace_id`."""
+        ...
+
+
 class VisualSemanticReviewerPort(Protocol):
     """Inspect rendered image/video pixels against scene continuity expectations."""
 
@@ -592,6 +653,24 @@ class VisualSemanticReviewerPort(Protocol):
         spec: SceneVisualPromptSpec,
     ) -> SceneSemanticAudit:
         """Evaluate actual visual content against expected scene/location/time/lighting."""
+        ...
+
+
+class ShotPlanVisualQAReviewerPort(Protocol):
+    """Inspect actual visual pixels/frames against an immutable approved ShotPlan."""
+
+    def review_shot_visual(
+        self,
+        *,
+        visual: SceneVisualResult,
+        shot_plan: ShotPlan,
+        narration_text: str,
+        workspace_id: uuid.UUID,
+        production_run_id: uuid.UUID | None,
+        continuity_summary: str = "",
+        cancellation_check: Any | None = None,
+    ) -> ShotVisualQAResult:
+        """Inspect actual raster image or extracted video frames against `shot_plan`."""
         ...
 
 

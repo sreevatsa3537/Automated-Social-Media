@@ -52,7 +52,8 @@ class CharacterRole(StrEnum):
 
 
 class FactCategory(StrEnum):
-    SECRET = "SECRET"
+    # Narrative fact category enum member, not a hardcoded credential.
+    SECRET = "SECRET"  # noqa: S105
     CLUE = "CLUE"
     EVENT = "EVENT"
     RULE = "RULE"

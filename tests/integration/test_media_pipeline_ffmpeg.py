@@ -342,7 +342,7 @@ def test_real_video_footage_pipeline_strict_validation_contact_sheet_and_placeho
         validator.validate_scene_assets(visual_results=[solid_vis], prompt_specs=[spec0])
 
     # Spoofed geometric band PNG pretending not to be a placeholder MUST STILL be caught
-    # (either as a flat geometric color-band or solid-color/blank placeholder frame)
+    # (either as a flat geometric color-band/rectangle or solid-color/blank placeholder frame)
     spoof_png = tmp_path / "spoof_band.png"
     synth_res = SyntheticVisualAdapter().generate_scene_visual(
         scene_index=0,
@@ -364,7 +364,7 @@ def test_real_video_footage_pipeline_strict_validation_contact_sheet_and_placeho
     )
     with pytest.raises(
         ValidationGateError,
-        match=r"(?:Flat geometric color-band|Solid-color/blank) placeholder",
+        match=r"(?:Flat geometric color-band/rectangle|Solid-color/blank) placeholder",
     ):
         img_validator.validate_scene_assets(visual_results=[spoof_vis], prompt_specs=[spec0])
 

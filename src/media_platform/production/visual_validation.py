@@ -8,10 +8,12 @@ Validates every scene visual BEFORE FFmpeg composition:
 4. Supports per-scene video enforcement (`required_video_scenes`) for `HYBRID_KEYFRAME_I2V` mode.
 5. Detects duplicate or near-identical assets across scenes via SHA-256, provider ID, and 64-bit
    perceptual dHash Hamming distance.
-6. Separates prompt/metadata keyword overlap (`evaluate_semantic_relevance`) from actual
-   pixel-level semantic auditing (`run_visual_semantic_audit`), marking runs `UNVERIFIED`
+6. Explicitly distinguishes stock/local asset-metadata matching (`asset_metadata`) from
+   generative prompt-echo coverage (`prompt_echo_only`) and true pixel semantic auditing
+   (`run_visual_semantic_audit`), keeping `pixel_semantics_verified=False` / `UNVERIFIED`
    when no real vision-capable reviewer is configured.
-7. Generates a continuity contact sheet PNG + structured JSON review manifest (zero `drawtext`).
+7. Generates a continuity contact sheet PNG with `setpts=PTS-STARTPTS` before `.ass` overlays
+   (zero `drawtext`) plus a structured JSON review manifest including multimodal visual QA.
 """
 
 from __future__ import annotations
@@ -24,10 +26,11 @@ import subprocess
 import uuid
 from collections.abc import Collection, Sequence
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field
 
+from media_platform.contracts.visual_qa import BatchVisualQAReport
 from media_platform.core.errors import SecurityViolationError, ValidationGateError
 from media_platform.core.logging import get_logger
 from media_platform.ports.media import (
@@ -51,9 +54,11 @@ _SAMPLE_H = 112
 _FRAME_BYTES = _SAMPLE_W * _SAMPLE_H * 3
 _WORD_RE = re.compile(r"[a-z0-9]+")
 
+RelevanceEvidenceSource = Literal["asset_metadata", "prompt_echo_only", "none"]
+
 
 class SceneVisualValidationReport(BaseModel):
-    """Per-scene visual validation measurements and pass/fail findings."""
+    """Per-scene technical visual validation measurements and pass/fail findings."""
 
     model_config = ConfigDict(frozen=True, extra="forbid")
 
@@ -69,6 +74,8 @@ class SceneVisualValidationReport(BaseModel):
     horizontal_edge_energy: float = Field(ge=0.0)
     motion_score: float | None = Field(default=None, ge=0.0)
     semantic_relevance_score: float = Field(ge=0.0, le=1.0)
+    relevance_evidence_source: RelevanceEvidenceSource = "none"
+    pixel_semantics_verified: bool = False
     dhash_hex: str = ""
     passed: bool
     failures: tuple[str, ...] = Field(default_factory=tuple)
@@ -92,13 +99,7 @@ def run_visual_semantic_audit(
     prompt_specs: Sequence[SceneVisualPromptSpec],
     reviewer: VisualSemanticReviewerPort | None = None,
 ) -> VisualSemanticAuditReport:
-    """Audit generated pixels against scene/location/time/lighting expectations.
-
-    Unlike `evaluate_semantic_relevance()` (prompt/metadata keyword overlap only), this function
-    requires a real `VisualSemanticReviewerPort`. When none is configured, it returns
-    `status="UNVERIFIED"` and keeps `human_review_required=True` rather than falsely claiming
-    pixel correctness.
-    """
+    """Audit generated pixels against scene/location/time/lighting expectations."""
     if len(visual_results) != len(prompt_specs):
         msg = "visual_results and prompt_specs must have equal length for semantic audit."
         raise ValidationGateError(msg)
@@ -122,7 +123,7 @@ def run_visual_semantic_audit(
             human_review_required=True,
             scene_audits=audits,
             summary=(
-                "Prompt-metadata checks ran, but generated pixels are UNVERIFIED because no "
+                "Metadata/prompt checks ran, but generated pixels are UNVERIFIED because no "
                 "vision-capable reviewer was configured. Inspect visual_contact_sheet.png."
             ),
         )
@@ -147,26 +148,31 @@ def run_visual_semantic_audit(
         reviewer_backend=type(reviewer).__name__,
         human_review_required=human_req,
         scene_audits=tuple(audits_list),
-        summary=f"Visual semantic review completed with status={overall} across {len(audits_list)} scenes.",
+        summary=(
+            f"Visual semantic review completed with status={overall} "
+            f"across {len(audits_list)} scenes."
+        ),
     )
 
 
 def _compute_frame_metrics(frame_bytes: bytes) -> tuple[float, float, float, int]:
-    """Compute (color_std, horizontal_flat_ratio, horizontal_edge_energy, 64-bit dhash)."""
+    """Compute (per-channel spatial color_std, horizontal_flat_ratio, edge_energy, 64-bit dhash)."""
     n_pixels = _SAMPLE_W * _SAMPLE_H
     if len(frame_bytes) < _FRAME_BYTES:
         return 0.0, 1.0, 0.0, 0
 
-    total = 0.0
-    total_sq = 0.0
-    n_channels = n_pixels * 3
-    for val in frame_bytes[:_FRAME_BYTES]:
-        fval = float(val)
-        total += fval
-        total_sq += fval * fval
-    mean = total / float(n_channels)
-    variance = max(0.0, (total_sq / float(n_channels)) - (mean * mean))
-    color_std = math.sqrt(variance)
+    channel_stds: list[float] = []
+    for ch in range(3):
+        ch_total = 0.0
+        ch_total_sq = 0.0
+        for idx in range(ch, _FRAME_BYTES, 3):
+            fval = float(frame_bytes[idx])
+            ch_total += fval
+            ch_total_sq += fval * fval
+        ch_mean = ch_total / float(n_pixels)
+        ch_var = max(0.0, (ch_total_sq / float(n_pixels)) - (ch_mean * ch_mean))
+        channel_stds.append(math.sqrt(ch_var))
+    color_std = sum(channel_stds) / 3.0
 
     flat_pairs = 0
     total_pairs = _SAMPLE_H * (_SAMPLE_W - 1)
@@ -229,15 +235,15 @@ def _hamming_distance(a: int, b: int) -> int:
     return (a ^ b).bit_count()
 
 
-def evaluate_semantic_relevance(
+def evaluate_metadata_relevance(
     *,
     spec: SceneVisualPromptSpec,
     visual: SceneVisualResult,
-) -> float:
-    """Evaluate prompt/metadata keyword overlap (NOT pixel recognition)."""
+) -> tuple[float, RelevanceEvidenceSource]:
+    """Evaluate keyword coverage and explicitly report its evidence source (NOT pixel QA)."""
     expected = set(spec.expected_keywords)
     if not expected:
-        return 1.0
+        return 1.0, "none"
 
     meta = visual.provider_metadata
     if visual.source_provider in {"pexels_video", "local_footage_dir"}:
@@ -251,13 +257,25 @@ def evaluate_semantic_relevance(
             if isinstance(val_list, list):
                 parts.extend(str(item) for item in val_list)
         evidence_text = " ".join(parts).lower()
+        source: RelevanceEvidenceSource = "asset_metadata"
     else:
         evidence_text = f"{visual.prompt_used} {json.dumps(meta, default=str)}".lower()
+        source = "prompt_echo_only"
 
     evidence_tokens = set(_WORD_RE.findall(evidence_text))
     overlap = expected.intersection(evidence_tokens)
     denom = float(max(1, min(len(expected), 4)))
-    return round(min(1.0, len(overlap) / denom), 4)
+    return round(min(1.0, len(overlap) / denom), 4), source
+
+
+def evaluate_semantic_relevance(
+    *,
+    spec: SceneVisualPromptSpec,
+    visual: SceneVisualResult,
+) -> float:
+    """Backward-compatible wrapper returning metadata/prompt keyword overlap score only."""
+    score, _ = evaluate_metadata_relevance(spec=spec, visual=visual)
+    return score
 
 
 def _probe_asset_stream(
@@ -454,6 +472,8 @@ class VisualAssetValidator:
                         horizontal_flat_ratio=1.0,
                         horizontal_edge_energy=0.0,
                         semantic_relevance_score=0.0,
+                        relevance_evidence_source="none",
+                        pixel_semantics_verified=False,
                         passed=False,
                         failures=tuple(failures),
                     )
@@ -521,11 +541,11 @@ class VisualAssetValidator:
                             f"{self._min_video_motion_score})."
                         )
 
-            relevance = evaluate_semantic_relevance(spec=spec, visual=vis)
+            relevance, relevance_source = evaluate_metadata_relevance(spec=spec, visual=vis)
             if not self._allow_placeholder_visuals and relevance < self._min_semantic_relevance:
                 failures.append(
-                    f"Scene {vis.scene_index} semantic relevance ({relevance:.2f}) below "
-                    f"threshold ({self._min_semantic_relevance:.2f})."
+                    f"Scene {vis.scene_index} metadata/prompt keyword coverage ({relevance:.2f}, "
+                    f"source={relevance_source}) below threshold ({self._min_semantic_relevance:.2f})."
                 )
 
             if not self._allow_placeholder_visuals:
@@ -571,6 +591,8 @@ class VisualAssetValidator:
                     horizontal_edge_energy=edge_energy,
                     motion_score=motion_score,
                     semantic_relevance_score=relevance,
+                    relevance_evidence_source=relevance_source,
+                    pixel_semantics_verified=False,
                     dhash_hex=f"{dhash_int:016x}",
                     passed=len(failures) == 0,
                     failures=tuple(failures),
@@ -647,14 +669,11 @@ def generate_visual_contact_sheet(
     prompt_specs: Sequence[SceneVisualPromptSpec] | None = None,
     validation_summary: VisualValidationSummary | None = None,
     semantic_audit: VisualSemanticAuditReport | None = None,
+    visual_qa_report: BatchVisualQAReport | None = None,
     manifest_output_path: Path | None = None,
     cancellation_token: CancellationToken | None = None,
 ) -> Path:
-    """Render an annotated continuity contact sheet PNG + optional JSON review sidecar.
-
-    Uses sanitized `.ass` overlays (never FFmpeg `drawtext`) so scene index, location,
-    time of day, description, and validation status are visible directly on each row.
-    """
+    """Render an annotated continuity contact sheet PNG + optional JSON review sidecar."""
     if not visual_results:
         msg = "Cannot generate contact sheet with zero scene visuals."
         raise ValidationGateError(msg)
@@ -680,6 +699,11 @@ def generate_visual_contact_sheet(
         if semantic_audit is not None
         else {}
     )
+    vqa_by_idx = (
+        {r.scene_index: r for r in visual_qa_report.scene_results}
+        if visual_qa_report is not None
+        else {}
+    )
 
     row_w = (cell_width * frames_per_scene) + (4 * (frames_per_scene + 1))
     row_h = cell_height + 8
@@ -690,6 +714,7 @@ def generate_visual_contact_sheet(
             spec = spec_by_idx.get(vis.scene_index)
             vrep = val_by_idx.get(vis.scene_index)
             saudit = sem_by_idx.get(vis.scene_index)
+            vqa = vqa_by_idx.get(vis.scene_index)
 
             if vis.media_type == "video":
                 cmd.extend(["-i", str(vis.asset_path.resolve())])
@@ -699,7 +724,8 @@ def generate_visual_contact_sheet(
                     f"[{idx}:v]fps={sample_fps:.4f},"
                     f"scale={cell_width}:{cell_height}:force_original_aspect_ratio=increase,"
                     f"crop={cell_width}:{cell_height},"
-                    f"tile={frames_per_scene}x1:padding=4:margin=4:color=0x111111"
+                    f"tile={frames_per_scene}x1:padding=4:margin=4:color=0x111111,"
+                    "setpts=PTS-STARTPTS"
                 )
             else:
                 cmd.extend(["-loop", "1", "-t", "1", "-i", str(vis.asset_path.resolve())])
@@ -707,7 +733,8 @@ def generate_visual_contact_sheet(
                     f"[{idx}:v]fps={frames_per_scene + 1},"
                     f"scale={cell_width}:{cell_height}:force_original_aspect_ratio=increase,"
                     f"crop={cell_width}:{cell_height},"
-                    f"tile={frames_per_scene}x1:padding=4:margin=4:color=0x111111"
+                    f"tile={frames_per_scene}x1:padding=4:margin=4:color=0x111111,"
+                    "setpts=PTS-STARTPTS"
                 )
 
             loc_label = spec.location_id if spec and spec.location_id else "unspecified"
@@ -715,28 +742,54 @@ def generate_visual_contact_sheet(
             env_label = spec.environment_type if spec and spec.environment_type else "unspecified"
             desc_label = spec.scene_description[:56] if spec else vis.prompt_used[:56]
             tech_status = "PASS" if (vrep is None or vrep.passed) else "FAIL"
-            sem_status = saudit.status if saudit is not None else "UNVERIFIED"
-
-            review_rows.append(
-                {
-                    "scene_order": idx,
-                    "scene_index": vis.scene_index,
-                    "location_id": loc_label,
-                    "environment_type": env_label,
-                    "time_of_day": time_label,
-                    "expected_visual_description": spec.scene_description if spec else vis.prompt_used,
-                    "asset_path": str(vis.asset_path),
-                    "technical_validation": tech_status,
-                    "semantic_audit_status": sem_status,
-                }
+            sem_status = (
+                vqa.status
+                if vqa is not None
+                else (saudit.status if saudit is not None else "UNVERIFIED")
+            )
+            rel_source = vrep.relevance_evidence_source if vrep is not None else "none"
+            pixel_verified = bool(
+                (vqa is not None and vqa.status == "PASS")
+                or (saudit is not None and saudit.status == "VERIFIED_PASS")
             )
 
-            if spec is not None or vrep is not None or saudit is not None:
+            row_entry: dict[str, Any] = {
+                "scene_order": idx,
+                "scene_index": vis.scene_index,
+                "location_id": loc_label,
+                "environment_type": env_label,
+                "time_of_day": time_label,
+                "expected_visual_description": (
+                    spec.scene_description if spec else vis.prompt_used
+                ),
+                "asset_path": str(vis.asset_path),
+                "visual_sha256": vis.sha256_hash,
+                "technical_validation": tech_status,
+                "relevance_evidence_source": rel_source,
+                "pixel_semantics_verified": pixel_verified,
+                "semantic_audit_status": sem_status,
+                "human_review_required": True,
+            }
+            if vqa is not None:
+                row_entry["visual_qa"] = {
+                    "shot_id": vqa.shot_id,
+                    "shot_plan_sha256": vqa.shot_plan_sha256,
+                    "status": vqa.status,
+                    "confidence": vqa.confidence,
+                    "regeneration_attempts": vqa.regeneration_attempts,
+                    "failed_checks": [c.check_id for c in vqa.checks if c.status == "FAIL"],
+                    "uncertain_checks": [c.check_id for c in vqa.checks if c.status == "UNCERTAIN"],
+                    "summary": vqa.summary,
+                    "human_review_required": vqa.human_review_required,
+                }
+            review_rows.append(row_entry)
+
+            if spec is not None or vrep is not None or saudit is not None or vqa is not None:
                 ass_name = f"cs_{run_tag}_{idx:02d}.ass"
                 ass_file = output_path.parent / ass_name
                 label = (
                     f"S{vis.scene_index:02d} | {loc_label} ({env_label}/{time_label}) | "
-                    f"Tech:{tech_status} Sem:{sem_status} | {desc_label}"
+                    f"Tech:{tech_status} QA:{sem_status} | {desc_label}"
                 )
                 _write_row_label_ass(ass_path=ass_file, width=row_w, height=row_h, label_text=label)
                 temp_ass_files.append(ass_file)
@@ -782,14 +835,29 @@ def generate_visual_contact_sheet(
 
     if manifest_output_path is not None:
         manifest_output_path.parent.mkdir(parents=True, exist_ok=True)
-        manifest_payload = {
+        manifest_payload: dict[str, Any] = {
             "contact_sheet_png": str(output_path),
             "scene_count": len(review_rows),
             "semantic_audit_status": (
                 semantic_audit.status if semantic_audit is not None else "UNVERIFIED"
             ),
+            "visual_qa_status": (
+                visual_qa_report.overall_status if visual_qa_report is not None else "UNVERIFIED"
+            ),
+            "human_review_required": True,
             "scenes": review_rows,
         }
+        if visual_qa_report is not None:
+            manifest_payload["visual_qa_summary"] = {
+                "overall_status": visual_qa_report.overall_status,
+                "passed_count": visual_qa_report.passed_count,
+                "failed_count": visual_qa_report.failed_count,
+                "unverified_count": visual_qa_report.unverified_count,
+                "needs_human_review_count": visual_qa_report.needs_human_review_count,
+                "total_regenerations": visual_qa_report.total_regenerations,
+                "total_reviewer_requests": visual_qa_report.total_reviewer_requests,
+                "human_review_required": visual_qa_report.human_review_required,
+            }
         manifest_output_path.write_text(
             json.dumps(manifest_payload, indent=2, sort_keys=True),
             encoding="utf-8",

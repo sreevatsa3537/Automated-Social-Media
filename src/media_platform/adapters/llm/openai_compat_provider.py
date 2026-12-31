@@ -41,6 +41,19 @@ class OpenAICompatLLMProvider:
         return "openai_compat"
 
     def generate(self, request: LLMRequest) -> LLMResponse:
+        if request.media_inputs:
+            msg = (
+                "OpenAICompatLLMProvider does not support multimodal image media_inputs; "
+                "refusing to silently drop visual evidence."
+            )
+            raise ValidationGateError(
+                msg,
+                context={
+                    "provider": self.provider_name,
+                    "image_count": len(request.media_inputs),
+                },
+            )
+
         url = f"{self._base_url}/chat/completions"
         headers: dict[str, str] = {"Content-Type": "application/json"}
         if self._api_key is not None and self._api_key.get_secret_value().strip():

@@ -7,6 +7,9 @@ natively via Vulkan on Intel Arc / AMD / NVIDIA or CPU at `$0.00`.
 Narrator consistency guarantees:
 - Provides explicit `probe_capabilities()` inspecting `/health`, `/openapi.json`, and `/profiles`
   instead of guessing schema fields or assuming an alias locks speaker identity.
+- Implements `ConfigurableTTSProviderPort.synthesize_with_config()` so persisted
+  `NarratorVoiceConfig` (`tts_provider`, `tts_model`, `voice_profile_id`, `voice_seed`,
+  `voice_instructions`) reaches the actual HTTP request payload.
 - Rejects cross-provider voice IDs (`kokoro_*`, `piper_*`) and unconditioned OpenAI aliases
   (`onyx`, `alloy`, `default`, ...) fail-closed unless explicitly opted into diagnostic mode.
 - NEVER silently picks the first returned profile from `/profiles`.
@@ -27,6 +30,7 @@ from typing import Any
 import httpx
 from pydantic import BaseModel, ConfigDict, Field, SecretStr
 
+from media_platform.contracts.production_package import NarratorVoiceConfig
 from media_platform.core.errors import SecurityViolationError, ValidationGateError
 from media_platform.core.logging import get_logger
 from media_platform.core.visual_config import DEFAULT_VOICESTUDIO_MODEL
@@ -57,6 +61,7 @@ RESERVED_UNCONDITIONED_ALIASES: frozenset[str] = frozenset(
     }
 )
 _FOREIGN_PROVIDER_PREFIXES = ("kokoro_", "piper_")
+_ACCEPTED_PROVIDER_NAMES = frozenset({"", "configured", "voicestudio", "local_voicestudio_tts"})
 
 
 class VoiceStudioCapabilityReport(BaseModel):
@@ -192,11 +197,9 @@ class VoiceStudioTTSAdapter:
     @property
     def requires_single_pass_narration(self) -> bool:
         """True when persistent speaker profiles are unavailable and single-pass fallback is needed."""
-        if self._allow_unconditioned_alias:
-            return True
-        if self._capabilities is not None and not self._capabilities.supports_persistent_profiles:
-            return True
-        return False
+        return self._allow_unconditioned_alias or (
+            self._capabilities is not None and not self._capabilities.supports_persistent_profiles
+        )
 
     def _auth_headers(self) -> dict[str, str]:
         headers: dict[str, str] = {}
@@ -339,14 +342,15 @@ class VoiceStudioTTSAdapter:
             if not caps.reachable:
                 msg = f"VoiceStudio server unreachable at {self._base_url} during profile check."
                 raise ValidationGateError(msg)
-            known_ids = set(caps.available_profile_ids)
-            known_names = {n.lower() for n in caps.available_profile_names}
-            if cleaned not in known_ids and lowered not in known_names:
-                msg = (
-                    f"VoiceStudio voice profile '{cleaned}' was not found in saved profiles "
-                    f"(found {len(known_ids)} profile(s)). Create or select an existing profile."
-                )
-                raise ValidationGateError(msg, context={"voice_id": cleaned})
+            if caps.supports_persistent_profiles:
+                known_ids = set(caps.available_profile_ids)
+                known_names = {n.lower() for n in caps.available_profile_names}
+                if cleaned not in known_ids and lowered not in known_names:
+                    msg = (
+                        f"VoiceStudio voice profile '{cleaned}' was not found in saved profiles "
+                        f"(found {len(known_ids)} profile(s)). Create or select an existing profile."
+                    )
+                    raise ValidationGateError(msg, context={"voice_id": cleaned})
 
         return cleaned
 
@@ -381,12 +385,15 @@ class VoiceStudioTTSAdapter:
             msg = f"FFmpeg failed normalizing VoiceStudio audio: {proc.stderr[-400:]}"
             raise ValidationGateError(msg)
 
-    def synthesize(
+    def _synthesize_impl(
         self,
         *,
         text: str,
         voice_id: str,
         output_path: Path,
+        model_override: str | None = None,
+        seed_override: int | None = None,
+        instructions_override: str | None = None,
     ) -> SpeechSynthesisResult:
         cleaned = text.strip()
         if not cleaned:
@@ -394,27 +401,33 @@ class VoiceStudioTTSAdapter:
             raise ValidationGateError(msg)
 
         validated_voice = self.validate_voice_id(voice_id)
+        effective_model = (model_override or "").strip() or self._model
+        effective_seed = seed_override if seed_override is not None else self._seed
+        effective_instructions = (
+            instructions_override.strip()
+            if instructions_override is not None and instructions_override.strip()
+            else self._instructions
+        )
 
         headers: dict[str, str] = {"Content-Type": "application/json", **self._auth_headers()}
         url = f"{self._base_url}/v1/audio/speech"
         body: dict[str, Any] = {
-            "model": self._model,
+            "model": effective_model,
             "input": cleaned,
             "voice": validated_voice,
             "response_format": "wav",
             "speed": self._speed,
         }
 
-        # Only attach seed/instructions when explicitly configured AND not contradicted by probe
         caps = self._capabilities
         sent_seed: int | None = None
         sent_instructions = ""
-        if self._seed is not None and (caps is None or caps.supports_seed):
-            body["seed"] = self._seed
-            sent_seed = self._seed
-        if self._instructions and (caps is None or caps.supports_instructions):
-            body["instructions"] = self._instructions
-            sent_instructions = self._instructions
+        if effective_seed is not None and (caps is None or caps.supports_seed):
+            body["seed"] = effective_seed
+            sent_seed = effective_seed
+        if effective_instructions and (caps is None or caps.supports_instructions):
+            body["instructions"] = effective_instructions
+            sent_instructions = effective_instructions
 
         output_path.parent.mkdir(parents=True, exist_ok=True)
         suffix = uuid.uuid4().hex[:10]
@@ -464,6 +477,8 @@ class VoiceStudioTTSAdapter:
         duration_sec, sample_rate_hz, _, _ = _inspect_wav(output_path)
         sha256_hash = _sha256_file(output_path)
         gen_params: dict[str, Any] = {
+            "tts_provider": "voicestudio",
+            "model": effective_model,
             "speed": self._speed,
             "seed": sent_seed,
             "instructions": sent_instructions,
@@ -472,7 +487,7 @@ class VoiceStudioTTSAdapter:
         params_hash = _canonical_params_hash(
             {
                 "adapter": "voicestudio_tts_v2",
-                "model": self._model,
+                "model": effective_model,
                 "voice_id": validated_voice,
                 "speed": self._speed,
                 "seed": sent_seed,
@@ -483,7 +498,7 @@ class VoiceStudioTTSAdapter:
         # Never log complete narration text; log only provenance metadata and word count.
         logger.info(
             "voicestudio_tts_synthesized",
-            model=self._model,
+            model=effective_model,
             voice_profile_id=validated_voice,
             seed=sent_seed,
             word_count=len(cleaned.split()),
@@ -495,9 +510,49 @@ class VoiceStudioTTSAdapter:
             sample_rate_hz=sample_rate_hz,
             sha256_hash=sha256_hash,
             source_provider="local_voicestudio_tts",
-            model_id=f"voicestudio:{self._model}"[:128],
+            model_id=f"voicestudio:{effective_model}"[:128],
             model_version=(caps.server_version[:64] if caps and caps.server_version else "1.0"),
             params_hash=params_hash,
             voice_profile_id=validated_voice,
             generation_params=gen_params,
+        )
+
+    def synthesize(
+        self,
+        *,
+        text: str,
+        voice_id: str,
+        output_path: Path,
+    ) -> SpeechSynthesisResult:
+        return self._synthesize_impl(
+            text=text,
+            voice_id=voice_id,
+            output_path=output_path,
+        )
+
+    def synthesize_with_config(
+        self,
+        *,
+        text: str,
+        voice_config: NarratorVoiceConfig,
+        output_path: Path,
+    ) -> SpeechSynthesisResult:
+        """Synthesize honoring persisted `NarratorVoiceConfig` (provider, model, profile, seed)."""
+        provider_norm = voice_config.tts_provider.strip().lower()
+        if provider_norm not in _ACCEPTED_PROVIDER_NAMES:
+            msg = (
+                f"NarratorVoiceConfig tts_provider='{voice_config.tts_provider}' is incompatible "
+                "with VoiceStudioTTSAdapter."
+            )
+            raise ValidationGateError(
+                msg,
+                context={"requested_provider": provider_norm, "active_provider": "voicestudio"},
+            )
+        return self._synthesize_impl(
+            text=text,
+            voice_id=voice_config.voice_profile_id,
+            output_path=output_path,
+            model_override=voice_config.tts_model,
+            seed_override=voice_config.voice_seed,
+            instructions_override=voice_config.voice_instructions,
         )

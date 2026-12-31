@@ -18,6 +18,7 @@ from media_platform.contracts.production_package import (
     SceneDirective,
     SceneDirectiveV2,
     TimeOfDay,
+    VisualContinuitySpec,
 )
 from media_platform.core.constants import MAX_FILM_DURATION_SEC
 from media_platform.core.errors import ValidationGateError
@@ -38,6 +39,7 @@ from media_platform.engines.fiction.schemas import (
     StoryBibleSnapshot,
 )
 from media_platform.engines.fiction.story_bible import StoryBibleRepositoryPort
+from media_platform.engines.fiction.visual_director import VisualDirector
 from media_platform.ports.llm import StructuredLLMGeneratorPort
 
 logger = get_logger(__name__)
@@ -63,16 +65,17 @@ def _build_episode_system_prompt(
         "(8) reversal reframing an earlier clue, and (9) payoff tied back to the opening hook. "
         "Every beat MUST connect causally from the previous beat (`cause_from_previous_beat`) "
         "and produce concrete information or consequence — never write a disconnected sequence "
-        "of eerie props. Track recurring props in `initial_props` and `prop_changes` with explicit "
-        "reasons. Obey the Story Bible epistemic matrix and Visual Continuity Bible strictly: "
-        "preserve location, interior/exterior lock, and time of day unless a beat declares an "
-        "explicit `transition_reason`. Zero AI thriller cliches. Return strict "
+        "of eerie props. Track newly introduced props in `initial_props` (never redeclare "
+        "already-active historical props) and mutate props via `prop_changes` with explicit "
+        "reasons. Obey the Story Bible epistemic matrix, historical clues, and Visual Continuity "
+        "Bible strictly: preserve location, interior/exterior lock, and time of day unless a beat "
+        "declares an explicit `transition_reason`. Zero AI thriller cliches. Return strict "
         "EpisodeScriptDraft JSON."
     )
 
 
 def _format_story_bible_context(snapshot: StoryBibleSnapshot, episode_number: int) -> str:
-    """Render a compact, structured Story Bible prompt block including voice & visual bible."""
+    """Render a compact, structured Story Bible prompt block including props & clue ledgers."""
     lines = [
         f"SERIES: {snapshot.series_title} (slug={snapshot.series_slug})",
         f"PREMISE: {snapshot.premise}",
@@ -120,6 +123,24 @@ def _format_story_bible_context(snapshot: StoryBibleSnapshot, episode_number: in
         lines.append(
             f"- {char.name} [{char.role.value}] | {alive_label} | visual: {char.visual_signature}"
         )
+
+    if snapshot.active_props:
+        lines.extend(["", "ACTIVE RECURRING PROPS (FROM PRIOR EPISODES — DO NOT REDECLARE):"])
+        for prop in snapshot.active_props.values():
+            holder_lbl = prop.holder or "none"
+            lines.append(
+                f"- {prop.prop_id}: {prop.description} | state={prop.state} | "
+                f"loc={prop.location_id} | holder={holder_lbl}"
+            )
+
+    if snapshot.historical_clues:
+        lines.extend(["", "HISTORICAL CLUES AVAILABLE FOR PAYOFF:"])
+        for clue in snapshot.historical_clues.values():
+            status_lbl = "PAID_OFF" if clue.paid_off else "OPEN"
+            lines.append(
+                f"- {clue.clue_key} [{status_lbl}] (setup Ep {clue.setup_episode_num} "
+                f"scene {clue.setup_scene_index}): {clue.source}"
+            )
 
     lines.append("")
     lines.append("CANONICAL FACTS & EPISTEMIC MATRIX (WHO KNOWS WHAT ENTERING THIS EPISODE):")
@@ -179,6 +200,47 @@ def _resolve_locked_voice_id(snapshot: StoryBibleSnapshot, draft: EpisodeScriptD
     return draft.voice_id.strip()
 
 
+def _is_voice_compatible_with_provider(voice_id: str, tts_provider: str) -> bool:
+    """Avoid injecting legacy Kokoro/Piper character voice defaults into VoiceStudio packages."""
+    norm_provider = tts_provider.strip().lower()
+    lowered_vid = voice_id.strip().lower()
+    if not lowered_vid:
+        return False
+    if norm_provider in {"voicestudio", "local_voicestudio_tts"}:
+        return not lowered_vid.startswith(("kokoro_", "piper_"))
+    return True
+
+
+def _build_character_voices(
+    *,
+    snapshot: StoryBibleSnapshot,
+    draft: EpisodeScriptDraft,
+    narrator_cfg: NarratorVoiceConfig,
+) -> dict[str, NarratorVoiceConfig]:
+    """Compile distinct character voice configs for speaking characters when compatible."""
+    speaking_names = {
+        b.speaker.strip() for b in draft.beats if b.speaker.strip().upper() != "NARRATOR"
+    }
+    character_voices: dict[str, NarratorVoiceConfig] = {}
+    for cname in sorted(speaking_names):
+        char = snapshot.characters.get(cname)
+        if char is None:
+            continue
+        c_vid = char.voice_id.strip()
+        if not c_vid or c_vid == narrator_cfg.voice_profile_id:
+            continue
+        if not _is_voice_compatible_with_provider(c_vid, narrator_cfg.tts_provider):
+            continue
+        character_voices[cname] = NarratorVoiceConfig(
+            tts_provider=narrator_cfg.tts_provider,
+            tts_model=narrator_cfg.tts_model,
+            voice_profile_id=c_vid,
+            voice_seed=narrator_cfg.voice_seed,
+            voice_instructions="",
+        )
+    return character_voices
+
+
 def compile_production_package(
     *,
     snapshot: StoryBibleSnapshot,
@@ -186,14 +248,7 @@ def compile_production_package(
     subtitle_margin_v: int = 440,
     emit_v2: bool | None = None,
 ) -> ProductionPackage:
-    """Compile a validated EpisodeScriptDraft into ProductionPackageV1 or ProductionPackageV2.
-
-    - Series-level `narrator_voice_profile_id` ALWAYS takes precedence over LLM `draft.voice_id`.
-    - Emits `ProductionPackageV2` whenever a `VisualContinuitySpec` is active (series or episode
-      override) or `emit_v2=True`.
-    - Preserves `ProductionPackageV1` for legacy snapshots without visual continuity settings
-      so existing V1 hashes and callers stay 100% backward compatible.
-    """
+    """Compile a validated EpisodeScriptDraft into ProductionPackageV1 or ProductionPackageV2."""
     locked_voice_id = _resolve_locked_voice_id(snapshot, draft)
     ep_outline = snapshot.outlines.get(draft.episode_number)
     active_bible = (
@@ -201,9 +256,25 @@ def compile_production_package(
         or (ep_outline.visual_continuity_override if ep_outline is not None else None)
         or snapshot.visual_continuity
     )
-    should_emit_v2 = bool(emit_v2) if emit_v2 is not None else (active_bible is not None)
+    has_narrator_config = bool(
+        (snapshot.narrator_voice_profile_id and snapshot.narrator_voice_profile_id.strip())
+        or (snapshot.narrator_tts_provider and snapshot.narrator_tts_provider.strip())
+        or (snapshot.narrator_tts_model and snapshot.narrator_tts_model.strip())
+        or snapshot.voice_seed is not None
+        or snapshot.voice_instructions.strip()
+    )
+    has_duration_config = (
+        snapshot.max_film_duration_sec != MAX_FILM_DURATION_SEC
+        or draft.target_duration_sec != 60
+        or (ep_outline is not None and ep_outline.target_duration_sec != 60)
+    )
+    should_emit_v2 = (
+        bool(emit_v2)
+        if emit_v2 is not None
+        else (active_bible is not None or has_narrator_config or has_duration_config)
+    )
 
-    if not should_emit_v2 or active_bible is None:
+    if not should_emit_v2:
         v1_scenes: list[SceneDirective] = []
         for beat in draft.beats:
             signatures = [
@@ -247,27 +318,48 @@ def compile_production_package(
             ),
         )
 
-    # Track prop state evolution across beats so each SceneDirectiveV2 gets exact prop states
-    prop_ledger: dict[str, PropRecord] = {p.prop_id: p for p in draft.initial_props}
-    cur_loc = active_bible.primary_location_id
-    cur_loc_desc = active_bible.primary_location_description
-    cur_env: EnvironmentType = active_bible.environment_type
-    cur_time: TimeOfDay = active_bible.time_of_day
+    # Seed prop ledger with cross-episode hydrated props, then add newly introduced props
+    prop_ledger: dict[str, PropRecord] = {
+        pid: PropRecord(
+            prop_id=hp.prop_id,
+            description=hp.description,
+            location_id=hp.location_id,
+            state=hp.state,
+            holder=hp.holder,
+            introduced_scene_index=hp.introduced_scene_index,
+            last_changed_scene_index=hp.last_changed_scene_index,
+            last_change_reason=hp.last_change_reason,
+        )
+        for pid, hp in snapshot.active_props.items()
+    }
+    for init_prop in draft.initial_props:
+        prop_ledger.setdefault(init_prop.prop_id, init_prop)
 
-    merged_char_sigs = {
-        **{c.name: c.visual_signature for c in snapshot.characters.values()},
-        **active_bible.character_visual_signatures,
-    }
-    merged_prop_descs = {
-        **{p.prop_id: p.description for p in draft.initial_props},
-        **active_bible.recurring_prop_descriptions,
-    }
-    resolved_bible = active_bible.model_copy(
-        update={
-            "character_visual_signatures": merged_char_sigs,
-            "recurring_prop_descriptions": merged_prop_descs,
+    resolved_bible: VisualContinuitySpec | None = None
+    cur_loc = ""
+    cur_loc_desc = ""
+    cur_env: EnvironmentType | None = None
+    cur_time: TimeOfDay | None = None
+
+    if active_bible is not None:
+        cur_loc = active_bible.primary_location_id
+        cur_loc_desc = active_bible.primary_location_description
+        cur_env = active_bible.environment_type
+        cur_time = active_bible.time_of_day
+        merged_char_sigs = {
+            **{c.name: c.visual_signature for c in snapshot.characters.values()},
+            **active_bible.character_visual_signatures,
         }
-    )
+        merged_prop_descs = {
+            **{pid: p.description for pid, p in prop_ledger.items()},
+            **active_bible.recurring_prop_descriptions,
+        }
+        resolved_bible = active_bible.model_copy(
+            update={
+                "character_visual_signatures": merged_char_sigs,
+                "recurring_prop_descriptions": merged_prop_descs,
+            }
+        )
 
     v2_scenes: list[SceneDirectiveV2] = []
     for beat in draft.beats:
@@ -280,49 +372,69 @@ def compile_production_package(
         if beat.time_of_day is not None:
             cur_time = beat.time_of_day
 
-        for pchange in beat.prop_changes:
-            if pchange.prop_id in prop_ledger:
-                existing_p = prop_ledger[pchange.prop_id]
-                prop_ledger[pchange.prop_id] = existing_p.model_copy(
-                    update={
-                        "state": pchange.new_state,
-                        "location_id": pchange.new_location_id or existing_p.location_id,
-                        "holder": (
-                            pchange.new_holder
-                            if pchange.new_holder is not None
-                            else existing_p.holder
-                        ),
-                    }
+        if not beat.is_flashback:
+            for pchange in beat.prop_changes:
+                if pchange.prop_id in prop_ledger:
+                    existing_p = prop_ledger[pchange.prop_id]
+                    prop_ledger[pchange.prop_id] = existing_p.model_copy(
+                        update={
+                            "state": pchange.new_state,
+                            "location_id": pchange.new_location_id or existing_p.location_id,
+                            "holder": (
+                                pchange.new_holder
+                                if pchange.new_holder is not None
+                                else existing_p.holder
+                            ),
+                        }
+                    )
+
+        continuity_meta: SceneContinuityMetadata | None = None
+        if cur_loc and cur_env is not None and cur_time is not None:
+            scene_props = tuple(
+                PropStateSnapshot(
+                    prop_id=p.prop_id,
+                    description=p.description,
+                    location_id=p.location_id,
+                    state=p.state,
+                    holder=p.holder,
+                )
+                for p in prop_ledger.values()
+                if p.location_id == cur_loc or p.holder in beat.characters_present
+            )
+            ref_assets = resolved_bible.reference_asset_ids if resolved_bible is not None else ()
+            continuity_meta = SceneContinuityMetadata(
+                location_id=cur_loc,
+                location_description=cur_loc_desc,
+                environment_type=cur_env,
+                time_of_day=cur_time,
+                lighting_override=beat.lighting_override,
+                characters_present=beat.characters_present,
+                prop_states=scene_props,
+                transition_reason=beat.transition_reason,
+                reference_scene_index=(
+                    0 if beat.scene_index > 0 and not beat.transition_reason else None
+                ),
+                reference_asset_ids=ref_assets,
+            )
+
+        visual_prompt_text = beat.visual_prompt
+        if resolved_bible is None:
+            signatures = [
+                f"{cname} ({snapshot.characters[cname].visual_signature})"
+                for cname in beat.characters_present
+                if cname in snapshot.characters
+            ]
+            if signatures:
+                visual_prompt_text = (
+                    f"{beat.visual_prompt} | Consistency cues: {'; '.join(signatures)}"[:1200]
                 )
 
-        scene_props = tuple(
-            PropStateSnapshot(
-                prop_id=p.prop_id,
-                description=p.description,
-                location_id=p.location_id,
-                state=p.state,
-                holder=p.holder,
-            )
-            for p in prop_ledger.values()
-            if p.location_id == cur_loc or p.holder in beat.characters_present
-        )
-        continuity_meta = SceneContinuityMetadata(
-            location_id=cur_loc,
-            location_description=cur_loc_desc,
-            environment_type=cur_env,
-            time_of_day=cur_time,
-            lighting_override=beat.lighting_override,
-            characters_present=beat.characters_present,
-            prop_states=scene_props,
-            transition_reason=beat.transition_reason,
-            reference_scene_index=0 if beat.scene_index > 0 and not beat.transition_reason else None,
-            reference_asset_ids=resolved_bible.reference_asset_ids,
-        )
         v2_scenes.append(
             SceneDirectiveV2(
                 scene_index=beat.scene_index,
+                speaker=beat.speaker,
                 narration_text=beat.narration_text,
-                visual_prompt=beat.visual_prompt,
+                visual_prompt=visual_prompt_text,
                 camera_motion=beat.camera_motion,
                 transition_in=beat.transition_in,
                 min_duration_sec=beat.target_duration_sec,
@@ -339,6 +451,11 @@ def compile_production_package(
         voice_seed=snapshot.voice_seed,
         voice_instructions=snapshot.voice_instructions,
     )
+    character_voices = _build_character_voices(
+        snapshot=snapshot,
+        draft=draft,
+        narrator_cfg=narrator_cfg,
+    )
     return ProductionPackageV2(
         workspace_id=snapshot.workspace_id,
         channel_id=snapshot.channel_id,
@@ -353,6 +470,7 @@ def compile_production_package(
             subtitle_margin_v=max(420, subtitle_margin_v),
         ),
         narrator=narrator_cfg,
+        character_voices=character_voices,
         visual_continuity=resolved_bible,
         target_duration_sec=target_dur,
         max_film_duration_sec=max_dur,
@@ -375,6 +493,7 @@ class FictionEngine:
         repository: StoryBibleRepositoryPort,
         validator: DeterministicContinuityValidator | None = None,
         critic: NarrativeContinuityCritic | None = None,
+        visual_director: VisualDirector | None = None,
         max_revisions: int = MAX_SCRIPT_REVISIONS,
     ) -> None:
         if max_revisions < 0 or max_revisions > 5:
@@ -384,7 +503,13 @@ class FictionEngine:
         self._repo = repository
         self._validator = validator
         self._critic = critic
+        self._visual_director = visual_director
         self._max_revisions = max_revisions
+
+    @property
+    def visual_director(self) -> VisualDirector | None:
+        """Return the injected VisualDirector, if configured."""
+        return self._visual_director
 
     def plan_season_arc(
         self,
@@ -452,7 +577,7 @@ class FictionEngine:
         enable_llm_critic: bool = False,
         use_cache: bool = True,
     ) -> FictionEpisodeResult:
-        """Draft, continuity-validate, revise (bounded), commit Story Bible, and emit package."""
+        """Draft, continuity-validate, direct shots (V2), commit Story Bible, and emit package."""
         if episode_number < 1:
             msg = "episode_number must be >= 1."
             raise ValueError(msg)
@@ -476,6 +601,11 @@ class FictionEngine:
             )
             raise ValidationGateError(msg)
 
+        use_duration_validator = (
+            target_duration_sec is not None
+            or snapshot.visual_continuity is not None
+            or (outline is not None and outline.target_duration_sec != 60)
+        )
         validator = self._validator or (
             DeterministicContinuityValidator(
                 ValidatorConfig.for_target_duration(
@@ -484,7 +614,7 @@ class FictionEngine:
                     strict_causal_validation=snapshot.visual_continuity is not None,
                 )
             )
-            if target_duration_sec is not None or snapshot.visual_continuity is not None
+            if use_duration_validator
             else DeterministicContinuityValidator()
         )
 
@@ -513,6 +643,8 @@ class FictionEngine:
             updates: dict[str, object] = {}
             if draft.episode_number != episode_number:
                 updates["episode_number"] = episode_number
+            if draft.target_duration_sec != resolved_target:
+                updates["target_duration_sec"] = resolved_target
             if snapshot.narrator_voice_profile_id:
                 updates["voice_id"] = snapshot.narrator_voice_profile_id
             if updates:
@@ -540,6 +672,21 @@ class FictionEngine:
             last_report = report
             if report.passed:
                 package = compile_production_package(snapshot=snapshot, draft=draft)
+                if isinstance(package, ProductionPackageV2) and self._visual_director is not None:
+                    vd_result = self._visual_director.direct_episode(
+                        workspace_id=workspace_id,
+                        production_run_id=production_run_id,
+                        profile_name=profile_name,
+                        snapshot=snapshot,
+                        draft=draft,
+                        package=package,
+                        use_cache=use_cache,
+                    )
+                    total_cost += vd_result.total_cost_usd
+                    enriched_payload = package.model_dump(mode="python")
+                    enriched_payload["shot_plan_batch"] = vd_result.shot_plan_batch
+                    package = ProductionPackageV2.model_validate(enriched_payload)
+
                 package_sha = package.canonical_sha256()
                 self._repo.commit_episode_mutations(
                     workspace_id=workspace_id,
@@ -556,6 +703,11 @@ class FictionEngine:
                         series_id=str(series_id),
                         episode_number=episode_number,
                         package_schema_version=package.schema_version,
+                        has_shot_plan_batch=(
+                            isinstance(package, ProductionPackageV2)
+                            and package.shot_plan_batch is not None
+                        ),
+                        target_duration_sec=resolved_target,
                         revisions_used=revision_idx,
                         package_sha256=package_sha,
                         total_cost_usd=str(total_cost),

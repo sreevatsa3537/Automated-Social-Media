@@ -45,8 +45,7 @@ profiles:
     max_output_tokens: 2048
     timeout_seconds: 30
     temperature: 0.5
-    fallback_profiles:
-      - local_ollama
+    fallback_profiles: []
 
   gemini_flash_paid:
     provider: gemini

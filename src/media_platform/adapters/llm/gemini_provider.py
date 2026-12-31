@@ -1,7 +1,8 @@
-"""Google Gemini REST API adapter obeying LLMProviderPort with header auth and strict timeouts."""
+"""Google Gemini REST API adapter obeying LLMProviderPort with multimodal inlineData support."""
 
 from __future__ import annotations
 
+import base64
 import time
 from typing import Any
 
@@ -49,9 +50,20 @@ class GeminiLLMProvider:
         if request.json_schema is not None:
             generation_config["responseMimeType"] = "application/json"
 
+        user_parts: list[dict[str, Any]] = [{"text": request.user_prompt}]
+        for media in request.media_inputs:
+            user_parts.append(
+                {
+                    "inlineData": {
+                        "mimeType": media.mime_type,
+                        "data": base64.b64encode(media.data).decode("ascii"),
+                    }
+                }
+            )
+
         body: dict[str, Any] = {
             "systemInstruction": {"parts": [{"text": request.system_prompt}]},
-            "contents": [{"role": "user", "parts": [{"text": request.user_prompt}]}],
+            "contents": [{"role": "user", "parts": user_parts}],
             "generationConfig": generation_config,
         }
         headers = {

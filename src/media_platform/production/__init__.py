@@ -1,4 +1,4 @@
-"""Phase 4 Production Plane: deterministic planning, validation, mixing, render, and QA."""
+"""Phase 4 Production Plane: deterministic planning, validation, checkpoints, render, and QA."""
 
 from media_platform.production.audio import (
     FFmpegAudioMixer,
@@ -10,6 +10,16 @@ from media_platform.production.cancellation import (
     CancellationToken,
     ProductionCancelledError,
     run_cancellable_subprocess,
+)
+from media_platform.production.checkpoints import (
+    CHECKPOINT_FINGERPRINT_VERSION,
+    compute_alignment_fingerprint,
+    compute_audio_mix_fingerprint,
+    compute_bgm_fingerprint,
+    compute_final_render_fingerprint,
+    compute_tts_fingerprint,
+    compute_visual_fingerprint,
+    compute_visual_qa_fingerprint,
 )
 from media_platform.production.pipeline import MediaProductionPipeline
 from media_platform.production.planner import (
@@ -33,6 +43,13 @@ from media_platform.production.qa import (
     parse_ffprobe_streams,
     parse_silencedetect_max_sec,
 )
+from media_platform.production.reference_selector import (
+    ReferenceSelectionDecision,
+    build_scene_reference_candidate,
+    build_scene_visual_provenance_metadata,
+    evaluate_reference_compatibility,
+    select_compatible_visual_reference,
+)
 from media_platform.production.renderer import (
     FFmpegRenderer,
     build_render_filtergraph,
@@ -53,16 +70,20 @@ from media_platform.production.subtitles import (
     format_ass_timestamp,
     sanitize_ass_text,
 )
+from media_platform.production.visual_prompt import compile_shot_plan_visual_prompt
 from media_platform.production.visual_validation import (
+    RelevanceEvidenceSource,
     SceneVisualValidationReport,
     VisualAssetValidator,
     VisualValidationSummary,
+    evaluate_metadata_relevance,
     evaluate_semantic_relevance,
     generate_visual_contact_sheet,
     run_visual_semantic_audit,
 )
 
 __all__ = [
+    "CHECKPOINT_FINGERPRINT_VERSION",
     "DEFAULT_DURATION_POLICY",
     "DEFAULT_FPS",
     "DEFAULT_HEIGHT",
@@ -80,6 +101,8 @@ __all__ = [
     "ProductionCancelledError",
     "ProductionDurationPolicy",
     "ProductionResult",
+    "ReferenceSelectionDecision",
+    "RelevanceEvidenceSource",
     "RenderResult",
     "SceneBuildPlan",
     "ScenePlanner",
@@ -90,9 +113,21 @@ __all__ = [
     "VisualValidationSummary",
     "build_padded_voice_track",
     "build_render_filtergraph",
+    "build_scene_reference_candidate",
+    "build_scene_visual_provenance_metadata",
     "compile_ass_subtitles",
+    "compile_shot_plan_visual_prompt",
+    "compute_alignment_fingerprint",
+    "compute_audio_mix_fingerprint",
+    "compute_bgm_fingerprint",
+    "compute_final_render_fingerprint",
+    "compute_tts_fingerprint",
+    "compute_visual_fingerprint",
+    "compute_visual_qa_fingerprint",
     "compute_xfade_offsets",
     "detect_ffmpeg_version",
+    "evaluate_metadata_relevance",
+    "evaluate_reference_compatibility",
     "evaluate_semantic_relevance",
     "format_ass_timestamp",
     "generate_visual_contact_sheet",
@@ -105,5 +140,6 @@ __all__ = [
     "run_cancellable_subprocess",
     "run_visual_semantic_audit",
     "sanitize_ass_text",
+    "select_compatible_visual_reference",
     "split_continuous_narration_to_scenes",
 ]

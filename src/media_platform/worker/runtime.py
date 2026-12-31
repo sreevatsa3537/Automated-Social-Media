@@ -1,25 +1,4 @@
-"""Single-laptop MediaRenderWorker loop wired to PostgresJobQueue, WorkerRegistry, and Pipeline.
-
-Key reliability & security invariants:
-1. Disk admission guard prevents claiming render jobs when free scratch space is below threshold.
-2. Serialized authenticated claim executes `WorkerRegistryService.authenticate_worker_in_session`
-   (`FOR UPDATE`) and `PostgresJobQueue.claim_next_job_in_session` in the same DB transaction.
-3. Strict ProductionRun <-> ProductionPackage (v1/v2) binding: loads `ProductionRun` + `Channel`,
-   verifies `workspace_id`, `channel_id`, and `engine_type`, treats persisted
-   `run.production_package` as authoritative immutable settings snapshot when present, and fails
-   closed if `leased.payload` carries a conflicting package digest.
-4. Admin ProviderPolicy enforcement: if the channel has a `provider_policy` configured, rejects
-   any visual/TTS/aligner provider not on the Admin allowlist BEFORE execution.
-5. Background lease heartbeat thread extends leases AND cooperatively signals a shared
-   `CancellationToken` on operator cancellation or lease loss so active pipeline stages & FFmpeg
-   subprocesses abort promptly without committing artifacts.
-6. Atomic Unit-of-Work commit verifies fencing token via `complete_job_in_session`, upserts
-   deterministic UUIDv5 `Artifact` rows (`final_video`, `asset_manifest`, `qa_report`, including
-   complete `referenced_object_keys` for safe orphan GC), and advances `ProductionRun` to
-   `AWAITING_APPROVAL` inside ONE PostgreSQL transaction.
-7. Continuous `run_forever()` is strictly memory-bounded via counters + `deque(maxlen=...)`.
-8. Isolated per-attempt scratch directory is always cleaned up in a `finally:` block.
-"""
+"""Single-laptop MediaRenderWorker loop wired to PostgresJobQueue, WorkerRegistry, and Pipeline."""
 
 from __future__ import annotations
 
@@ -79,6 +58,18 @@ logger = get_logger(__name__)
 
 RENDER_SHORT_JOB_TYPE = "RENDER_SHORT"
 DEFAULT_MAX_RETAINED_OUTCOMES = 50
+
+_TTS_PROVIDER_ALIASES: dict[str, str] = {
+    "local_voicestudio_tts": "voicestudio",
+    "local_kokoro_onnx": "kokoro",
+    "local_piper_tts": "piper",
+    "local_synthetic_tts": "synthetic",
+}
+
+
+def _normalize_tts_provider(raw: str) -> str:
+    cleaned = raw.strip().lower()
+    return _TTS_PROVIDER_ALIASES.get(cleaned, cleaned)
 
 
 class WorkerExecutionOutcome(BaseModel):
@@ -284,6 +275,50 @@ class MediaRenderWorker:
                 allow_paid_inference=self._allow_paid_inference,
             )
 
+    def _enforce_package_narrator_provider(
+        self,
+        package: ProductionPackage,
+        channel_config: Any,
+    ) -> None:
+        """Verify V2 locked narrator/character TTS providers match worker & Admin policy."""
+        if not isinstance(package, ProductionPackageV2):
+            return
+
+        voice_entries = [
+            ("narrator", package.narrator),
+            *((f"character:{name}", cfg) for name, cfg in package.character_voices.items()),
+        ]
+
+        if self._active_tts_provider:
+            active_norm = _normalize_tts_provider(self._active_tts_provider)
+            for label, cfg in voice_entries:
+                req_norm = _normalize_tts_provider(cfg.tts_provider)
+                if req_norm not in {"", "configured"} and req_norm != active_norm:
+                    msg = (
+                        f"ProductionPackageV2 {label} requires tts_provider='{req_norm}', "
+                        f"but worker is configured with '{active_norm}'."
+                    )
+                    raise ValidationGateError(
+                        msg,
+                        context={
+                            "voice_role": label,
+                            "requested_tts_provider": req_norm,
+                            "active_tts_provider": active_norm,
+                        },
+                    )
+
+        if isinstance(channel_config, dict) and POLICY_CONFIG_KEY in channel_config:
+            policy = ProviderPolicy.model_validate(channel_config[POLICY_CONFIG_KEY])
+            for _label, cfg in voice_entries:
+                req_norm = _normalize_tts_provider(cfg.tts_provider)
+                if req_norm not in {"", "configured"}:
+                    enforce_provider_allowed(
+                        policy,
+                        capability="tts",
+                        provider=req_norm,
+                        allow_paid_inference=self._allow_paid_inference,
+                    )
+
     def _load_package_for_job(self, leased: LeasedJob) -> ProductionPackage:
         """Load immutable ProductionPackage (v1/v2) strictly bound to ProductionRun & Channel."""
         with session_scope(self._session_factory) as session:
@@ -323,7 +358,9 @@ class MediaRenderWorker:
             run_ch_id = run.channel_id
             run_engine = run.engine_type.strip().upper()
             persisted_raw = run.production_package
-            channel_config = dict(channel.config_json) if isinstance(channel.config_json, dict) else {}
+            channel_config = (
+                dict(channel.config_json) if isinstance(channel.config_json, dict) else {}
+            )
 
         self._enforce_channel_provider_policy(channel_config)
 
@@ -343,8 +380,9 @@ class MediaRenderWorker:
             persisted_sha = persisted_pkg.canonical_sha256()
             payload_sha = payload_pkg.canonical_sha256()
             if not hmac.compare_digest(persisted_sha, payload_sha):
+                pkg_label = type(persisted_pkg).__name__
                 msg = (
-                    f"Conflicting ProductionPackageV1 digest for run {leased.production_run_id}: "
+                    f"Conflicting {pkg_label} digest for run {leased.production_run_id}: "
                     "job payload package differs from authoritative ProductionRun.production_package."
                 )
                 raise SecurityViolationError(
@@ -375,6 +413,8 @@ class MediaRenderWorker:
                 f"hard cap ({MAX_FILM_DURATION_SEC}s)."
             )
             raise ValidationGateError(msg)
+
+        self._enforce_package_narrator_provider(package, channel_config)
 
         if package.workspace_id != run_ws_id or package.workspace_id != leased.workspace_id:
             msg = (
@@ -595,9 +635,18 @@ class MediaRenderWorker:
                     **common_provenance,
                     "object_key": result.qa_report_ref.object_key,
                     "qa_passed": result.qa_report.passed,
+                    "visual_qa_status": (
+                        result.visual_qa_report.overall_status
+                        if result.visual_qa_report is not None
+                        else None
+                    ),
                 },
             )
             session.flush()
+
+            run_qa_payload: dict[str, Any] = result.qa_report.model_dump(mode="json")
+            if result.visual_qa_report is not None:
+                run_qa_payload["visual_qa"] = result.visual_qa_report.model_dump(mode="json")
 
             self._run_lifecycle.transition_run_in_session(
                 session,
@@ -606,7 +655,7 @@ class MediaRenderWorker:
                 target_status=ProductionRunStatus.QA_CHECK,
                 actor=self._actor,
                 reason="render finished, QA passed",
-                qa_report=result.qa_report.model_dump(mode="json"),
+                qa_report=run_qa_payload,
             )
             self._run_lifecycle.transition_run_in_session(
                 session,
