@@ -284,10 +284,10 @@ def _make_shot(
     wardrobe: str = "damp charcoal raincoat",
     action: str = "slowly reaching right hand toward rotary telephone",
     extra_rel_obj: str = "wooden staircase",
-    shot_id: str = "llm_raw_id",
+    shot_id: str | None = None,
 ) -> ShotPlan:
     return ShotPlan(
-        shot_id=shot_id,
+        shot_id=shot_id or f"llm_raw_s{scene_index:02d}",
         episode_number=1,
         scene_index=scene_index,
         plan_version=1,
@@ -649,12 +649,9 @@ def test_prompt_compiler_determinism_content_and_scene_planner_integration() -> 
         s.transition_duration_sec for s in plan_without.scenes
     ]
 
-    # ScenePlanner fails closed if someone forces a mismatched shot_plan_batch via model_construct
-    corrupted = pkg_without.model_construct(
-        **{
-            **pkg_without.model_dump(mode="python"),
-            "shot_plan_batch": ShotPlanBatch(episode_number=1, shots=(s0,)),
-        }
+    # ScenePlanner fails closed if someone forces a mismatched shot_plan_batch via model_copy
+    corrupted = pkg_without.model_copy(
+        update={"shot_plan_batch": ShotPlanBatch(episode_number=1, shots=(s0,))}
     )
     with pytest.raises(ValidationGateError, match="shot_plan_batch scene_index mapping"):
         planner.plan(corrupted)
@@ -783,6 +780,7 @@ def test_platform_container_wires_visual_director_and_free_gemini_profile(tmp_pa
     settings = PlatformSettings(
         _env_file=None,  # type: ignore[call-arg]
         app_env="development",
+        database_url="postgresql+psycopg://user:testpass@127.0.0.1:5432/media_test",
         storage_backend="local",
         local_storage_dir=tmp_path / "store",
         scratch_dir=tmp_path / "scratch",
