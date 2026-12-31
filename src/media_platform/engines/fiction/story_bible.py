@@ -17,8 +17,8 @@ from media_platform.core.errors import ValidationGateError
 from media_platform.db.models.fiction import (
     CharacterKnowledgeState,
     CharacterRole,
-    EpistemicState,
     EpisodeStatus,
+    EpistemicState,
     FactCategory,
     SeriesStatus,
     StoryCharacter,

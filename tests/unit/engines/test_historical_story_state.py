@@ -211,7 +211,7 @@ def _ep1_draft(*, kill_julian: bool = True, destroy_phone: bool = False) -> Epis
                 protagonist_objective="Survive the dark basement after the breaker trips",
                 action="Maya shields her eyes as Julian collapses beside the breaker box",
                 information_revealed="Julian's pocket drops a hardware receipt for brass keys",
-                cause_from_previous_beat="Julian lunging for the wet breaker switch triggered a short",
+                cause_from_previous_beat="Julian lunging for the wet breaker switch caused a short",
                 consequence="Maya recovers the receipt and prepares to inspect the lock",
                 location_id="cellar_storage_room",
                 environment_type="interior",
@@ -356,7 +356,7 @@ def _ep2_draft(
     )
 
 
-def test_cross_episode_hydration_character_boundaries_fact_visibility_and_prop_clue_replay() -> None:
+def test_cross_episode_hydration_boundaries_facts_props_and_clues() -> None:
     repo = InMemoryStoryBibleRepository()
     ws_id, ch_id = uuid.uuid4(), uuid.uuid4()
     sid = repo.create_series_from_arc(
@@ -454,7 +454,7 @@ def test_cross_episode_hydration_character_boundaries_fact_visibility_and_prop_c
     assert snap_ep3.active_props["rotary_telephone"].state == "dialed redial"
 
 
-def test_validator_rejects_same_beat_clue_reintroduced_prop_destroyed_prop_and_generic_cause() -> None:
+def test_validator_rejects_same_beat_clue_destroyed_prop_and_generic_cause() -> None:
     repo = InMemoryStoryBibleRepository()
     ws_id, ch_id = uuid.uuid4(), uuid.uuid4()
     sid = repo.create_series_from_arc(
