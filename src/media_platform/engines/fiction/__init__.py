@@ -11,6 +11,12 @@ from media_platform.engines.fiction.engine import (
     FictionEngine,
     compile_production_package,
 )
+from media_platform.engines.fiction.orchestrator import (
+    ORCHESTRATOR_RENDER_JOB_TYPE,
+    AutonomousFilmOrchestrator,
+    EpisodeOrchestrationResult,
+    derive_orchestration_run_id,
+)
 from media_platform.engines.fiction.schemas import (
     CharacterKnowledgeEntry,
     CharacterProfile,
@@ -55,11 +61,14 @@ __all__ = [
     "MAX_SCRIPT_REVISIONS",
     "MAX_SEMANTIC_REPAIR_ATTEMPTS",
     "MAX_SHOTS_PER_CHUNK",
+    "ORCHESTRATOR_RENDER_JOB_TYPE",
+    "AutonomousFilmOrchestrator",
     "CharacterKnowledgeEntry",
     "CharacterProfile",
     "ContinuityReport",
     "ContinuityViolation",
     "DeterministicContinuityValidator",
+    "EpisodeOrchestrationResult",
     "EpisodeOutline",
     "EpisodeScriptDraft",
     "EpistemicMutation",
@@ -86,6 +95,7 @@ __all__ = [
     "build_deterministic_shot_id",
     "build_script_beat_id",
     "compile_production_package",
+    "derive_orchestration_run_id",
     "is_prop_state_destroyed_or_removed",
     "replay_historical_episode_scripts",
 ]

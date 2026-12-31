@@ -41,6 +41,7 @@ from media_platform.core.errors import BudgetEnforcementError, SecurityViolation
 from media_platform.core.logging import configure_logging, get_logger
 from media_platform.db.session import dispose_all_engines, get_session_factory
 from media_platform.engines.fiction import (
+    AutonomousFilmOrchestrator,
     FictionEngine,
     PostgresStoryBibleRepository,
     VisualDirector,
@@ -185,6 +186,7 @@ class PlatformContainer:
     visual_qa_reviewer: GeminiShotPlanVisualQAReviewer | None = None
     visual_reference_resolver: PostgresVisualReferenceResolver | None = None
     checkpoint_store: PostgresProductionCheckpointStore | None = None
+    film_orchestrator: AutonomousFilmOrchestrator | None = None
 
     @classmethod
     def from_settings(
@@ -265,6 +267,9 @@ class PlatformContainer:
             )
             raise SecurityViolationError(msg)
 
+        job_queue = PostgresJobQueue(sf)
+        worker_registry = WorkerRegistryService(sf)
+        run_lifecycle = ProductionRunLifecycleService(sf, approval_service=approval_service)
         story_bible_repo = PostgresStoryBibleRepository(sf)
         visual_director = VisualDirector(llm=llm_service)
         visual_qa_reviewer = _build_visual_qa_reviewer(
@@ -285,6 +290,13 @@ class PlatformContainer:
             repository=story_bible_repo,
             visual_director=visual_director,
         )
+        film_orchestrator = AutonomousFilmOrchestrator(
+            session_factory=sf,
+            fiction_engine=fiction_engine,
+            run_lifecycle=run_lifecycle,
+            job_queue=job_queue,
+            story_bible_repo=story_bible_repo,
+        )
 
         logger.info(
             "platform_container_initialized",
@@ -300,9 +312,9 @@ class PlatformContainer:
             settings=cfg,
             session_factory=sf,
             storage=obj_storage,
-            job_queue=PostgresJobQueue(sf),
-            worker_registry=WorkerRegistryService(sf),
-            run_lifecycle=ProductionRunLifecycleService(sf, approval_service=approval_service),
+            job_queue=job_queue,
+            worker_registry=worker_registry,
+            run_lifecycle=run_lifecycle,
             budget_enforcer=budget_enforcer,
             approval_service=approval_service,
             model_registry=registry,
@@ -316,6 +328,7 @@ class PlatformContainer:
             visual_qa_reviewer=visual_qa_reviewer,
             visual_reference_resolver=visual_reference_resolver,
             checkpoint_store=checkpoint_store,
+            film_orchestrator=film_orchestrator,
         )
 
     def require_approval_service(self) -> ApprovalService:
