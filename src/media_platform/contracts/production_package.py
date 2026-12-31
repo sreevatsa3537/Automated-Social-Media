@@ -7,7 +7,7 @@ Versioning guarantee:
 - `ProductionPackageV1` (`schema_version="1.0"`) is strictly preserved without extra serialized
   default fields so already-persisted V1 packages retain identical `canonical_sha256()` digests.
 - `ProductionPackageV2` (`schema_version="2.0"`) adds persistent narrator identity locking,
-  optional multi-character voice map, optional series/scene visual continuity bible, prop state
+  optional character voice mappings, optional series/scene visual continuity bible, prop state
   tracking, and explicit duration bounds capped at `MAX_FILM_DURATION_SEC` (300s).
 """
 
@@ -99,7 +99,7 @@ class ProductionPackageV1(BaseModel):
 
 
 class NarratorVoiceConfig(BaseModel):
-    """Immutable series/film narrator or character voice lock persisted in PostgreSQL & V2."""
+    """Immutable series/film voice lock persisted in PostgreSQL and ProductionPackageV2."""
 
     model_config = ConfigDict(frozen=True, extra="forbid")
 
@@ -167,7 +167,7 @@ class SceneContinuityMetadata(BaseModel):
 
 
 class SceneDirectiveV2(SceneDirective):
-    """v2 scene directive carrying speaker identity and per-scene visual/location/prop metadata."""
+    """v2 scene directive carrying speaker identity and per-scene visual continuity metadata."""
 
     model_config = ConfigDict(frozen=True, extra="forbid")
 

@@ -548,16 +548,17 @@ class TTSProviderPort(Protocol):
 
 
 @runtime_checkable
-class NarratorConfigurableTTSPort(Protocol):
-    """Optional TTS protocol enabling per-run/per-speaker NarratorVoiceConfig propagation."""
+class ConfigurableTTSProviderPort(TTSProviderPort, Protocol):
+    """Extended TTS port receiving full persisted `NarratorVoiceConfig` per scene/film."""
 
-    @property
-    def tts_provider_name(self) -> str:
-        """Canonical provider identifier (e.g. 'voicestudio', 'kokoro', 'piper')."""
-        ...
-
-    def with_narrator_config(self, narrator: NarratorVoiceConfig) -> TTSProviderPort:
-        """Return a TTS adapter bound to `narrator` (model, seed, instructions) fail-closed."""
+    def synthesize_with_config(
+        self,
+        *,
+        text: str,
+        voice_config: NarratorVoiceConfig,
+        output_path: Path,
+    ) -> SpeechSynthesisResult:
+        """Synthesize `text` honoring provider, model, profile, seed, and instructions."""
         ...
 
 
