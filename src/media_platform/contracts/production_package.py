@@ -23,7 +23,12 @@ from typing import Any, Literal
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 from media_platform.contracts.shot_plan import ShotPlanBatch
-from media_platform.contracts.visual_types import EnvironmentType, TimeOfDay
+from media_platform.contracts.visual_types import (
+    EnvironmentType as EnvironmentType,
+)
+from media_platform.contracts.visual_types import (
+    TimeOfDay as TimeOfDay,
+)
 from media_platform.core.constants import MAX_FILM_DURATION_SEC
 
 
