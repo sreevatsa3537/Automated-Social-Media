@@ -1,10 +1,11 @@
-"""Media production ports (TTS, alignment, visuals, BGM, semantic & ShotPlan QA review)."""
+"""Media production ports (TTS, alignment, visuals, BGM, references, semantic & ShotPlan QA)."""
 
 from __future__ import annotations
 
 import json
 import re
 import uuid
+from collections.abc import Sequence
 from pathlib import Path
 from typing import Any, Literal, Protocol, runtime_checkable
 
@@ -21,6 +22,7 @@ from media_platform.ports.storage import validate_sha256_hex
 
 VisualMediaType = Literal["image", "video"]
 VisualSemanticStatus = Literal["VERIFIED_PASS", "VERIFIED_FAIL", "UNVERIFIED"]
+VisualReferenceSourceKind = Literal["current_episode_scene", "cross_episode_artifact"]
 
 _CONTINUITY_CONTEXT_PREFIX = "__CONTINUITY_V2__:"
 
@@ -220,11 +222,7 @@ def build_scene_visual_prompt(
     visual_continuity: VisualContinuitySpec | None = None,
     scene_continuity: SceneContinuityMetadata | None = None,
 ) -> SceneVisualPromptSpec:
-    """Derive continuity-locked visual prompt, environment negative prompt, and search queries.
-
-    Essential setting, environment lock, time-of-day, lighting, character signatures, and prop
-    states are placed BEFORE decorative cinematography terms.
-    """
+    """Derive continuity-locked visual prompt, environment negative prompt, and search queries."""
     clean_desc = visual_prompt.strip()
     clean_narr = narration_text.strip()
     if not clean_desc:
@@ -488,6 +486,36 @@ class SceneVisualResult(BaseModel):
         return self
 
 
+class VisualReferenceCandidate(BaseModel):
+    """Typed, integrity-bound visual reference candidate for deterministic compatibility checks."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    reference_id: str = Field(min_length=1, max_length=128)
+    source_kind: VisualReferenceSourceKind
+    image_path: Path
+    sha256_hash: str = Field(min_length=64, max_length=64)
+    scene_index: int | None = Field(default=None, ge=0)
+    episode_number: int | None = Field(default=None, ge=1)
+    series_slug: str = Field(default="", max_length=128)
+    location_id: str = Field(default="", max_length=96)
+    environment_type: str = Field(default="", max_length=32)
+    time_of_day: str = Field(default="", max_length=32)
+    lighting_summary: str = Field(default="", max_length=300)
+    characters_present: tuple[str, ...] = Field(default_factory=tuple, max_length=16)
+    wardrobe_anchors: dict[str, str] = Field(default_factory=dict)
+    prop_states: dict[str, str] = Field(default_factory=dict)
+    shot_plan_sha256: str = Field(default="", max_length=64)
+    recency_rank: int = Field(default=0, ge=0)
+
+    @model_validator(mode="after")
+    def _validate_sha(self) -> VisualReferenceCandidate:
+        validate_sha256_hex(self.sha256_hash)
+        if self.shot_plan_sha256:
+            validate_sha256_hex(self.shot_plan_sha256)
+        return self
+
+
 class BGMAudioResult(BaseModel):
     """Verified 48 kHz background music bed WAV produced by a BGMProviderPort."""
 
@@ -596,6 +624,22 @@ class VisualGeneratorPort(Protocol):
         scene_context: str = "",
     ) -> SceneVisualResult:
         """Produce a verified visual asset matching the scene narration and visual description."""
+        ...
+
+
+class VisualReferenceResolverPort(Protocol):
+    """Tenant-scoped resolver retrieving verified persisted reference images across episodes."""
+
+    def resolve_reference_artifacts(
+        self,
+        *,
+        workspace_id: uuid.UUID,
+        reference_asset_ids: Sequence[str],
+        destination_dir: Path,
+        series_slug: str | None = None,
+        max_episode_number: int | None = None,
+    ) -> tuple[VisualReferenceCandidate, ...]:
+        """Resolve and hash-verify persisted reference artifacts strictly within `workspace_id`."""
         ...
 
 

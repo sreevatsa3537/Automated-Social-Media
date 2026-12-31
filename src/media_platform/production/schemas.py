@@ -6,7 +6,7 @@ import hashlib
 import json
 import uuid
 from pathlib import Path
-from typing import Literal
+from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
@@ -191,6 +191,7 @@ class ProductionResult(BaseModel):
     contact_sheet_ref: ArtifactRef | None = None
     contact_sheet_manifest_path: Path | None = None
     scene_visual_results: tuple[SceneVisualResult, ...] = Field(default_factory=tuple)
+    scene_visual_provenance: dict[int, dict[str, Any]] = Field(default_factory=dict)
 
     def all_uploaded_object_keys(self) -> list[str]:
         """Return deduplicated sorted object keys uploaded during this production attempt."""

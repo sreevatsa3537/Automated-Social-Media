@@ -33,6 +33,7 @@ from media_platform.control.approvals import ApprovalService
 from media_platform.control.budget import BudgetPolicyEnforcer
 from media_platform.control.job_queue import PostgresJobQueue
 from media_platform.control.runs import ProductionRunLifecycleService
+from media_platform.control.visual_references import PostgresVisualReferenceResolver
 from media_platform.control.workers import WorkerRegistryService
 from media_platform.core.config import PlatformSettings, get_settings
 from media_platform.core.errors import BudgetEnforcementError, SecurityViolationError
@@ -181,6 +182,7 @@ class PlatformContainer:
     owns_session_factory: bool = True
     visual_director: VisualDirector | None = None
     visual_qa_reviewer: GeminiShotPlanVisualQAReviewer | None = None
+    visual_reference_resolver: PostgresVisualReferenceResolver | None = None
 
     @classmethod
     def from_settings(
@@ -268,6 +270,10 @@ class PlatformContainer:
             registry=registry,
             llm_service=llm_service,
         )
+        visual_reference_resolver = PostgresVisualReferenceResolver(
+            session_factory=sf,
+            storage=obj_storage,
+        )
         fiction_engine = FictionEngine(
             llm=llm_service,
             repository=story_bible_repo,
@@ -302,6 +308,7 @@ class PlatformContainer:
             owns_session_factory=owns_sf,
             visual_director=visual_director,
             visual_qa_reviewer=visual_qa_reviewer,
+            visual_reference_resolver=visual_reference_resolver,
         )
 
     def require_approval_service(self) -> ApprovalService:

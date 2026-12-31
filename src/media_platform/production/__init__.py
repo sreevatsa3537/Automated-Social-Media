@@ -33,6 +33,13 @@ from media_platform.production.qa import (
     parse_ffprobe_streams,
     parse_silencedetect_max_sec,
 )
+from media_platform.production.reference_selector import (
+    ReferenceSelectionDecision,
+    build_scene_reference_candidate,
+    build_scene_visual_provenance_metadata,
+    evaluate_reference_compatibility,
+    select_compatible_visual_reference,
+)
 from media_platform.production.renderer import (
     FFmpegRenderer,
     build_render_filtergraph,
@@ -83,6 +90,7 @@ __all__ = [
     "ProductionCancelledError",
     "ProductionDurationPolicy",
     "ProductionResult",
+    "ReferenceSelectionDecision",
     "RelevanceEvidenceSource",
     "RenderResult",
     "SceneBuildPlan",
@@ -94,11 +102,14 @@ __all__ = [
     "VisualValidationSummary",
     "build_padded_voice_track",
     "build_render_filtergraph",
+    "build_scene_reference_candidate",
+    "build_scene_visual_provenance_metadata",
     "compile_ass_subtitles",
     "compile_shot_plan_visual_prompt",
     "compute_xfade_offsets",
     "detect_ffmpeg_version",
     "evaluate_metadata_relevance",
+    "evaluate_reference_compatibility",
     "evaluate_semantic_relevance",
     "format_ass_timestamp",
     "generate_visual_contact_sheet",
@@ -111,5 +122,6 @@ __all__ = [
     "run_cancellable_subprocess",
     "run_visual_semantic_audit",
     "sanitize_ass_text",
+    "select_compatible_visual_reference",
     "split_continuous_narration_to_scenes",
 ]

@@ -6,6 +6,7 @@ import hashlib
 import hmac
 import inspect
 import json
+import re
 import uuid
 from collections.abc import Sequence
 from decimal import Decimal
@@ -44,6 +45,8 @@ from media_platform.ports.media import (
     TTSProviderPort,
     VisualGeneratorPort,
     VisualMediaType,
+    VisualReferenceCandidate,
+    VisualReferenceResolverPort,
     VisualSemanticReviewerPort,
     WordTiming,
     build_scene_visual_prompt,
@@ -63,6 +66,11 @@ from media_platform.production.cancellation import CancellationToken
 from media_platform.production.planner import ScenePlanner, resolve_scene_timings
 from media_platform.production.policy import DEFAULT_DURATION_POLICY, ProductionDurationPolicy
 from media_platform.production.qa import TechnicalQAGate
+from media_platform.production.reference_selector import (
+    build_scene_reference_candidate,
+    build_scene_visual_provenance_metadata,
+    select_compatible_visual_reference,
+)
 from media_platform.production.renderer import FFmpegRenderer
 from media_platform.production.schemas import PlannedScene, ProductionResult, SceneBuildPlan
 from media_platform.production.subtitles import compile_ass_subtitles
@@ -77,6 +85,14 @@ logger = get_logger(__name__)
 _CHUNK_SIZE = 1024 * 1024
 MAX_VISUAL_REGENERATIONS_PER_SCENE = 2
 _ZERO_USD = Decimal("0.000000")
+_SOURCE_REF_RE = re.compile(r"^(?P<slug>[^:]+):ep-(?P<ep>\d+)$", re.IGNORECASE)
+
+
+def _parse_series_and_episode(source_reference_id: str) -> tuple[str, int | None]:
+    match = _SOURCE_REF_RE.match(source_reference_id.strip())
+    if not match:
+        return "", None
+    return match.group("slug"), int(match.group("ep"))
 
 
 def _sha256_file(path: Path) -> str:
@@ -162,6 +178,7 @@ class MediaProductionPipeline:
         visual_validator: VisualAssetValidator | None = None,
         semantic_reviewer: VisualSemanticReviewerPort | None = None,
         shot_plan_qa_reviewer: ShotPlanVisualQAReviewerPort | None = None,
+        reference_resolver: VisualReferenceResolverPort | None = None,
         max_visual_regenerations: int = MAX_VISUAL_REGENERATIONS_PER_SCENE,
         allow_placeholder_visuals: bool = False,
         require_video_visuals: bool = False,
@@ -193,6 +210,7 @@ class MediaProductionPipeline:
         self._continuous_narration_fallback = continuous_narration_fallback
         self._semantic_reviewer = semantic_reviewer
         self._shot_plan_qa_reviewer = shot_plan_qa_reviewer
+        self._reference_resolver = reference_resolver
         self._max_visual_regenerations = max_visual_regenerations
         self._visual_validator = visual_validator or VisualAssetValidator(
             allow_placeholder_visuals=allow_placeholder_visuals,
@@ -299,6 +317,7 @@ class MediaProductionPipeline:
         prior_scene_paths: Sequence[Path],
         supports_ref_img: bool,
         cancellation_token: CancellationToken | None,
+        reference_candidates: Sequence[VisualReferenceCandidate] = (),
     ) -> tuple[
         SceneVisualResult,
         SceneVisualPromptSpec,
@@ -309,7 +328,8 @@ class MediaProductionPipeline:
         int,
         Decimal,
     ]:
-        """Generate one scene visual and run bounded multimodal ShotPlan QA when applicable."""
+        """Generate one scene visual with compatible reference selection and bounded ShotPlan QA."""
+        _ = prior_scene_paths
         continuity_ctx = encode_scene_continuity_context(
             visual_continuity=plan.visual_continuity,
             scene_continuity=scene.continuity,
@@ -324,16 +344,25 @@ class MediaProductionPipeline:
             scene_context=continuity_ctx,
         )
 
-        ref_candidate: Path | None = None
-        if (
-            supports_ref_img
-            and scene.continuity is not None
-            and scene.continuity.reference_scene_index is not None
-            and 0 <= scene.continuity.reference_scene_index < len(prior_scene_paths)
-        ):
-            cand = prior_scene_paths[scene.continuity.reference_scene_index]
-            if cand.suffix.lower() in {".png", ".jpg", ".jpeg"}:
-                ref_candidate = cand
+        ref_decision = select_compatible_visual_reference(
+            target_scene=scene,
+            candidates=reference_candidates,
+            adapter_supports_reference=supports_ref_img,
+            visual_continuity=plan.visual_continuity,
+        )
+        ref_candidate = (
+            ref_decision.selected.image_path if ref_decision.selected is not None else None
+        )
+        if reference_candidates:
+            logger.info(
+                "visual_reference_selection",
+                scene_index=scene.scene_index,
+                selected_ref_id=(
+                    ref_decision.selected.reference_id if ref_decision.selected else None
+                ),
+                reason=ref_decision.reason,
+                rejected_count=len(ref_decision.rejected_candidates),
+            )
 
         # Legacy V1 / V2-without-ShotPlan path: single generation, no ShotPlan QA loop
         if scene.shot_plan is None:
@@ -844,21 +873,45 @@ class MediaProductionPipeline:
                 )
             )
 
-            # 4. Generate scene visuals + bounded multimodal ShotPlan QA gate (when ShotPlans exist)
+            # 4. Resolve cross-episode reference artifacts & generate scene visuals
+            series_slug, episode_number = _parse_series_and_episode(plan.source_reference_id)
+            supports_ref_img = _visual_adapter_accepts_reference_image(self._visuals)
+            cross_ep_ref_candidates: tuple[VisualReferenceCandidate, ...] = ()
+            if supports_ref_img and self._reference_resolver is not None:
+                all_ref_ids: list[str] = []
+                if plan.visual_continuity is not None:
+                    all_ref_ids.extend(plan.visual_continuity.reference_asset_ids)
+                for s in plan.scenes:
+                    if s.continuity is not None:
+                        all_ref_ids.extend(s.continuity.reference_asset_ids)
+                    if s.shot_plan is not None:
+                        all_ref_ids.extend(s.shot_plan.continuity.reference_asset_ids)
+                if all_ref_ids:
+                    ref_dir = safe_resolve_path(resolved_work, "references")
+                    cross_ep_ref_candidates = self._reference_resolver.resolve_reference_artifacts(
+                        workspace_id=ws_id,
+                        reference_asset_ids=tuple(dict.fromkeys(all_ref_ids)),
+                        destination_dir=ref_dir,
+                        series_slug=series_slug or None,
+                        max_episode_number=episode_number,
+                    )
+
             scene_asset_paths: list[Path] = []
             scene_media_types: list[VisualMediaType] = []
             scene_visual_results: list[SceneVisualResult] = []
             prompt_specs: list[SceneVisualPromptSpec] = []
             visual_shas: list[str] = []
             shot_qa_results: list[ShotVisualQAResult] = []
+            current_ep_candidates: list[VisualReferenceCandidate] = []
+            scene_visual_provenance: dict[int, dict[str, Any]] = {}
             vqa_requests = 0
             vqa_in_tokens = 0
             vqa_out_tokens = 0
             vqa_latency_ms = 0
             vqa_cost_usd = _ZERO_USD
-            supports_ref_img = _visual_adapter_accepts_reference_image(self._visuals)
 
             for scene, clip_dur in zip(plan.scenes, clip_durations, strict=True):
+                combined_candidates = (*cross_ep_ref_candidates, *current_ep_candidates)
                 (
                     vis_res,
                     spec,
@@ -878,11 +931,21 @@ class MediaProductionPipeline:
                     prior_scene_paths=scene_asset_paths,
                     supports_ref_img=supports_ref_img,
                     cancellation_token=cancellation_token,
+                    reference_candidates=combined_candidates,
                 )
                 prompt_specs.append(spec)
                 scene_visual_results.append(vis_res)
                 scene_asset_paths.append(vis_res.asset_path)
                 scene_media_types.append(vis_res.media_type)
+                new_cand = build_scene_reference_candidate(
+                    scene=scene,
+                    visual=vis_res,
+                    visual_continuity=plan.visual_continuity,
+                    series_slug=series_slug,
+                    episode_number=episode_number,
+                )
+                if new_cand is not None:
+                    current_ep_candidates.append(new_cand)
                 if qa_item is not None:
                     shot_qa_results.append(qa_item)
                     vqa_requests += req_cnt
@@ -955,6 +1018,7 @@ class MediaProductionPipeline:
                 content_type="image/png",
             )
 
+            scenes_by_idx = {s.scene_index: s for s in plan.scenes}
             for vis_res in scene_visual_results:
                 ext = vis_res.asset_path.suffix.lstrip(".").lower() or (
                     "mp4" if vis_res.media_type == "video" else "png"
@@ -970,6 +1034,17 @@ class MediaProductionPipeline:
                 )
                 uploaded_refs.append(vis_ref)
                 visual_shas.append(vis_ref.sha256_hash)
+                scene_obj = scenes_by_idx[vis_res.scene_index]
+                scene_visual_provenance[vis_res.scene_index] = (
+                    build_scene_visual_provenance_metadata(
+                        scene=scene_obj,
+                        visual=vis_res,
+                        visual_continuity=plan.visual_continuity,
+                        series_slug=series_slug,
+                        episode_number=episode_number,
+                        object_key=vis_ref.object_key,
+                    )
+                )
                 manifest_inputs.append(
                     AssetInputRecord(
                         role="scene_visual",
@@ -1254,4 +1329,5 @@ class MediaProductionPipeline:
                 contact_sheet_ref=contact_sheet_ref,
                 contact_sheet_manifest_path=contact_sheet_manifest_path,
                 scene_visual_results=tuple(scene_visual_results),
+                scene_visual_provenance=scene_visual_provenance,
             )
