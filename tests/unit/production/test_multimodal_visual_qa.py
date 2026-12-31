@@ -29,7 +29,6 @@ from media_platform.adapters.media import (
     ProportionalAlignmentAdapter,
     SyntheticBGMAdapter,
     SyntheticTTSAdapter,
-    SyntheticVisualAdapter,
 )
 from media_platform.adapters.media.gemini_visual_qa import (
     GeminiShotPlanVisualQAReviewer,
@@ -443,7 +442,11 @@ def test_gemini_visual_qa_reviewer_verdicts_profile_guards_and_quota_handling(
     reviewer = GeminiShotPlanVisualQAReviewer(llm=fake_llm, model_registry=reg)
 
     r_pass = reviewer.review_shot_visual(
-        visual=vis, shot_plan=shot, narration_text="Mara kneels", workspace_id=ws_id, production_run_id=None
+        visual=vis,
+        shot_plan=shot,
+        narration_text="Mara kneels",
+        workspace_id=ws_id,
+        production_run_id=None,
     )
     assert r_pass.status == "PASS"
     assert r_pass.human_review_required is True
@@ -452,24 +455,40 @@ def test_gemini_visual_qa_reviewer_verdicts_profile_guards_and_quota_handling(
     assert fake_llm.seen_media_counts[0] == 1
 
     r_fail = reviewer.review_shot_visual(
-        visual=vis, shot_plan=shot, narration_text="Mara kneels", workspace_id=ws_id, production_run_id=None
+        visual=vis,
+        shot_plan=shot,
+        narration_text="Mara kneels",
+        workspace_id=ws_id,
+        production_run_id=None,
     )
     assert r_fail.status == "FAIL"
     assert len(r_fail.corrective_instructions) == 2
 
     r_uncertain = reviewer.review_shot_visual(
-        visual=vis, shot_plan=shot, narration_text="Mara kneels", workspace_id=ws_id, production_run_id=None
+        visual=vis,
+        shot_plan=shot,
+        narration_text="Mara kneels",
+        workspace_id=ws_id,
+        production_run_id=None,
     )
     assert r_uncertain.status == "NEEDS_HUMAN_REVIEW"
 
     r_quota = reviewer.review_shot_visual(
-        visual=vis, shot_plan=shot, narration_text="Mara kneels", workspace_id=ws_id, production_run_id=None
+        visual=vis,
+        shot_plan=shot,
+        narration_text="Mara kneels",
+        workspace_id=ws_id,
+        production_run_id=None,
     )
     assert r_quota.status == "UNVERIFIED"
     assert r_quota.human_review_required is True
 
     r_malformed = reviewer.review_shot_visual(
-        visual=vis, shot_plan=shot, narration_text="Mara kneels", workspace_id=ws_id, production_run_id=None
+        visual=vis,
+        shot_plan=shot,
+        narration_text="Mara kneels",
+        workspace_id=ws_id,
+        production_run_id=None,
     )
     assert r_malformed.status == "UNVERIFIED"
 
@@ -636,7 +655,13 @@ def test_pipeline_bounded_regeneration_gate_hash_binding_and_runtime_wiring(
             continuity_summary: str = "",
             cancellation_check: Any | None = None,
         ) -> ShotVisualQAResult:
-            _ = (narration_text, workspace_id, production_run_id, continuity_summary, cancellation_check)
+            _ = (
+                narration_text,
+                workspace_id,
+                production_run_id,
+                continuity_summary,
+                cancellation_check,
+            )
             st = self._q[visual.scene_index].popleft()
             chk_st = "PASS" if st == "PASS" else ("FAIL" if st == "FAIL" else "UNCERTAIN")
             checks = (
@@ -664,7 +689,9 @@ def test_pipeline_bounded_regeneration_gate_hash_binding_and_runtime_wiring(
                 confidence=0.9 if st != "UNVERIFIED" else None,
                 checks=checks,
                 summary=f"Scene {visual.scene_index} verdict {st}",
-                corrective_instructions=("Move telephone beneath staircase",) if st == "FAIL" else (),
+                corrective_instructions=(
+                    ("Move telephone beneath staircase",) if st == "FAIL" else ()
+                ),
                 human_review_required=True,
                 input_tokens=100,
                 output_tokens=50,
@@ -697,7 +724,7 @@ def test_pipeline_bounded_regeneration_gate_hash_binding_and_runtime_wiring(
         supports_ref_img=False,
         cancellation_token=None,
     )
-    vis1, _, qa1, req1, *_ = pipe._generate_and_review_scene_visual(
+    _, _, qa1, req1, *_ = pipe._generate_and_review_scene_visual(
         plan=plan,
         scene=plan.scenes[1],
         clip_dur=3.0,
