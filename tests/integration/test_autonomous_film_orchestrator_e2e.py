@@ -98,7 +98,7 @@ class _QueueMockLLMProvider:
         idx = min(self.calls, len(self._payloads) - 1)
         self.calls += 1
         return LLMResponse(
-            text=self._payloads[idx],
+            raw_text=self._payloads[idx],
             provider="gemini",
             model_name="gemini-2.5-flash",
             usage=LLMUsage(input_tokens=100, output_tokens=120, latency_ms=5),
@@ -231,7 +231,7 @@ def _ep1_json() -> str:
                 narration_text=(
                     "At two fourteen AM, Maya stepped into the locked concrete cellar and "
                     "spotted the dusty black rotary telephone ringing beneath the wooden steps "
-                    "with a faded red tag tied around the frayed cord."
+                    "with a faded red tag tied around the frayed cord beside the damp floor."
                 ),
                 visual_prompt="Dusty black rotary telephone beneath cellar stairs in flashlight",
                 characters_present=("Maya",),
@@ -250,7 +250,7 @@ def _ep1_json() -> str:
                 narration_text=(
                     "Lifting the cold handset off the cradle, Maya heard the sixty-hertz hum "
                     "of the basement breaker box echoing live across the wet concrete walls "
-                    "as she carried the phone into the dark corner."
+                    "as she carried the phone into the dark corner near the metal shelving."
                 ),
                 visual_prompt="Maya holding black rotary handset in concrete basement corner",
                 characters_present=("Maya",),
@@ -276,7 +276,7 @@ def _ep1_json() -> str:
                 narration_text=(
                     "Aiming her flashlight past the rusted shelves, Maya saw fresh brass "
                     "filings glittering beneath the bolted iron latch while the open handset "
-                    "kept counting upward in the silent dark cellar."
+                    "kept counting upward in the silent dark cellar room beside her boots."
                 ),
                 visual_prompt="Flashlight beam across brass filings beneath bolted cellar latch",
                 characters_present=("Maya",),
@@ -307,9 +307,9 @@ def _ep2_json() -> str:
             ScriptBeat(
                 scene_index=0,
                 narration_text=(
-                    "Holding the lifted rotary telephone beside the concrete wall, Maya "
+                    "Holding the lifted rotary telephone beside the wet concrete wall, Maya "
                     "traced the spliced cord upward into a concealed metal junction box "
-                    "mounted above the rusted cellar water pipe."
+                    "mounted tightly above the rusted copper cellar water pipe in darkness."
                 ),
                 visual_prompt="Maya holding rotary handset tracing cord to cellar junction box",
                 characters_present=("Maya",),
@@ -327,7 +327,7 @@ def _ep2_json() -> str:
                 narration_text=(
                     "Spinning the brass dial once sent a muffled chime echoing through the "
                     "concrete joists directly overhead while fine plaster dust drifted down "
-                    "onto her damp charcoal raincoat in the dim beam."
+                    "onto her damp charcoal raincoat inside the narrow cold flashlight beam."
                 ),
                 visual_prompt="Close-up of Maya spinning rotary dial in dim concrete cellar",
                 characters_present=("Maya",),
@@ -352,7 +352,7 @@ def _ep2_json() -> str:
                 narration_text=(
                     "Matching the faded red cord tag from Episode 1 against the stamped brass "
                     "conduit proved the spliced line belonged to apartment three B as heavy "
-                    "footsteps paused right above the iron cellar door."
+                    "footsteps paused right above the locked iron cellar exit door."
                 ),
                 visual_prompt="Flashlight beam on faded red tag beside stamped 3B conduit",
                 characters_present=("Maya",),
