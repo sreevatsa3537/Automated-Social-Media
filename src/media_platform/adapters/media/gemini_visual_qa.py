@@ -362,8 +362,8 @@ def adjudicate_visual_qa_verdict(
         return "UNVERIFIED", ()
 
     if raw_response.overall_status == "FAIL":
-        corrections = tuple(raw_response.corrective_instructions) or (raw_response.summary,)
-        return "FAIL", corrections
+        fail_corrections = tuple(raw_response.corrective_instructions) or (raw_response.summary,)
+        return "FAIL", fail_corrections
 
     # Require positive visible evidence on required_visible_evidence when applicable.
     returned_ids = {c.check_id for c in raw_response.checks}
