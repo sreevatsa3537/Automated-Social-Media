@@ -1,9 +1,10 @@
-"""Media production ports (TTS, alignment, visuals, BGM, semantic review) & prompt compiler."""
+"""Media production ports (TTS, alignment, visuals, BGM, semantic & ShotPlan QA review)."""
 
 from __future__ import annotations
 
 import json
 import re
+import uuid
 from pathlib import Path
 from typing import Any, Literal, Protocol, runtime_checkable
 
@@ -14,6 +15,8 @@ from media_platform.contracts.production_package import (
     SceneContinuityMetadata,
     VisualContinuitySpec,
 )
+from media_platform.contracts.shot_plan import ShotPlan
+from media_platform.contracts.visual_qa import ShotVisualQAResult
 from media_platform.ports.storage import validate_sha256_hex
 
 VisualMediaType = Literal["image", "video"]
@@ -606,6 +609,24 @@ class VisualSemanticReviewerPort(Protocol):
         spec: SceneVisualPromptSpec,
     ) -> SceneSemanticAudit:
         """Evaluate actual visual content against expected scene/location/time/lighting."""
+        ...
+
+
+class ShotPlanVisualQAReviewerPort(Protocol):
+    """Inspect actual visual pixels/frames against an immutable approved ShotPlan."""
+
+    def review_shot_visual(
+        self,
+        *,
+        visual: SceneVisualResult,
+        shot_plan: ShotPlan,
+        narration_text: str,
+        workspace_id: uuid.UUID,
+        production_run_id: uuid.UUID | None,
+        continuity_summary: str = "",
+        cancellation_check: Any | None = None,
+    ) -> ShotVisualQAResult:
+        """Inspect actual raster image or extracted video frames against `shot_plan`."""
         ...
 
 

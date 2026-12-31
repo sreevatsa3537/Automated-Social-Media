@@ -55,6 +55,15 @@ from media_platform.contracts.shot_validation import (
     ShotValidationContext,
     validate_shot_plan,
 )
+from media_platform.contracts.visual_qa import (
+    BatchVisualQAReport,
+    ShotVisualQAResult,
+    VisualQACheckCategory,
+    VisualQACheckResult,
+    VisualQACheckStatus,
+    VisualQAStatus,
+    build_batch_visual_qa_report,
+)
 
 __all__ = [
     "ARTIFACT_ID_NAMESPACE",
@@ -65,6 +74,7 @@ __all__ = [
     "AssetManifestV2",
     "AudioMixDirective",
     "AudioMixProvenance",
+    "BatchVisualQAReport",
     "CameraAngle",
     "CameraComposition",
     "CameraMotion",
@@ -95,11 +105,17 @@ __all__ = [
     "ShotSize",
     "ShotValidationContext",
     "ShotVisualConstraints",
+    "ShotVisualQAResult",
     "SpatialRelationType",
     "SpatialRelationship",
     "TimeOfDay",
     "ValidationSeverity",
     "VisualContinuitySpec",
+    "VisualQACheckCategory",
+    "VisualQACheckResult",
+    "VisualQACheckStatus",
+    "VisualQAStatus",
+    "build_batch_visual_qa_report",
     "build_shot_plan_approval",
     "derive_deterministic_artifact_id",
     "parse_production_package",

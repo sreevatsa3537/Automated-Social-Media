@@ -1,4 +1,4 @@
-"""Budget-gated structured LLM generation with Pydantic v2 validation, repair loop, and dev cache."""
+"""Budget-gated structured LLM generation with multimodal inputs, repair loop, and dev cache."""
 
 from __future__ import annotations
 
@@ -6,7 +6,7 @@ import contextlib
 import json
 import re
 import uuid
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from decimal import Decimal
 
@@ -21,6 +21,7 @@ from media_platform.core.errors import (
 )
 from media_platform.ports.llm import (
     BudgetEnforcerPort,
+    LLMMediaInput,
     LLMProviderPort,
     LLMRequest,
     ModelProfile,
@@ -108,6 +109,11 @@ class StructuredLLMService:
         self._budget = budget_enforcer
         self._cache = cache
 
+    @property
+    def registry(self) -> ModelProfileRegistry:
+        """Return the immutable ModelProfileRegistry backing this service."""
+        return self._registry
+
     def _run_profile_with_repair[ModelT: BaseModel](
         self,
         *,
@@ -123,6 +129,7 @@ class StructuredLLMService:
         max_repair_attempts: int,
         temperature: float | None,
         max_output_tokens: int | None,
+        media_inputs: tuple[LLMMediaInput, ...],
         acc: _AttemptAccumulator,
     ) -> ModelT:
         current_prompt = user_prompt
@@ -134,10 +141,15 @@ class StructuredLLMService:
                 system_prompt=system_prompt,
                 user_prompt=current_prompt,
                 json_schema=schema,
+                media_inputs=media_inputs,
                 temperature=temperature,
                 max_output_tokens=max_output_tokens,
             )
-            est_in = profile.estimate_worst_case_input_tokens(system_prompt, current_prompt)
+            est_in = profile.estimate_worst_case_input_tokens(
+                system_prompt,
+                current_prompt,
+                image_count=len(media_inputs),
+            )
             reservation = self._budget.reserve(
                 workspace_id=workspace_id,
                 production_run_id=production_run_id,
@@ -220,12 +232,14 @@ class StructuredLLMService:
         use_cache: bool = True,
         temperature: float | None = None,
         max_output_tokens: int | None = None,
+        media_inputs: Sequence[LLMMediaInput] = (),
     ) -> StructuredGenerationResult[ModelT]:
         """Generate a strictly validated Pydantic object with caching, budgets, and fallbacks."""
         if max_repair_attempts < 0:
             msg = "max_repair_attempts must be >= 0."
             raise ValueError(msg)
 
+        media_tuple = tuple(media_inputs)
         chain = self._registry.resolve_chain(profile_name)
         schema = response_model.model_json_schema()
         schema_json = json.dumps(
@@ -237,6 +251,7 @@ class StructuredLLMService:
             system_prompt=system_prompt,
             user_prompt=user_prompt,
             json_schema=schema,
+            media_inputs=media_tuple,
             temperature=temperature,
             max_output_tokens=max_output_tokens,
         )
@@ -291,6 +306,7 @@ class StructuredLLMService:
                     max_repair_attempts=max_repair_attempts,
                     temperature=temperature,
                     max_output_tokens=max_output_tokens,
+                    media_inputs=media_tuple,
                     acc=acc,
                 )
             except (

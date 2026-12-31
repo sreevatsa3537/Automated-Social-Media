@@ -1,8 +1,15 @@
 """External Integration Plane Protocol interfaces (LLM, media, queue, storage)."""
 
 from media_platform.ports.llm import (
+    ALLOWED_LLM_IMAGE_MIME_TYPES,
+    ESTIMATED_TOKENS_PER_IMAGE,
+    MAX_LLM_IMAGE_BYTES,
+    MAX_LLM_IMAGES_PER_REQUEST,
+    MAX_LLM_TOTAL_IMAGE_BYTES,
     BudgetEnforcerPort,
     BudgetReservation,
+    LLMImageMimeType,
+    LLMMediaInput,
     LLMProviderPort,
     LLMRequest,
     LLMResponse,
@@ -21,6 +28,7 @@ from media_platform.ports.media import (
     SceneSemanticAudit,
     SceneVisualPromptSpec,
     SceneVisualResult,
+    ShotPlanVisualQAReviewerPort,
     SpeechSynthesisResult,
     TTSProviderPort,
     VisualGeneratorPort,
@@ -44,6 +52,11 @@ from media_platform.ports.storage import (
 )
 
 __all__ = [
+    "ALLOWED_LLM_IMAGE_MIME_TYPES",
+    "ESTIMATED_TOKENS_PER_IMAGE",
+    "MAX_LLM_IMAGES_PER_REQUEST",
+    "MAX_LLM_IMAGE_BYTES",
+    "MAX_LLM_TOTAL_IMAGE_BYTES",
     "MAX_PRESIGNED_URL_TTL_SECONDS",
     "AlignmentResult",
     "ArtifactRef",
@@ -54,6 +67,8 @@ __all__ = [
     "ConfigurableTTSProviderPort",
     "ForcedAlignmentPort",
     "HeartbeatResult",
+    "LLMImageMimeType",
+    "LLMMediaInput",
     "LLMProviderPort",
     "LLMRequest",
     "LLMResponse",
@@ -65,6 +80,7 @@ __all__ = [
     "SceneSemanticAudit",
     "SceneVisualPromptSpec",
     "SceneVisualResult",
+    "ShotPlanVisualQAReviewerPort",
     "SpeechSynthesisResult",
     "StructuredGenerationResult",
     "StructuredLLMGeneratorPort",
