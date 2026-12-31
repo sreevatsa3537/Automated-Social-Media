@@ -5,9 +5,12 @@ from __future__ import annotations
 from collections.abc import Sequence
 
 from media_platform.contracts.production_package import (
+    NarratorVoiceConfig,
     ProductionPackage,
     ProductionPackageV2,
+    SceneContinuityMetadata,
     SceneDirectiveV2,
+    VisualContinuitySpec,
 )
 from media_platform.core.constants import MAX_FILM_DURATION_SEC
 from media_platform.core.errors import ValidationGateError
@@ -167,30 +170,46 @@ class ScenePlanner:
             else:
                 trans_sec = round(min(self._default_transition_sec, scene.min_duration_sec * 0.25), 3)
 
-            is_v2_scene = isinstance(scene, SceneDirectiveV2)
+            scene_continuity: SceneContinuityMetadata | None
+            if isinstance(scene, SceneDirectiveV2):
+                scene_speaker = scene.speaker
+                scene_continuity = scene.continuity
+            else:
+                scene_speaker = "NARRATOR"
+                scene_continuity = None
+
             planned_scenes.append(
                 PlannedScene(
                     scene_index=scene.scene_index,
-                    speaker=scene.speaker if is_v2_scene else "NARRATOR",
+                    speaker=scene_speaker,
                     narration_text=scene.narration_text.strip(),
                     visual_prompt=scene.visual_prompt.strip(),
                     camera_motion=scene.camera_motion,
                     transition_in=scene.transition_in,
                     min_duration_sec=scene.min_duration_sec,
                     transition_duration_sec=trans_sec,
-                    continuity=scene.continuity if is_v2_scene else None,
+                    continuity=scene_continuity,
                 )
             )
 
-        is_v2 = isinstance(package, ProductionPackageV2)
-        voice_id = (
-            package.narrator.voice_profile_id if is_v2 else package.audio_mix.voice_id
-        )
-        max_film_dur = (
-            min(MAX_FILM_DURATION_SEC, package.max_film_duration_sec)
-            if is_v2
-            else MAX_FILM_DURATION_SEC
-        )
+        narrator: NarratorVoiceConfig | None
+        character_voices: dict[str, NarratorVoiceConfig]
+        visual_continuity: VisualContinuitySpec | None
+        target_duration_sec: int | None
+        if isinstance(package, ProductionPackageV2):
+            voice_id = package.narrator.voice_profile_id
+            narrator = package.narrator
+            character_voices = dict(package.character_voices)
+            visual_continuity = package.visual_continuity
+            target_duration_sec = package.target_duration_sec
+            max_film_dur = min(MAX_FILM_DURATION_SEC, package.max_film_duration_sec)
+        else:
+            voice_id = package.audio_mix.voice_id
+            narrator = None
+            character_voices = {}
+            visual_continuity = None
+            target_duration_sec = None
+            max_film_dur = MAX_FILM_DURATION_SEC
 
         plan = SceneBuildPlan(
             workspace_id=package.workspace_id,
@@ -202,10 +221,10 @@ class ScenePlanner:
             height=self._height,
             fps=self._fps,
             voice_id=voice_id,
-            narrator=package.narrator if is_v2 else None,
-            character_voices=dict(package.character_voices) if is_v2 else {},
-            visual_continuity=package.visual_continuity if is_v2 else None,
-            target_duration_sec=package.target_duration_sec if is_v2 else None,
+            narrator=narrator,
+            character_voices=character_voices,
+            visual_continuity=visual_continuity,
+            target_duration_sec=target_duration_sec,
             max_film_duration_sec=max_film_dur,
             bgm_mood=package.audio_mix.bgm_mood,
             target_lufs=package.audio_mix.target_lufs,
