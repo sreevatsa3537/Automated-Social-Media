@@ -558,7 +558,6 @@ def _validate_spatial_relationships(
                     )
                 )
 
-    # Verify all mandatory spatial relationships from context are represented and not contradicted
     for req in context.required_spatial_relationships:
         if not req.mandatory:
             continue
@@ -566,7 +565,6 @@ def _validate_spatial_relationships(
         req_obj = _norm(req.object_id)
         req_key = (req_subj, req.relation, req_obj, req.coordinate_frame)
 
-        # Check for conflicting placement of the same subject onto a different object/relation
         for actual in shot_plan.spatial_relationships:
             if _norm(actual.subject_id) != req_subj:
                 continue
@@ -654,64 +652,73 @@ def _validate_environment_and_continuity(
             )
         )
 
-    if baseline_loc is not None and _norm(shot_plan.continuity.location_id) != _norm(baseline_loc):
-        if not has_transition:
-            violations.append(
-                SceneContractViolation(
-                    code="UNEXPLAINED_LOCATION_CHANGE",
-                    severity="ERROR",
-                    field_path="continuity.location_id",
-                    message=(
-                        f"Shot changes location_id from '{baseline_loc}' to "
-                        f"'{shot_plan.continuity.location_id}' without transition_reason."
-                    ),
-                    evidence=f"baseline='{baseline_loc}', actual='{shot_plan.continuity.location_id}'",
-                    corrective_suggestion=(
-                        f"Keep location_id='{baseline_loc}' or provide continuity.transition_reason."
-                    ),
-                )
+    if (
+        not has_transition
+        and baseline_loc is not None
+        and _norm(shot_plan.continuity.location_id) != _norm(baseline_loc)
+    ):
+        violations.append(
+            SceneContractViolation(
+                code="UNEXPLAINED_LOCATION_CHANGE",
+                severity="ERROR",
+                field_path="continuity.location_id",
+                message=(
+                    f"Shot changes location_id from '{baseline_loc}' to "
+                    f"'{shot_plan.continuity.location_id}' without transition_reason."
+                ),
+                evidence=f"baseline='{baseline_loc}', actual='{shot_plan.continuity.location_id}'",
+                corrective_suggestion=(
+                    f"Keep location_id='{baseline_loc}' or provide continuity.transition_reason."
+                ),
             )
+        )
 
-    if baseline_env is not None and shot_plan.continuity.environment_type != baseline_env:
-        if not has_transition:
-            violations.append(
-                SceneContractViolation(
-                    code="UNEXPLAINED_ENVIRONMENT_CHANGE",
-                    severity="ERROR",
-                    field_path="continuity.environment_type",
-                    message=(
-                        f"Shot changes environment_type from '{baseline_env}' to "
-                        f"'{shot_plan.continuity.environment_type}' without transition_reason."
-                    ),
-                    evidence=(
-                        f"baseline='{baseline_env}', "
-                        f"actual='{shot_plan.continuity.environment_type}'"
-                    ),
-                    corrective_suggestion=(
-                        f"Keep environment_type='{baseline_env}' or provide transition_reason."
-                    ),
-                )
+    if (
+        not has_transition
+        and baseline_env is not None
+        and shot_plan.continuity.environment_type != baseline_env
+    ):
+        violations.append(
+            SceneContractViolation(
+                code="UNEXPLAINED_ENVIRONMENT_CHANGE",
+                severity="ERROR",
+                field_path="continuity.environment_type",
+                message=(
+                    f"Shot changes environment_type from '{baseline_env}' to "
+                    f"'{shot_plan.continuity.environment_type}' without transition_reason."
+                ),
+                evidence=(
+                    f"baseline='{baseline_env}', "
+                    f"actual='{shot_plan.continuity.environment_type}'"
+                ),
+                corrective_suggestion=(
+                    f"Keep environment_type='{baseline_env}' or provide transition_reason."
+                ),
             )
+        )
 
-    if baseline_time is not None and shot_plan.continuity.time_of_day != baseline_time:
-        if not has_transition:
-            violations.append(
-                SceneContractViolation(
-                    code="UNEXPLAINED_TIME_CHANGE",
-                    severity="ERROR",
-                    field_path="continuity.time_of_day",
-                    message=(
-                        f"Shot changes time_of_day from '{baseline_time}' to "
-                        f"'{shot_plan.continuity.time_of_day}' without transition_reason."
-                    ),
-                    evidence=(
-                        f"baseline='{baseline_time}', actual='{shot_plan.continuity.time_of_day}'"
-                    ),
-                    corrective_suggestion=(
-                        f"Keep time_of_day='{baseline_time}' or provide transition_reason."
-                    ),
-                )
+    if (
+        not has_transition
+        and baseline_time is not None
+        and shot_plan.continuity.time_of_day != baseline_time
+    ):
+        violations.append(
+            SceneContractViolation(
+                code="UNEXPLAINED_TIME_CHANGE",
+                severity="ERROR",
+                field_path="continuity.time_of_day",
+                message=(
+                    f"Shot changes time_of_day from '{baseline_time}' to "
+                    f"'{shot_plan.continuity.time_of_day}' without transition_reason."
+                ),
+                evidence=(
+                    f"baseline='{baseline_time}', actual='{shot_plan.continuity.time_of_day}'"
+                ),
+                corrective_suggestion=(
+                    f"Keep time_of_day='{baseline_time}' or provide transition_reason."
+                ),
             )
+        )
 
     lighting_text = shot_plan.constraints.lighting_requirements
     if lighting_text.strip() and not has_transition:
