@@ -34,7 +34,10 @@ from media_platform.core.config import safe_resolve_path
 from media_platform.core.constants import MAX_FILM_DURATION_FLOAT
 from media_platform.core.errors import SecurityViolationError, ValidationGateError
 from media_platform.core.logging import bind_log_context, get_logger
+from media_platform.ports.checkpoint import ProductionCheckpointPort
 from media_platform.ports.media import (
+    AlignmentResult,
+    BGMAudioResult,
     BGMProviderPort,
     ConfigurableTTSProviderPort,
     ForcedAlignmentPort,
@@ -63,6 +66,15 @@ from media_platform.production.audio import (
     split_continuous_narration_to_scenes,
 )
 from media_platform.production.cancellation import CancellationToken
+from media_platform.production.checkpoints import (
+    compute_alignment_fingerprint,
+    compute_audio_mix_fingerprint,
+    compute_bgm_fingerprint,
+    compute_final_render_fingerprint,
+    compute_tts_fingerprint,
+    compute_visual_fingerprint,
+    compute_visual_qa_fingerprint,
+)
 from media_platform.production.planner import ScenePlanner, resolve_scene_timings
 from media_platform.production.policy import DEFAULT_DURATION_POLICY, ProductionDurationPolicy
 from media_platform.production.qa import TechnicalQAGate
@@ -71,8 +83,15 @@ from media_platform.production.reference_selector import (
     build_scene_visual_provenance_metadata,
     select_compatible_visual_reference,
 )
-from media_platform.production.renderer import FFmpegRenderer
-from media_platform.production.schemas import PlannedScene, ProductionResult, SceneBuildPlan
+from media_platform.production.renderer import FFmpegRenderer, detect_ffmpeg_version
+from media_platform.production.schemas import (
+    AudioMixResult,
+    LoudnessStats,
+    PlannedScene,
+    ProductionResult,
+    RenderResult,
+    SceneBuildPlan,
+)
 from media_platform.production.subtitles import compile_ass_subtitles
 from media_platform.production.visual_validation import (
     VisualAssetValidator,
@@ -159,6 +178,16 @@ def _build_unverified_shot_qa_result(
     )
 
 
+def _artifact_ref_from_checkpoint(rec: Any, *, content_type: str) -> ArtifactRef:
+    return ArtifactRef(
+        object_key=rec.object_key,
+        storage_uri=rec.storage_uri,
+        sha256_hash=rec.sha256_hash,
+        byte_size=rec.byte_size,
+        content_type=content_type,
+    )
+
+
 class MediaProductionPipeline:
     """Deterministic Production Plane pipeline transforming ProductionPackage into verified MP4."""
 
@@ -179,6 +208,7 @@ class MediaProductionPipeline:
         semantic_reviewer: VisualSemanticReviewerPort | None = None,
         shot_plan_qa_reviewer: ShotPlanVisualQAReviewerPort | None = None,
         reference_resolver: VisualReferenceResolverPort | None = None,
+        checkpoint_store: ProductionCheckpointPort | None = None,
         max_visual_regenerations: int = MAX_VISUAL_REGENERATIONS_PER_SCENE,
         allow_placeholder_visuals: bool = False,
         require_video_visuals: bool = False,
@@ -211,6 +241,7 @@ class MediaProductionPipeline:
         self._semantic_reviewer = semantic_reviewer
         self._shot_plan_qa_reviewer = shot_plan_qa_reviewer
         self._reference_resolver = reference_resolver
+        self._checkpoint_store = checkpoint_store
         self._max_visual_regenerations = max_visual_regenerations
         self._visual_validator = visual_validator or VisualAssetValidator(
             allow_placeholder_visuals=allow_placeholder_visuals,
@@ -318,6 +349,8 @@ class MediaProductionPipeline:
         supports_ref_img: bool,
         cancellation_token: CancellationToken | None,
         reference_candidates: Sequence[VisualReferenceCandidate] = (),
+        series_slug: str = "",
+        episode_number: int | None = None,
     ) -> tuple[
         SceneVisualResult,
         SceneVisualPromptSpec,
@@ -328,7 +361,7 @@ class MediaProductionPipeline:
         int,
         Decimal,
     ]:
-        """Generate one scene visual with compatible reference selection and bounded ShotPlan QA."""
+        """Generate one scene visual with checkpoint reuse, compatible references & bounded QA."""
         _ = prior_scene_paths
         continuity_ctx = encode_scene_continuity_context(
             visual_continuity=plan.visual_continuity,
@@ -353,6 +386,9 @@ class MediaProductionPipeline:
         ref_candidate = (
             ref_decision.selected.image_path if ref_decision.selected is not None else None
         )
+        ref_shas = (
+            (ref_decision.selected.sha256_hash,) if ref_decision.selected is not None else ()
+        )
         if reference_candidates:
             logger.info(
                 "visual_reference_selection",
@@ -364,12 +400,62 @@ class MediaProductionPipeline:
                 rejected_count=len(ref_decision.rejected_candidates),
             )
 
-        # Legacy V1 / V2-without-ShotPlan path: single generation, no ShotPlan QA loop
+        shot_plan_sha = scene.shot_plan.canonical_sha256() if scene.shot_plan is not None else ""
+        vis_fp = compute_visual_fingerprint(
+            compiled_prompt=base_prompt,
+            shot_plan_sha256=shot_plan_sha,
+            reference_image_sha256s=ref_shas,
+            provider_name=type(self._visuals).__name__,
+            width=plan.width,
+            height=plan.height,
+            target_duration_sec=clip_dur,
+            camera_motion=scene.camera_motion,
+            extra_params={"series_visual_seed": base_spec.series_visual_seed},
+        )
+
+        # Legacy V1 / V2-without-ShotPlan path: checkpoint restore or single generation
         if scene.shot_plan is None:
             _check_cancel(cancellation_token, f"visual_scene_{scene.scene_index}")
             requested_out = safe_resolve_path(
                 resolved_work, f"visuals/scene_{scene.scene_index:02d}.png"
             )
+            if self._checkpoint_store is not None:
+                restored_vis = self._checkpoint_store.restore_checkpoint(
+                    workspace_id=ws_id,
+                    production_run_id=production_run_id,
+                    stage="scene_visual",
+                    step_fingerprint=vis_fp,
+                    expected_artifact_type="scene_visual",
+                    destination_path=requested_out,
+                    require_qa_verified=False,
+                )
+                if restored_vis is not None:
+                    meta = restored_vis.record.metadata
+                    vis_res = SceneVisualResult(
+                        scene_index=scene.scene_index,
+                        image_path=restored_vis.local_path,
+                        media_type=meta.get("media_type", "image"),
+                        width=int(meta.get("width", plan.width)),
+                        height=int(meta.get("height", plan.height)),
+                        duration_sec=meta.get("duration_sec"),
+                        fps=meta.get("fps"),
+                        sha256_hash=restored_vis.record.sha256_hash,
+                        source_provider=str(meta.get("source_provider", "checkpoint")),
+                        model_id=str(meta.get("model_id", "checkpoint")),
+                        model_version=str(meta.get("model_version", "1.0")),
+                        params_hash=str(meta.get("params_hash", vis_fp)),
+                        prompt_used=base_prompt,
+                        provider_asset_id=str(meta.get("provider_asset_id", "")),
+                        is_placeholder=bool(meta.get("is_placeholder", False)),
+                    )
+                    logger.info(
+                        "checkpoint_reused",
+                        stage="scene_visual",
+                        scene_index=scene.scene_index,
+                        sha256=vis_res.sha256_hash[:12],
+                    )
+                    return vis_res, base_spec, None, 0, 0, 0, 0, _ZERO_USD
+
             gen_kwargs: dict[str, Any] = {
                 "scene_index": scene.scene_index,
                 "visual_prompt": base_prompt,
@@ -385,10 +471,141 @@ class MediaProductionPipeline:
                 gen_kwargs["reference_image_path"] = ref_candidate
             vis_res = self._visuals.generate_scene_visual(**gen_kwargs)
             _check_cancel(cancellation_token, f"visual_post_scene_{scene.scene_index}")
+
+            if self._checkpoint_store is not None:
+                self._visual_validator.validate_scene_assets(
+                    visual_results=[vis_res],
+                    prompt_specs=[base_spec],
+                    cancellation_token=cancellation_token,
+                    strict=True,
+                )
+                ext = vis_res.asset_path.suffix.lstrip(".").lower() or (
+                    "mp4" if vis_res.media_type == "video" else "png"
+                )
+                ctype = "video/mp4" if vis_res.media_type == "video" else "image/png"
+                vis_ref = self._upload_content_addressed_verified(
+                    workspace_id=ws_id,
+                    local_path=vis_res.asset_path,
+                    artifact_type="scene_visual",
+                    extension=ext,
+                    content_type=ctype,
+                    expected_dto_sha256=vis_res.sha256_hash,
+                )
+                prov_meta = build_scene_visual_provenance_metadata(
+                    scene=scene,
+                    visual=vis_res,
+                    visual_continuity=plan.visual_continuity,
+                    series_slug=series_slug,
+                    episode_number=episode_number,
+                    object_key=vis_ref.object_key,
+                )
+                self._checkpoint_store.save_checkpoint(
+                    workspace_id=ws_id,
+                    production_run_id=production_run_id,
+                    stage="scene_visual",
+                    step_fingerprint=vis_fp,
+                    artifact_id=derive_deterministic_artifact_id(
+                        workspace_id=ws_id,
+                        production_run_id=production_run_id,
+                        role="scene_visual",
+                        slot=f"ckpt_{vis_fp[:16]}",
+                        sha256_hash=vis_ref.sha256_hash,
+                    ),
+                    artifact_type="scene_visual",
+                    artifact_ref=vis_ref,
+                    metadata={
+                        **prov_meta,
+                        "media_type": vis_res.media_type,
+                        "width": vis_res.width,
+                        "height": vis_res.height,
+                        "duration_sec": vis_res.duration_sec,
+                        "fps": vis_res.fps,
+                        "source_provider": vis_res.source_provider,
+                        "model_id": vis_res.model_id,
+                        "model_version": vis_res.model_version,
+                        "params_hash": vis_res.params_hash,
+                        "provider_asset_id": vis_res.provider_asset_id,
+                        "is_placeholder": vis_res.is_placeholder,
+                    },
+                    qa_verified=True,
+                )
             return vis_res, base_spec, None, 0, 0, 0, 0, _ZERO_USD
 
         shot_plan = scene.shot_plan
         expected_plan_sha = shot_plan.canonical_sha256()
+
+        # ShotPlan checkpoint reuse: ONLY reuse visual & QA checkpoints that passed QA (qa_verified=True)
+        if self._checkpoint_store is not None and self._shot_plan_qa_reviewer is not None:
+            requested_out = safe_resolve_path(
+                resolved_work, f"visuals/scene_{scene.scene_index:02d}.png"
+            )
+            restored_vis = self._checkpoint_store.restore_checkpoint(
+                workspace_id=ws_id,
+                production_run_id=production_run_id,
+                stage="scene_visual",
+                step_fingerprint=vis_fp,
+                expected_artifact_type="scene_visual",
+                destination_path=requested_out,
+                require_qa_verified=True,
+            )
+            if restored_vis is not None:
+                reviewer_prof = str(
+                    getattr(self._shot_plan_qa_reviewer, "profile_name", "default")
+                )
+                vqa_fp = compute_visual_qa_fingerprint(
+                    visual_sha256=restored_vis.record.sha256_hash,
+                    shot_plan_sha256=expected_plan_sha,
+                    narration_text=scene.narration_text,
+                    reviewer_provider=type(self._shot_plan_qa_reviewer).__name__,
+                    reviewer_profile=reviewer_prof,
+                )
+                qa_dest = safe_resolve_path(
+                    resolved_work, f"visuals/scene_{scene.scene_index:02d}_vqa.json"
+                )
+                restored_qa = self._checkpoint_store.restore_checkpoint(
+                    workspace_id=ws_id,
+                    production_run_id=production_run_id,
+                    stage="visual_qa",
+                    step_fingerprint=vqa_fp,
+                    expected_artifact_type="visual_qa_report",
+                    destination_path=qa_dest,
+                    require_qa_verified=True,
+                )
+                if restored_qa is not None:
+                    parsed_qa = ShotVisualQAResult.model_validate_json(
+                        restored_qa.local_path.read_text(encoding="utf-8")
+                    )
+                    if (
+                        parsed_qa.status == "PASS"
+                        and parsed_qa.shot_plan_sha256 == expected_plan_sha
+                        and parsed_qa.visual_sha256 == restored_vis.record.sha256_hash
+                    ):
+                        meta = restored_vis.record.metadata
+                        vis_res = SceneVisualResult(
+                            scene_index=scene.scene_index,
+                            image_path=restored_vis.local_path,
+                            media_type=meta.get("media_type", "image"),
+                            width=int(meta.get("width", plan.width)),
+                            height=int(meta.get("height", plan.height)),
+                            duration_sec=meta.get("duration_sec"),
+                            fps=meta.get("fps"),
+                            sha256_hash=restored_vis.record.sha256_hash,
+                            source_provider=str(meta.get("source_provider", "checkpoint")),
+                            model_id=str(meta.get("model_id", "checkpoint")),
+                            model_version=str(meta.get("model_version", "1.0")),
+                            params_hash=str(meta.get("params_hash", vis_fp)),
+                            prompt_used=base_prompt,
+                            provider_asset_id=str(meta.get("provider_asset_id", "")),
+                            is_placeholder=bool(meta.get("is_placeholder", False)),
+                        )
+                        logger.info(
+                            "checkpoint_reused",
+                            stage="scene_visual+visual_qa",
+                            scene_index=scene.scene_index,
+                            sha256=vis_res.sha256_hash[:12],
+                        )
+                        return vis_res, base_spec, parsed_qa, 0, 0, 0, 0, _ZERO_USD
+
         current_prompt = base_prompt
         reviewer_requests = 0
         total_in = 0
@@ -424,7 +641,6 @@ class MediaProductionPipeline:
                 cancellation_token, f"visual_post_scene_{scene.scene_index}_try_{attempt}"
             )
 
-            # Verify file exists & hash matches before submitting to multimodal reviewer
             if not vis_res.asset_path.is_file():
                 msg = f"Visual adapter did not produce file for scene {scene.scene_index}."
                 raise ValidationGateError(msg)
@@ -433,7 +649,6 @@ class MediaProductionPipeline:
                 msg = f"Visual SHA-256 mismatch for scene {scene.scene_index} before Visual QA."
                 raise SecurityViolationError(msg)
 
-            # Run per-scene technical validation before invoking multimodal reviewer
             self._visual_validator.validate_scene_assets(
                 visual_results=[vis_res],
                 prompt_specs=[base_spec],
@@ -468,7 +683,6 @@ class MediaProductionPipeline:
             total_ms += qa_res.latency_ms
             total_cost += qa_res.cost_usd
 
-            # Enforce strict hash binding between reviewed result, ShotPlan, and visual bytes
             if (
                 qa_res.shot_plan_sha256 != expected_plan_sha
                 or qa_res.visual_sha256 != actual_sha
@@ -483,6 +697,111 @@ class MediaProductionPipeline:
             last_qa = recorded_qa
 
             if recorded_qa.status in {"PASS", "NEEDS_HUMAN_REVIEW", "UNVERIFIED"}:
+                # Persist checkpoint ONLY when QA strictly PASSed (never cache UNVERIFIED as PASS)
+                if self._checkpoint_store is not None and recorded_qa.status == "PASS":
+                    ext = vis_res.asset_path.suffix.lstrip(".").lower() or (
+                        "mp4" if vis_res.media_type == "video" else "png"
+                    )
+                    ctype = "video/mp4" if vis_res.media_type == "video" else "image/png"
+                    vis_ref = self._upload_content_addressed_verified(
+                        workspace_id=ws_id,
+                        local_path=vis_res.asset_path,
+                        artifact_type="scene_visual",
+                        extension=ext,
+                        content_type=ctype,
+                        expected_dto_sha256=vis_res.sha256_hash,
+                    )
+                    prov_meta = build_scene_visual_provenance_metadata(
+                        scene=scene,
+                        visual=vis_res,
+                        visual_continuity=plan.visual_continuity,
+                        series_slug=series_slug,
+                        episode_number=episode_number,
+                        object_key=vis_ref.object_key,
+                    )
+                    self._checkpoint_store.save_checkpoint(
+                        workspace_id=ws_id,
+                        production_run_id=production_run_id,
+                        stage="scene_visual",
+                        step_fingerprint=vis_fp,
+                        artifact_id=derive_deterministic_artifact_id(
+                            workspace_id=ws_id,
+                            production_run_id=production_run_id,
+                            role="scene_visual",
+                            slot=f"ckpt_{vis_fp[:16]}",
+                            sha256_hash=vis_ref.sha256_hash,
+                        ),
+                        artifact_type="scene_visual",
+                        artifact_ref=vis_ref,
+                        metadata={
+                            **prov_meta,
+                            "media_type": vis_res.media_type,
+                            "width": vis_res.width,
+                            "height": vis_res.height,
+                            "duration_sec": vis_res.duration_sec,
+                            "fps": vis_res.fps,
+                            "source_provider": vis_res.source_provider,
+                            "model_id": vis_res.model_id,
+                            "model_version": vis_res.model_version,
+                            "params_hash": vis_res.params_hash,
+                            "provider_asset_id": vis_res.provider_asset_id,
+                            "is_placeholder": vis_res.is_placeholder,
+                        },
+                        qa_verified=True,
+                    )
+
+                    reviewer_prof = str(
+                        getattr(self._shot_plan_qa_reviewer, "profile_name", "default")
+                    )
+                    vqa_fp = compute_visual_qa_fingerprint(
+                        visual_sha256=vis_ref.sha256_hash,
+                        shot_plan_sha256=expected_plan_sha,
+                        narration_text=scene.narration_text,
+                        reviewer_provider=type(self._shot_plan_qa_reviewer).__name__,
+                        reviewer_profile=reviewer_prof,
+                    )
+                    qa_path = safe_resolve_path(
+                        resolved_work, f"visuals/scene_{scene.scene_index:02d}_vqa.json"
+                    )
+                    qa_path.parent.mkdir(parents=True, exist_ok=True)
+                    qa_path.write_text(
+                        json.dumps(
+                            recorded_qa.model_dump(mode="json"),
+                            sort_keys=True,
+                            indent=2,
+                            ensure_ascii=True,
+                        ),
+                        encoding="utf-8",
+                    )
+                    qa_ref = self._upload_content_addressed_verified(
+                        workspace_id=ws_id,
+                        local_path=qa_path,
+                        artifact_type="visual_qa_report",
+                        extension="json",
+                        content_type="application/json",
+                    )
+                    self._checkpoint_store.save_checkpoint(
+                        workspace_id=ws_id,
+                        production_run_id=production_run_id,
+                        stage="visual_qa",
+                        step_fingerprint=vqa_fp,
+                        artifact_id=derive_deterministic_artifact_id(
+                            workspace_id=ws_id,
+                            production_run_id=production_run_id,
+                            role="visual_qa_report",
+                            slot=f"ckpt_{vqa_fp[:16]}",
+                            sha256_hash=qa_ref.sha256_hash,
+                        ),
+                        artifact_type="visual_qa_report",
+                        artifact_ref=qa_ref,
+                        metadata={
+                            "scene_index": scene.scene_index,
+                            "shot_id": shot_plan.shot_id,
+                            "status": recorded_qa.status,
+                        },
+                        qa_verified=True,
+                    )
+
                 return (
                     vis_res,
                     base_spec,
@@ -494,7 +813,6 @@ class MediaProductionPipeline:
                     total_cost,
                 )
 
-            # Status == FAIL: bounded per-scene corrective regeneration
             if attempt < self._max_visual_regenerations:
                 logger.warning(
                     "visual_qa_scene_failed_regenerating",
@@ -510,7 +828,6 @@ class MediaProductionPipeline:
                 )
                 continue
 
-        # All attempts exhausted with FAIL -> block production completion
         summary_msg = last_qa.summary if last_qa is not None else "Visual QA failed."
         msg = (
             f"Scene {scene.scene_index} ({shot_plan.shot_id}) failed multimodal Visual QA "
@@ -541,7 +858,7 @@ class MediaProductionPipeline:
         destination: str | None = None,
         cancellation_token: CancellationToken | None = None,
     ) -> ProductionResult:
-        """Execute all deterministic stages with continuity locks, QA, and AssetManifestV2."""
+        """Execute all deterministic stages with continuity locks, checkpoints, QA & manifest."""
         work_dir.mkdir(parents=True, exist_ok=True)
         resolved_work = work_dir.resolve()
         ws_id = package.workspace_id
@@ -555,14 +872,13 @@ class MediaProductionPipeline:
                 scene_count=len(package.scenes),
             )
 
-            # 1. Plan scenes deterministically & run estimated-duration preflight before TTS
             plan = self._planner.plan(package, destination=destination)
             self._duration_policy.validate_preflight(plan, destination=destination)
 
             manifest_inputs: list[AssetInputRecord] = []
             uploaded_refs: list[ArtifactRef] = []
 
-            # 2. Synthesize narration (per-scene with locked voice config, or single-pass fallback)
+            # 2. Synthesize narration (per-scene with checkpoints, or single-pass fallback)
             scene_wav_paths: list[Path] = []
             voice_durations: list[float] = []
             scene_word_timings: list[tuple[WordTiming, ...]] = []
@@ -688,29 +1004,101 @@ class MediaProductionPipeline:
                         )
                     )
             else:
+                tts_provider_name = type(self._tts).__name__
+                aligner_name = type(self._aligner).__name__
                 for scene, voice_cfg in zip(plan.scenes, scene_voice_configs, strict=True):
                     _check_cancel(cancellation_token, f"tts_scene_{scene.scene_index}")
                     wav_path = safe_resolve_path(
                         resolved_work, f"tts/scene_{scene.scene_index:02d}.wav"
                     )
-                    tts_res = self._synthesize_with_resolved_voice(
-                        text=scene.narration_text,
-                        fallback_voice_id=plan.voice_id,
-                        voice_config=voice_cfg,
-                        output_path=wav_path,
+                    eff_vid = (
+                        voice_cfg.voice_profile_id if voice_cfg is not None else plan.voice_id
                     )
-                    _check_cancel(cancellation_token, f"tts_post_scene_{scene.scene_index}")
+                    tts_fp = compute_tts_fingerprint(
+                        narration_text=scene.narration_text,
+                        voice_id=eff_vid,
+                        voice_config=voice_cfg,
+                        provider_name=tts_provider_name,
+                    )
+                    restored_tts = (
+                        self._checkpoint_store.restore_checkpoint(
+                            workspace_id=ws_id,
+                            production_run_id=production_run_id,
+                            stage="tts",
+                            step_fingerprint=tts_fp,
+                            expected_artifact_type="voice_tts",
+                            destination_path=wav_path,
+                        )
+                        if self._checkpoint_store is not None
+                        else None
+                    )
+                    if restored_tts is not None:
+                        tmeta = restored_tts.record.metadata
+                        tts_res = SpeechSynthesisResult(
+                            audio_path=restored_tts.local_path,
+                            duration_sec=float(tmeta["duration_sec"]),
+                            sample_rate_hz=int(tmeta.get("sample_rate_hz", 48_000)),
+                            sha256_hash=restored_tts.record.sha256_hash,
+                            source_provider=str(tmeta.get("source_provider", tts_provider_name)),
+                            model_id=str(tmeta.get("model_id", "checkpoint")),
+                            model_version=str(tmeta.get("model_version", "1.0")),
+                            params_hash=str(tmeta.get("params_hash", tts_fp)),
+                            voice_profile_id=tmeta.get("voice_profile_id"),
+                        )
+                        tts_ref = _artifact_ref_from_checkpoint(
+                            restored_tts.record, content_type="audio/wav"
+                        )
+                        logger.info(
+                            "checkpoint_reused",
+                            stage="tts",
+                            scene_index=scene.scene_index,
+                            sha256=tts_res.sha256_hash[:12],
+                        )
+                    else:
+                        tts_res = self._synthesize_with_resolved_voice(
+                            text=scene.narration_text,
+                            fallback_voice_id=plan.voice_id,
+                            voice_config=voice_cfg,
+                            output_path=wav_path,
+                        )
+                        _check_cancel(cancellation_token, f"tts_post_scene_{scene.scene_index}")
+                        tts_ref = self._upload_content_addressed_verified(
+                            workspace_id=ws_id,
+                            local_path=tts_res.audio_path,
+                            artifact_type="voice_tts",
+                            extension="wav",
+                            content_type="audio/wav",
+                            expected_dto_sha256=tts_res.sha256_hash,
+                        )
+                        if self._checkpoint_store is not None:
+                            self._checkpoint_store.save_checkpoint(
+                                workspace_id=ws_id,
+                                production_run_id=production_run_id,
+                                stage="tts",
+                                step_fingerprint=tts_fp,
+                                artifact_id=derive_deterministic_artifact_id(
+                                    workspace_id=ws_id,
+                                    production_run_id=production_run_id,
+                                    role="voice_tts",
+                                    slot=f"ckpt_{tts_fp[:16]}",
+                                    sha256_hash=tts_ref.sha256_hash,
+                                ),
+                                artifact_type="voice_tts",
+                                artifact_ref=tts_ref,
+                                metadata={
+                                    "duration_sec": tts_res.duration_sec,
+                                    "sample_rate_hz": tts_res.sample_rate_hz,
+                                    "source_provider": tts_res.source_provider,
+                                    "model_id": tts_res.model_id,
+                                    "model_version": tts_res.model_version,
+                                    "params_hash": tts_res.params_hash,
+                                    "voice_profile_id": tts_res.voice_profile_id,
+                                },
+                                qa_verified=True,
+                            )
+
                     scene_wav_paths.append(tts_res.audio_path)
                     voice_durations.append(tts_res.duration_sec)
-
-                    tts_ref = self._upload_content_addressed_verified(
-                        workspace_id=ws_id,
-                        local_path=tts_res.audio_path,
-                        artifact_type="voice_tts",
-                        extension="wav",
-                        content_type="audio/wav",
-                        expected_dto_sha256=tts_res.sha256_hash,
-                    )
                     uploaded_refs.append(tts_ref)
                     manifest_inputs.append(
                         AssetInputRecord(
@@ -735,22 +1123,86 @@ class MediaProductionPipeline:
                     align_path = safe_resolve_path(
                         resolved_work, f"align/scene_{scene.scene_index:02d}.json"
                     )
-                    align_res = self._aligner.align(
-                        audio_path=tts_res.audio_path,
+                    align_fp = compute_alignment_fingerprint(
+                        audio_sha256=tts_res.sha256_hash,
                         transcript_text=scene.narration_text,
-                        output_json_path=align_path,
+                        aligner_name=aligner_name,
                     )
-                    _check_cancel(cancellation_token, f"align_post_scene_{scene.scene_index}")
-                    scene_word_timings.append(align_res.words)
+                    restored_align = (
+                        self._checkpoint_store.restore_checkpoint(
+                            workspace_id=ws_id,
+                            production_run_id=production_run_id,
+                            stage="alignment",
+                            step_fingerprint=align_fp,
+                            expected_artifact_type="word_alignment",
+                            destination_path=align_path,
+                        )
+                        if self._checkpoint_store is not None
+                        else None
+                    )
+                    if restored_align is not None:
+                        ameta = restored_align.record.metadata
+                        raw_json = json.loads(restored_align.local_path.read_text(encoding="utf-8"))
+                        raw_words = raw_json.get("words", []) if isinstance(raw_json, dict) else []
+                        words_tuple = tuple(WordTiming.model_validate(w) for w in raw_words)
+                        align_res = AlignmentResult(
+                            words=words_tuple,
+                            transcript_path=restored_align.local_path,
+                            sha256_hash=restored_align.record.sha256_hash,
+                            source_provider=str(ameta.get("source_provider", aligner_name)),
+                            model_id=str(ameta.get("model_id", "checkpoint")),
+                            model_version=str(ameta.get("model_version", "1.0")),
+                            params_hash=str(ameta.get("params_hash", align_fp)),
+                        )
+                        align_ref = _artifact_ref_from_checkpoint(
+                            restored_align.record, content_type="application/json"
+                        )
+                        logger.info(
+                            "checkpoint_reused",
+                            stage="alignment",
+                            scene_index=scene.scene_index,
+                            sha256=align_res.sha256_hash[:12],
+                        )
+                    else:
+                        align_res = self._aligner.align(
+                            audio_path=tts_res.audio_path,
+                            transcript_text=scene.narration_text,
+                            output_json_path=align_path,
+                        )
+                        _check_cancel(cancellation_token, f"align_post_scene_{scene.scene_index}")
+                        align_ref = self._upload_content_addressed_verified(
+                            workspace_id=ws_id,
+                            local_path=align_res.transcript_path,
+                            artifact_type="word_alignment",
+                            extension="json",
+                            content_type="application/json",
+                            expected_dto_sha256=align_res.sha256_hash,
+                        )
+                        if self._checkpoint_store is not None:
+                            self._checkpoint_store.save_checkpoint(
+                                workspace_id=ws_id,
+                                production_run_id=production_run_id,
+                                stage="alignment",
+                                step_fingerprint=align_fp,
+                                artifact_id=derive_deterministic_artifact_id(
+                                    workspace_id=ws_id,
+                                    production_run_id=production_run_id,
+                                    role="word_alignment",
+                                    slot=f"ckpt_{align_fp[:16]}",
+                                    sha256_hash=align_ref.sha256_hash,
+                                ),
+                                artifact_type="word_alignment",
+                                artifact_ref=align_ref,
+                                metadata={
+                                    "source_provider": align_res.source_provider,
+                                    "model_id": align_res.model_id,
+                                    "model_version": align_res.model_version,
+                                    "params_hash": align_res.params_hash,
+                                },
+                                qa_verified=True,
+                            )
 
-                    align_ref = self._upload_content_addressed_verified(
-                        workspace_id=ws_id,
-                        local_path=align_res.transcript_path,
-                        artifact_type="word_alignment",
-                        extension="json",
-                        content_type="application/json",
-                        expected_dto_sha256=align_res.sha256_hash,
-                    )
+                    scene_word_timings.append(align_res.words)
                     uploaded_refs.append(align_ref)
                     manifest_inputs.append(
                         AssetInputRecord(
@@ -932,6 +1384,8 @@ class MediaProductionPipeline:
                     supports_ref_img=supports_ref_img,
                     cancellation_token=cancellation_token,
                     reference_candidates=combined_candidates,
+                    series_slug=series_slug,
+                    episode_number=episode_number,
                 )
                 prompt_specs.append(spec)
                 scene_visual_results.append(vis_res)
@@ -1064,22 +1518,84 @@ class MediaProductionPipeline:
                     )
                 )
 
-            # 5. Generate BGM & execute two-pass -14 LUFS sidechain audio mix
+            # 5. Generate BGM & execute two-pass -14 LUFS sidechain audio mix (checkpointed)
             _check_cancel(cancellation_token, "bgm")
             bgm_path = safe_resolve_path(resolved_work, "audio/bgm_raw.wav")
-            bgm_res = self._bgm.generate_bgm(
+            bgm_dur_req = total_audio_dur + 1.0
+            bgm_provider_name = type(self._bgm).__name__
+            bgm_fp = compute_bgm_fingerprint(
                 mood=plan.bgm_mood,
-                duration_sec=total_audio_dur + 1.0,
-                output_path=bgm_path,
+                duration_sec=bgm_dur_req,
+                provider_name=bgm_provider_name,
             )
-            bgm_ref = self._upload_content_addressed_verified(
-                workspace_id=ws_id,
-                local_path=bgm_res.audio_path,
-                artifact_type="bgm",
-                extension="wav",
-                content_type="audio/wav",
-                expected_dto_sha256=bgm_res.sha256_hash,
+            restored_bgm = (
+                self._checkpoint_store.restore_checkpoint(
+                    workspace_id=ws_id,
+                    production_run_id=production_run_id,
+                    stage="bgm",
+                    step_fingerprint=bgm_fp,
+                    expected_artifact_type="bgm",
+                    destination_path=bgm_path,
+                )
+                if self._checkpoint_store is not None
+                else None
             )
+            if restored_bgm is not None:
+                bmeta = restored_bgm.record.metadata
+                bgm_res = BGMAudioResult(
+                    audio_path=restored_bgm.local_path,
+                    duration_sec=float(bmeta.get("duration_sec", bgm_dur_req)),
+                    sample_rate_hz=int(bmeta.get("sample_rate_hz", 48_000)),
+                    sha256_hash=restored_bgm.record.sha256_hash,
+                    source_provider=str(bmeta.get("source_provider", bgm_provider_name)),
+                    model_id=str(bmeta.get("model_id", "checkpoint")),
+                    model_version=str(bmeta.get("model_version", "1.0")),
+                    params_hash=str(bmeta.get("params_hash", bgm_fp)),
+                )
+                bgm_ref = _artifact_ref_from_checkpoint(
+                    restored_bgm.record, content_type="audio/wav"
+                )
+                logger.info("checkpoint_reused", stage="bgm", sha256=bgm_res.sha256_hash[:12])
+            else:
+                bgm_res = self._bgm.generate_bgm(
+                    mood=plan.bgm_mood,
+                    duration_sec=bgm_dur_req,
+                    output_path=bgm_path,
+                )
+                bgm_ref = self._upload_content_addressed_verified(
+                    workspace_id=ws_id,
+                    local_path=bgm_res.audio_path,
+                    artifact_type="bgm",
+                    extension="wav",
+                    content_type="audio/wav",
+                    expected_dto_sha256=bgm_res.sha256_hash,
+                )
+                if self._checkpoint_store is not None:
+                    self._checkpoint_store.save_checkpoint(
+                        workspace_id=ws_id,
+                        production_run_id=production_run_id,
+                        stage="bgm",
+                        step_fingerprint=bgm_fp,
+                        artifact_id=derive_deterministic_artifact_id(
+                            workspace_id=ws_id,
+                            production_run_id=production_run_id,
+                            role="bgm",
+                            slot=f"ckpt_{bgm_fp[:16]}",
+                            sha256_hash=bgm_ref.sha256_hash,
+                        ),
+                        artifact_type="bgm",
+                        artifact_ref=bgm_ref,
+                        metadata={
+                            "duration_sec": bgm_res.duration_sec,
+                            "sample_rate_hz": bgm_res.sample_rate_hz,
+                            "source_provider": bgm_res.source_provider,
+                            "model_id": bgm_res.model_id,
+                            "model_version": bgm_res.model_version,
+                            "params_hash": bgm_res.params_hash,
+                        },
+                        qa_verified=True,
+                    )
+
             uploaded_refs.append(bgm_ref)
             manifest_inputs.append(
                 AssetInputRecord(
@@ -1102,22 +1618,89 @@ class MediaProductionPipeline:
 
             _check_cancel(cancellation_token, "audio_mix")
             mixed_audio_path = safe_resolve_path(resolved_work, "audio/mixed_master.wav")
-            audio_mix_res = self._audio_mixer.mix_two_pass_lufs(
-                voice_wav=voice_master_path,
-                bgm_wav=bgm_res.audio_path,
+            bgm_vol = float(getattr(self._audio_mixer, "_bgm_volume", 0.10))
+            mix_fp = compute_audio_mix_fingerprint(
+                voice_master_sha256=voice_master_ref.sha256_hash,
+                bgm_sha256=bgm_ref.sha256_hash,
                 duration_sec=total_audio_dur,
                 target_lufs=plan.target_lufs,
-                output_wav=mixed_audio_path,
-                cancellation_token=cancellation_token,
+                bgm_volume=bgm_vol,
             )
-            mixed_audio_ref = self._upload_content_addressed_verified(
-                workspace_id=ws_id,
-                local_path=audio_mix_res.mixed_audio_path,
-                artifact_type="mixed_audio",
-                extension="wav",
-                content_type="audio/wav",
-                expected_dto_sha256=audio_mix_res.sha256_hash,
+            restored_mix = (
+                self._checkpoint_store.restore_checkpoint(
+                    workspace_id=ws_id,
+                    production_run_id=production_run_id,
+                    stage="audio_mix",
+                    step_fingerprint=mix_fp,
+                    expected_artifact_type="mixed_audio",
+                    destination_path=mixed_audio_path,
+                )
+                if self._checkpoint_store is not None
+                else None
             )
+            if restored_mix is not None:
+                mmeta = restored_mix.record.metadata
+                audio_mix_res = AudioMixResult(
+                    mixed_audio_path=restored_mix.local_path,
+                    duration_sec=float(mmeta.get("duration_sec", total_audio_dur)),
+                    sha256_hash=restored_mix.record.sha256_hash,
+                    target_lufs=float(mmeta.get("target_lufs", plan.target_lufs)),
+                    bgm_volume=float(mmeta.get("bgm_volume", bgm_vol)),
+                    sample_rate_hz=int(mmeta.get("sample_rate_hz", 48_000)),
+                    pass1_stats=LoudnessStats.model_validate(mmeta["pass1_stats"]),
+                    filtergraph_sha256=str(mmeta["filtergraph_sha256"]),
+                )
+                mixed_audio_ref = _artifact_ref_from_checkpoint(
+                    restored_mix.record, content_type="audio/wav"
+                )
+                logger.info(
+                    "checkpoint_reused",
+                    stage="audio_mix",
+                    sha256=audio_mix_res.sha256_hash[:12],
+                )
+            else:
+                audio_mix_res = self._audio_mixer.mix_two_pass_lufs(
+                    voice_wav=voice_master_path,
+                    bgm_wav=bgm_res.audio_path,
+                    duration_sec=total_audio_dur,
+                    target_lufs=plan.target_lufs,
+                    output_wav=mixed_audio_path,
+                    cancellation_token=cancellation_token,
+                )
+                mixed_audio_ref = self._upload_content_addressed_verified(
+                    workspace_id=ws_id,
+                    local_path=audio_mix_res.mixed_audio_path,
+                    artifact_type="mixed_audio",
+                    extension="wav",
+                    content_type="audio/wav",
+                    expected_dto_sha256=audio_mix_res.sha256_hash,
+                )
+                if self._checkpoint_store is not None:
+                    self._checkpoint_store.save_checkpoint(
+                        workspace_id=ws_id,
+                        production_run_id=production_run_id,
+                        stage="audio_mix",
+                        step_fingerprint=mix_fp,
+                        artifact_id=derive_deterministic_artifact_id(
+                            workspace_id=ws_id,
+                            production_run_id=production_run_id,
+                            role="mixed_audio",
+                            slot=f"ckpt_{mix_fp[:16]}",
+                            sha256_hash=mixed_audio_ref.sha256_hash,
+                        ),
+                        artifact_type="mixed_audio",
+                        artifact_ref=mixed_audio_ref,
+                        metadata={
+                            "duration_sec": audio_mix_res.duration_sec,
+                            "target_lufs": audio_mix_res.target_lufs,
+                            "bgm_volume": audio_mix_res.bgm_volume,
+                            "sample_rate_hz": audio_mix_res.sample_rate_hz,
+                            "pass1_stats": audio_mix_res.pass1_stats.model_dump(mode="json"),
+                            "filtergraph_sha256": audio_mix_res.filtergraph_sha256,
+                        },
+                        qa_verified=True,
+                    )
+
             uploaded_refs.append(mixed_audio_ref)
             mixed_audio_provenance_sha = hashlib.sha256(
                 (
@@ -1145,23 +1728,75 @@ class MediaProductionPipeline:
                 )
             )
 
-            # 6. Render final 9:16 MP4 (h264_qsv primary -> libx264 fallback)
+            # 6. Render final 9:16 MP4 (checkpointed ONLY after TechnicalQAGate passes)
             _check_cancel(cancellation_token, "render")
             final_mp4_path = safe_resolve_path(resolved_work, "output/final_short.mp4")
-            render_res = self._renderer.render(
-                plan=plan,
-                scene_image_paths=scene_asset_paths,
+            ffmpeg_ver_for_fp = (
+                detect_ffmpeg_version(getattr(self._renderer, "_ffmpeg_bin", "ffmpeg"))
+                if self._checkpoint_store is not None
+                else "uncached"
+            )
+            render_fp = compute_final_render_fingerprint(
+                scene_asset_sha256s=visual_shas,
                 scene_media_types=scene_media_types,
                 clip_durations=clip_durations,
                 transition_durations=eff_transitions,
                 xfade_offsets=xfade_offsets,
-                mixed_audio_path=audio_mix_res.mixed_audio_path,
-                ass_subtitle_path=ass_path,
-                work_dir=resolved_work,
-                output_mp4_path=final_mp4_path,
+                mixed_audio_sha256=mixed_audio_ref.sha256_hash,
+                subtitles_ass_sha256=ass_ref.sha256_hash,
+                width=plan.width,
+                height=plan.height,
+                fps=plan.fps,
                 prefer_qsv=prefer_qsv,
-                cancellation_token=cancellation_token,
+                ffmpeg_version=ffmpeg_ver_for_fp,
             )
+            restored_render = (
+                self._checkpoint_store.restore_checkpoint(
+                    workspace_id=ws_id,
+                    production_run_id=production_run_id,
+                    stage="final_render",
+                    step_fingerprint=render_fp,
+                    expected_artifact_type="final_video",
+                    destination_path=final_mp4_path,
+                    require_qa_verified=True,
+                )
+                if self._checkpoint_store is not None
+                else None
+            )
+            if restored_render is not None:
+                rmeta = restored_render.record.metadata
+                render_res = RenderResult(
+                    video_path=restored_render.local_path,
+                    sha256_hash=restored_render.record.sha256_hash,
+                    byte_size=restored_render.record.byte_size,
+                    ffmpeg_version=str(rmeta.get("ffmpeg_version", ffmpeg_ver_for_fp)),
+                    video_encoder=rmeta["video_encoder"],
+                    width=int(rmeta.get("width", plan.width)),
+                    height=int(rmeta.get("height", plan.height)),
+                    fps=int(rmeta.get("fps", plan.fps)),
+                    duration_sec=float(rmeta["duration_sec"]),
+                    filtergraph_sha256=str(rmeta["filtergraph_sha256"]),
+                )
+                logger.info(
+                    "checkpoint_reused",
+                    stage="final_render",
+                    sha256=render_res.sha256_hash[:12],
+                )
+            else:
+                render_res = self._renderer.render(
+                    plan=plan,
+                    scene_image_paths=scene_asset_paths,
+                    scene_media_types=scene_media_types,
+                    clip_durations=clip_durations,
+                    transition_durations=eff_transitions,
+                    xfade_offsets=xfade_offsets,
+                    mixed_audio_path=audio_mix_res.mixed_audio_path,
+                    ass_subtitle_path=ass_path,
+                    work_dir=resolved_work,
+                    output_mp4_path=final_mp4_path,
+                    prefer_qsv=prefer_qsv,
+                    cancellation_token=cancellation_token,
+                )
 
             # 7. Run automated Technical QA Gate including independent <=300s duration check
             _check_cancel(cancellation_token, "qa_gate")
@@ -1204,7 +1839,7 @@ class MediaProductionPipeline:
                 content_type="application/json",
             )
 
-            # 8. Upload final MP4 and emit deterministic AssetManifestV2
+            # 8. Upload final MP4, save verified final_render checkpoint, and emit AssetManifestV2
             _check_cancel(cancellation_token, "upload_final_video")
             final_video_ref = self._upload_content_addressed_verified(
                 workspace_id=ws_id,
@@ -1214,6 +1849,33 @@ class MediaProductionPipeline:
                 content_type="video/mp4",
                 expected_dto_sha256=render_res.sha256_hash,
             )
+            if self._checkpoint_store is not None and restored_render is None and qa_report.passed:
+                self._checkpoint_store.save_checkpoint(
+                    workspace_id=ws_id,
+                    production_run_id=production_run_id,
+                    stage="final_render",
+                    step_fingerprint=render_fp,
+                    artifact_id=derive_deterministic_artifact_id(
+                        workspace_id=ws_id,
+                        production_run_id=production_run_id,
+                        role="final_video",
+                        slot=f"ckpt_{render_fp[:16]}",
+                        sha256_hash=final_video_ref.sha256_hash,
+                    ),
+                    artifact_type="final_video",
+                    artifact_ref=final_video_ref,
+                    metadata={
+                        "ffmpeg_version": render_res.ffmpeg_version,
+                        "video_encoder": render_res.video_encoder,
+                        "width": render_res.width,
+                        "height": render_res.height,
+                        "fps": render_res.fps,
+                        "duration_sec": render_res.duration_sec,
+                        "filtergraph_sha256": render_res.filtergraph_sha256,
+                    },
+                    qa_verified=True,
+                )
+
             render_provenance_sha = hashlib.sha256(
                 (
                     f"{plan.production_package_sha256}:{voice_master_ref.sha256_hash}:"

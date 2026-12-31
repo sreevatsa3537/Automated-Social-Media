@@ -1,4 +1,4 @@
-"""Phase 4 Production Plane: deterministic planning, validation, mixing, render, and QA."""
+"""Phase 4 Production Plane: deterministic planning, validation, checkpoints, render, and QA."""
 
 from media_platform.production.audio import (
     FFmpegAudioMixer,
@@ -10,6 +10,16 @@ from media_platform.production.cancellation import (
     CancellationToken,
     ProductionCancelledError,
     run_cancellable_subprocess,
+)
+from media_platform.production.checkpoints import (
+    CHECKPOINT_FINGERPRINT_VERSION,
+    compute_alignment_fingerprint,
+    compute_audio_mix_fingerprint,
+    compute_bgm_fingerprint,
+    compute_final_render_fingerprint,
+    compute_tts_fingerprint,
+    compute_visual_fingerprint,
+    compute_visual_qa_fingerprint,
 )
 from media_platform.production.pipeline import MediaProductionPipeline
 from media_platform.production.planner import (
@@ -73,6 +83,7 @@ from media_platform.production.visual_validation import (
 )
 
 __all__ = [
+    "CHECKPOINT_FINGERPRINT_VERSION",
     "DEFAULT_DURATION_POLICY",
     "DEFAULT_FPS",
     "DEFAULT_HEIGHT",
@@ -106,6 +117,13 @@ __all__ = [
     "build_scene_visual_provenance_metadata",
     "compile_ass_subtitles",
     "compile_shot_plan_visual_prompt",
+    "compute_alignment_fingerprint",
+    "compute_audio_mix_fingerprint",
+    "compute_bgm_fingerprint",
+    "compute_final_render_fingerprint",
+    "compute_tts_fingerprint",
+    "compute_visual_fingerprint",
+    "compute_visual_qa_fingerprint",
     "compute_xfade_offsets",
     "detect_ffmpeg_version",
     "evaluate_metadata_relevance",

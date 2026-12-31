@@ -31,6 +31,7 @@ from media_platform.adapters.storage import (
 )
 from media_platform.control.approvals import ApprovalService
 from media_platform.control.budget import BudgetPolicyEnforcer
+from media_platform.control.checkpoints import PostgresProductionCheckpointStore
 from media_platform.control.job_queue import PostgresJobQueue
 from media_platform.control.runs import ProductionRunLifecycleService
 from media_platform.control.visual_references import PostgresVisualReferenceResolver
@@ -183,6 +184,7 @@ class PlatformContainer:
     visual_director: VisualDirector | None = None
     visual_qa_reviewer: GeminiShotPlanVisualQAReviewer | None = None
     visual_reference_resolver: PostgresVisualReferenceResolver | None = None
+    checkpoint_store: PostgresProductionCheckpointStore | None = None
 
     @classmethod
     def from_settings(
@@ -274,6 +276,10 @@ class PlatformContainer:
             session_factory=sf,
             storage=obj_storage,
         )
+        checkpoint_store = PostgresProductionCheckpointStore(
+            session_factory=sf,
+            storage=obj_storage,
+        )
         fiction_engine = FictionEngine(
             llm=llm_service,
             repository=story_bible_repo,
@@ -309,6 +315,7 @@ class PlatformContainer:
             visual_director=visual_director,
             visual_qa_reviewer=visual_qa_reviewer,
             visual_reference_resolver=visual_reference_resolver,
+            checkpoint_store=checkpoint_store,
         )
 
     def require_approval_service(self) -> ApprovalService:

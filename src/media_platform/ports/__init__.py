@@ -1,5 +1,11 @@
-"""External Integration Plane Protocol interfaces (LLM, media, queue, storage)."""
+"""External Integration Plane Protocol interfaces (LLM, media, checkpoint, queue, storage)."""
 
+from media_platform.ports.checkpoint import (
+    CheckpointStage,
+    ProductionCheckpointPort,
+    ProductionCheckpointRecord,
+    RestoredCheckpoint,
+)
 from media_platform.ports.llm import (
     ALLOWED_LLM_IMAGE_MIME_TYPES,
     ESTIMATED_TOKENS_PER_IMAGE,
@@ -67,6 +73,7 @@ __all__ = [
     "BGMProviderPort",
     "BudgetEnforcerPort",
     "BudgetReservation",
+    "CheckpointStage",
     "ConfigurableTTSProviderPort",
     "ForcedAlignmentPort",
     "HeartbeatResult",
@@ -80,6 +87,9 @@ __all__ = [
     "ModelProfile",
     "ModelProfileRegistry",
     "ObjectStoragePort",
+    "ProductionCheckpointPort",
+    "ProductionCheckpointRecord",
+    "RestoredCheckpoint",
     "SceneSemanticAudit",
     "SceneVisualPromptSpec",
     "SceneVisualResult",
