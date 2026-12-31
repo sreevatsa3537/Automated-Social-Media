@@ -324,8 +324,9 @@ def test_checkpoint_store_workspace_isolation_corruption_and_qa_verified_guard(
     assert restored.local_path.read_bytes() == data
 
     # Corrupt underlying object in storage -> restore rejects & returns None
-    corrupt_path = tmp_path / "store" / store._bucket / key
-    corrupt_path.write_bytes(b"TAMPERED_BYTES")
+    stored_pngs = list((tmp_path / "store").rglob(f"*{sha}.png"))
+    assert len(stored_pngs) == 1
+    stored_pngs[0].write_bytes(b"TAMPERED_BYTES")
     assert (
         ckpt.restore_checkpoint(
             workspace_id=ws1,
