@@ -1,6 +1,6 @@
 """Persistent narrator identity, visual continuity bible, and <=300s film duration bounds.
 
-Revision ID: 004_continuity_voice_and_film_bounds
+Revision ID: 004_continuity_voice_film_cap
 Revises: 003_audit_hardening
 Create Date: 2026-12-31
 """
@@ -13,7 +13,7 @@ import sqlalchemy as sa
 from alembic import op
 from sqlalchemy.dialects import postgresql
 
-revision: str = "004_continuity_voice_and_film_bounds"
+revision: str = "004_continuity_voice_film_cap"
 down_revision: str | Sequence[str] | None = "003_audit_hardening"
 branch_labels: str | Sequence[str] | None = None
 depends_on: str | Sequence[str] | None = None

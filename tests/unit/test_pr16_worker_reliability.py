@@ -344,7 +344,7 @@ def test_worker_cli_policy_probing_and_provider_consistency_guards(
     assert default_pol.destination_max_durations_sec["youtube_shorts"] == 60.0
     assert default_pol.destination_max_durations_sec["film"] == 300.0
 
-    with pytest.raises(ValidationGateError, match="300.0"):
+    with pytest.raises(ValidationGateError, match=r"300\.0"):
         mod.build_worker_duration_policy(301.0)
 
     # 2. Worker VoiceStudio preflight activates single-pass fallback when /profiles unsupported

@@ -9,7 +9,7 @@ from pathlib import Path
 
 import pytest
 from pydantic import SecretStr
-from sqlalchemy import text
+from sqlalchemy import Engine, text
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session, sessionmaker
 
@@ -49,7 +49,6 @@ from media_platform.engines.fiction import (
 from media_platform.ports.queue import LeasedJob
 from media_platform.production import FILM_DURATION_POLICY, MediaProductionPipeline
 from media_platform.worker import RENDER_SHORT_JOB_TYPE, MediaRenderWorker
-from tests.integration.conftest import get_test_database_url
 
 pytestmark = [
     pytest.mark.integration,
@@ -75,9 +74,11 @@ def _sample_bible(*, location: str = "cellar_storage_room") -> VisualContinuityS
 
 
 def test_migration_004_persistence_reconnect_hydration_constraints_and_immutable_run_snapshot(
+    pg_engine: Engine,
     pg_session_factory: sessionmaker[Session],
     tmp_path: Path,
 ) -> None:
+    db_url = pg_engine.url.render_as_string(hide_password=False)
     ws_id, ch_id = uuid.uuid4(), uuid.uuid4()
     with session_scope(pg_session_factory) as session:
         session.add(Workspace(id=ws_id, slug=f"m4-{ws_id.hex[:8]}", name="M4 WS"))
@@ -154,7 +155,7 @@ def test_migration_004_persistence_reconnect_hydration_constraints_and_immutable
         max_film_duration_sec=180,
     )
     dispose_all_engines()
-    fresh_engine = create_db_engine(get_test_database_url())
+    fresh_engine = create_db_engine(db_url)
     try:
         fresh_factory = create_session_factory(fresh_engine)
         fresh_repo = PostgresStoryBibleRepository(fresh_factory)
@@ -291,7 +292,7 @@ def test_migration_004_persistence_reconnect_hydration_constraints_and_immutable
         # Confirm PostgreSQL alembic_version table is at 004
         with fresh_engine.connect() as conn:
             ver = conn.execute(text("SELECT version_num FROM alembic_version")).scalar_one()
-            assert ver == "004_continuity_voice_and_film_bounds"
+            assert ver == "004_continuity_voice_film_cap"
     finally:
         fresh_engine.dispose()
         dispose_all_engines()

@@ -197,11 +197,9 @@ class VoiceStudioTTSAdapter:
     @property
     def requires_single_pass_narration(self) -> bool:
         """True when persistent speaker profiles are unavailable and single-pass fallback is needed."""
-        if self._allow_unconditioned_alias:
-            return True
-        if self._capabilities is not None and not self._capabilities.supports_persistent_profiles:
-            return True
-        return False
+        return self._allow_unconditioned_alias or (
+            self._capabilities is not None and not self._capabilities.supports_persistent_profiles
+        )
 
     def _auth_headers(self) -> dict[str, str]:
         headers: dict[str, str] = {}
