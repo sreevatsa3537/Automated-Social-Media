@@ -32,21 +32,23 @@ from media_platform.contracts.shot_plan import (
 SCENE_CONTRACT_VALIDATOR_VERSION = "1.0.0"
 
 # Pairs of relations that cannot simultaneously hold for the same (subject, object, frame).
-_MUTUALLY_EXCLUSIVE_SAME_PAIR: frozenset[frozenset[SpatialRelationType]] = frozenset(
-    {
-        frozenset({"left_of", "right_of"}),
-        frozenset({"above", "below"}),
-        frozenset({"above", "beneath"}),
-        frozenset({"on_top_of", "below"}),
-        frozenset({"on_top_of", "beneath"}),
-        frozenset({"behind", "in_front_of"}),
-        frozenset({"inside", "outside"}),
-    }
+_MUTUALLY_EXCLUSIVE_SAME_PAIR: frozenset[tuple[SpatialRelationType, SpatialRelationType]] = (
+    frozenset(
+        (
+            ("left_of", "right_of"),
+            ("above", "below"),
+            ("above", "beneath"),
+            ("on_top_of", "below"),
+            ("on_top_of", "beneath"),
+            ("behind", "in_front_of"),
+            ("inside", "outside"),
+        )
+    )
 )
 
 # Strict asymmetric relations: (A, r, B, frame) and (B, r, A, frame) cannot both hold.
 _STRICT_ASYMMETRIC_RELATIONS: frozenset[SpatialRelationType] = frozenset(
-    {
+    (
         "left_of",
         "right_of",
         "above",
@@ -56,25 +58,27 @@ _STRICT_ASYMMETRIC_RELATIONS: frozenset[SpatialRelationType] = frozenset(
         "in_front_of",
         "inside",
         "on_top_of",
-    }
+    )
 )
 
 # Swapped-pair contradictions: (A, r1, B) contradicts (B, r2, A) in the same frame.
-_SWAPPED_INCOMPATIBLE_PAIRS: frozenset[tuple[SpatialRelationType, SpatialRelationType]] = frozenset(
-    {
-        ("inside", "outside"),
-        ("outside", "inside"),
-    }
+_SWAPPED_INCOMPATIBLE_PAIRS: frozenset[tuple[SpatialRelationType, SpatialRelationType]] = (
+    frozenset(
+        (
+            ("inside", "outside"),
+            ("outside", "inside"),
+        )
+    )
 )
 
 # Relations expressing physical surface/support placement (subject cannot be on_top_of X and
 # simultaneously beneath Y when one placement is mandatory).
 _EXCLUSIVE_PLACEMENT_RELATIONS: frozenset[SpatialRelationType] = frozenset(
-    {"beneath", "below", "above", "on_top_of", "inside"}
+    ("beneath", "below", "above", "on_top_of", "inside")
 )
 
 _ACTION_SPATIAL_RELATIONS: frozenset[SpatialRelationType] = frozenset(
-    {"reaching_towards", "holding", "touching"}
+    ("reaching_towards", "holding", "touching")
 )
 
 _STATIC_PASSIVE_ACTIONS: frozenset[str] = frozenset(
@@ -504,7 +508,10 @@ def _validate_spatial_relationships(
 
         same_pair = pair_relations.setdefault((subj, obj, rel.coordinate_frame), set())
         for existing_rel in same_pair:
-            if frozenset({existing_rel, rel.relation}) in _MUTUALLY_EXCLUSIVE_SAME_PAIR:
+            if (existing_rel, rel.relation) in _MUTUALLY_EXCLUSIVE_SAME_PAIR or (
+                rel.relation,
+                existing_rel,
+            ) in _MUTUALLY_EXCLUSIVE_SAME_PAIR:
                 violations.append(
                     SceneContractViolation(
                         code="CONTRADICTORY_SPATIAL_RELATION",
