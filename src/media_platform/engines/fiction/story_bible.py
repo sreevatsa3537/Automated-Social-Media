@@ -922,7 +922,7 @@ class PostgresStoryBibleRepository:
                     in_world_timestamp=ev.in_world_timestamp,
                     location=ev.location,
                     description=ev.description,
-                    involved_character_names=tuple(str(n) for n in ev.involved_character_names),
+                    involved_characters=tuple(str(n) for n in ev.involved_character_names),
                 )
                 for ev in tl_rows
             )

@@ -74,7 +74,6 @@ from media_platform.core.visual_config import VisualProviderSettings
 from media_platform.ports.llm import ModelProfileRegistry
 from media_platform.ports.media import (
     ForcedAlignmentPort,
-    SceneVisualResult,
     ShotPlanVisualQAReviewerPort,
     TTSProviderPort,
     VisualGeneratorPort,
@@ -501,19 +500,42 @@ def write_human_inspection_checklist(
         f"- **Estimated API Cost (USD):** `${summary['total_cost_usd']}`",
         "",
         "## Automated Checks Verified by Script",
-        "- [x] Non-synthetic visual provider enforced (`allow_placeholder_visuals=False` + `assert_no_placeholder_visuals()`).",
+        (
+            "- [x] Non-synthetic visual provider enforced "
+            "(`allow_placeholder_visuals=False` + `assert_no_placeholder_visuals()`)."
+        ),
         "- [x] Real TTS provider enforced (VoiceStudio / Kokoro / Piper).",
-        "- [x] Technical QA Gate passed (`ffprobe` 1080x1920, 30 fps, `<100 ms` A/V sync, `-14 LUFS`, `<=300s`).",
+        (
+            "- [x] Technical QA Gate passed "
+            "(`ffprobe` 1080x1920, 30 fps, `<100 ms` A/V sync, `-14 LUFS`, `<=300s`)."
+        ),
         "- [x] `AssetManifestV2` and SHA-256 artifact hashes verified.",
         "- [x] Contact sheets generated (`visual_contact_sheet.png`).",
         "- [x] Episode 1 halted at `AWAITING_APPROVAL` prior to Episode 2 (no auto-publish).",
         "",
         "## Mandatory Human Visual & Audio Inspection (Cannot Be Automated Completely)",
-        "- [ ] **Visual Contact Sheets:** Open `ep01/output/visual_contact_sheet.png` and `ep02/output/visual_contact_sheet.png` — verify Maya's appearance/raincoat, black rotary telephone, and cellar setting remain consistent across scenes and episodes.",
-        "- [ ] **Spatial Fidelity:** Confirm the rotary telephone is physically beneath the wooden stairs (not floating or on a table) and Maya's pose matches the narration.",
-        "- [ ] **Audio & Voice Consistency:** Play `ep01/output/final_short.mp4` and `ep02/output/final_short.mp4` — confirm natural pronunciation, steady narrator voice across both episodes, clean BGM ducking, and zero audio clicks/clipping.",
-        "- [ ] **Subtitles & Safe Zones:** Verify `.ass` captions are readable, synced to speech, and clear of YouTube Shorts / Instagram Reels bottom overlays (`MarginV >= 420`).",
-        "- [ ] **Visual QA Audit:** Inspect `visual_qa_report.json` for any `UNVERIFIED` or `NEEDS_HUMAN_REVIEW` items before signing off.",
+        (
+            "- [ ] **Visual Contact Sheets:** Open `ep01/output/visual_contact_sheet.png` and "
+            "`ep02/output/visual_contact_sheet.png` — verify Maya's appearance/raincoat, "
+            "black rotary telephone, and cellar setting remain consistent across scenes."
+        ),
+        (
+            "- [ ] **Spatial Fidelity:** Confirm the rotary telephone is physically beneath "
+            "the wooden stairs (not floating or on a table) and Maya's pose matches narration."
+        ),
+        (
+            "- [ ] **Audio & Voice Consistency:** Play `ep01/output/final_short.mp4` and "
+            "`ep02/output/final_short.mp4` — confirm natural pronunciation, steady narrator "
+            "voice across both episodes, clean BGM ducking, and zero clicks/clipping."
+        ),
+        (
+            "- [ ] **Subtitles & Safe Zones:** Verify `.ass` captions are readable, synced to "
+            "speech, and clear of YouTube Shorts / Instagram Reels bottom overlays (`MarginV >= 420`)."
+        ),
+        (
+            "- [ ] **Visual QA Audit:** Inspect `visual_qa_report.json` for any `UNVERIFIED` "
+            "or `NEEDS_HUMAN_REVIEW` items before signing off."
+        ),
     ]
     output_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
 

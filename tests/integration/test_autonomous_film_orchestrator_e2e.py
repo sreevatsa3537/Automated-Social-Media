@@ -833,7 +833,7 @@ def test_stage2_version_matched_episode_approval_sequencing(
         session.flush()
         session.add(Channel(id=ch_id, workspace_id=ws_id, slug="thriller", name="Thriller"))
 
-    mock_llm, llm_svc = _make_llm_service([_ep1_json(), _ep2_json()])
+    _mock_llm, llm_svc = _make_llm_service([_ep1_json(), _ep2_json()])
     story_repo = PostgresStoryBibleRepository(pg_session_factory)
     series_id = story_repo.create_series_from_arc(
         workspace_id=ws_id, channel_id=ch_id, arc=_make_arc()
