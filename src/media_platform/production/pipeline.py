@@ -74,6 +74,12 @@ from media_platform.production.checkpoints import (
     compute_tts_fingerprint,
     compute_visual_fingerprint,
     compute_visual_qa_fingerprint,
+    extract_aligner_identity,
+    extract_bgm_provider_identity,
+    extract_renderer_identity,
+    extract_tts_provider_identity,
+    extract_visual_provider_identity,
+    extract_visual_qa_reviewer_identity,
 )
 from media_platform.production.planner import ScenePlanner, resolve_scene_timings
 from media_platform.production.policy import DEFAULT_DURATION_POLICY, ProductionDurationPolicy
@@ -412,11 +418,13 @@ class MediaProductionPipeline:
             )
 
         shot_plan_sha = scene.shot_plan.canonical_sha256() if scene.shot_plan is not None else ""
+        vis_identity = extract_visual_provider_identity(self._visuals)
         vis_fp = compute_visual_fingerprint(
             compiled_prompt=base_prompt,
             shot_plan_sha256=shot_plan_sha,
             reference_image_sha256s=ref_shas,
             provider_name=type(self._visuals).__name__,
+            provider_identity=vis_identity,
             width=plan.width,
             height=plan.height,
             target_duration_sec=clip_dur,
@@ -544,8 +552,13 @@ class MediaProductionPipeline:
 
         shot_plan = scene.shot_plan
         expected_plan_sha = shot_plan.canonical_sha256()
+        reviewer_identity = (
+            extract_visual_qa_reviewer_identity(self._shot_plan_qa_reviewer)
+            if self._shot_plan_qa_reviewer is not None
+            else {}
+        )
 
-        # ShotPlan checkpoint reuse: ONLY reuse visual & QA checkpoints that passed QA (qa_verified=True)
+        # ShotPlan checkpoint reuse: ONLY reuse visual & QA checkpoints that passed QA
         if self._checkpoint_store is not None and self._shot_plan_qa_reviewer is not None:
             requested_out = safe_resolve_path(
                 resolved_work, f"visuals/scene_{scene.scene_index:02d}.png"
@@ -569,6 +582,7 @@ class MediaProductionPipeline:
                     narration_text=scene.narration_text,
                     reviewer_provider=type(self._shot_plan_qa_reviewer).__name__,
                     reviewer_profile=reviewer_prof,
+                    reviewer_identity=reviewer_identity,
                 )
                 qa_dest = safe_resolve_path(
                     resolved_work, f"visuals/scene_{scene.scene_index:02d}_vqa.json"
@@ -708,7 +722,6 @@ class MediaProductionPipeline:
             last_qa = recorded_qa
 
             if recorded_qa.status in {"PASS", "NEEDS_HUMAN_REVIEW", "UNVERIFIED"}:
-                # Persist checkpoint ONLY when QA strictly PASSed (never cache UNVERIFIED as PASS)
                 if self._checkpoint_store is not None and recorded_qa.status == "PASS":
                     ext = vis_res.asset_path.suffix.lstrip(".").lower() or (
                         "mp4" if vis_res.media_type == "video" else "png"
@@ -770,6 +783,7 @@ class MediaProductionPipeline:
                         narration_text=scene.narration_text,
                         reviewer_provider=type(self._shot_plan_qa_reviewer).__name__,
                         reviewer_profile=reviewer_prof,
+                        reviewer_identity=reviewer_identity,
                     )
                     qa_path = safe_resolve_path(
                         resolved_work, f"visuals/scene_{scene.scene_index:02d}_vqa.json"
@@ -1016,7 +1030,9 @@ class MediaProductionPipeline:
                     )
             else:
                 tts_provider_name = type(self._tts).__name__
+                tts_identity = extract_tts_provider_identity(self._tts)
                 aligner_name = type(self._aligner).__name__
+                aligner_identity = extract_aligner_identity(self._aligner)
                 for scene, voice_cfg in zip(plan.scenes, scene_voice_configs, strict=True):
                     _check_cancel(cancellation_token, f"tts_scene_{scene.scene_index}")
                     wav_path = safe_resolve_path(
@@ -1030,6 +1046,7 @@ class MediaProductionPipeline:
                         voice_id=eff_vid,
                         voice_config=voice_cfg,
                         provider_name=tts_provider_name,
+                        provider_identity=tts_identity,
                     )
                     restored_tts = (
                         self._checkpoint_store.restore_checkpoint(
@@ -1138,6 +1155,7 @@ class MediaProductionPipeline:
                         audio_sha256=tts_res.sha256_hash,
                         transcript_text=scene.narration_text,
                         aligner_name=aligner_name,
+                        provider_identity=aligner_identity,
                     )
                     restored_align = (
                         self._checkpoint_store.restore_checkpoint(
@@ -1534,10 +1552,12 @@ class MediaProductionPipeline:
             bgm_path = safe_resolve_path(resolved_work, "audio/bgm_raw.wav")
             bgm_dur_req = total_audio_dur + 1.0
             bgm_provider_name = type(self._bgm).__name__
+            bgm_identity = extract_bgm_provider_identity(self._bgm)
             bgm_fp = compute_bgm_fingerprint(
                 mood=plan.bgm_mood,
                 duration_sec=bgm_dur_req,
                 provider_name=bgm_provider_name,
+                provider_identity=bgm_identity,
             )
             restored_bgm = (
                 self._checkpoint_store.restore_checkpoint(
@@ -1749,6 +1769,7 @@ class MediaProductionPipeline:
                 if self._checkpoint_store is not None
                 else "uncached"
             )
+            renderer_identity = extract_renderer_identity(self._renderer)
             render_fp = compute_final_render_fingerprint(
                 scene_asset_sha256s=visual_shas,
                 scene_media_types=scene_media_types,
@@ -1762,6 +1783,7 @@ class MediaProductionPipeline:
                 fps=plan.fps,
                 prefer_qsv=prefer_qsv,
                 ffmpeg_version=ffmpeg_ver_for_fp,
+                renderer_identity=renderer_identity,
             )
             restored_render = (
                 self._checkpoint_store.restore_checkpoint(

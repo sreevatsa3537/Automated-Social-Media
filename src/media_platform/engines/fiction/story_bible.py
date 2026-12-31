@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hmac
 import uuid
 from collections.abc import Sequence
 from dataclasses import dataclass, field
@@ -11,7 +12,11 @@ from pydantic import ValidationError
 from sqlalchemy import delete, select
 from sqlalchemy.orm import Session, sessionmaker
 
-from media_platform.contracts.production_package import VisualContinuitySpec
+from media_platform.contracts.production_package import (
+    ProductionPackage,
+    VisualContinuitySpec,
+    parse_production_package,
+)
 from media_platform.core.constants import MAX_FILM_DURATION_SEC
 from media_platform.core.errors import ValidationGateError
 from media_platform.db.models.fiction import (
@@ -42,6 +47,7 @@ from media_platform.engines.fiction.schemas import (
 )
 
 _UNSET: Any = object()
+_COMMITTED_PACKAGE_KEY = "_committed_production_package"
 
 _PROP_DESTROYED_OR_REMOVED_MARKERS: tuple[str, ...] = (
     "destroyed",
@@ -61,6 +67,60 @@ def is_prop_state_destroyed_or_removed(state_text: str) -> bool:
     """Return True when a prop's canonical state explicitly indicates destruction or removal."""
     norm = " ".join(state_text.strip().lower().split())
     return any(marker in norm for marker in _PROP_DESTROYED_OR_REMOVED_MARKERS)
+
+
+def extract_episode_draft_from_script_json(
+    raw_script: dict[str, Any] | EpisodeScriptDraft | None,
+) -> EpisodeScriptDraft | None:
+    """Parse `EpisodeScriptDraft` from `StoryEpisode.script_json`, stripping package envelope."""
+    if raw_script is None:
+        return None
+    if isinstance(raw_script, EpisodeScriptDraft):
+        return raw_script
+    if not isinstance(raw_script, dict) or not raw_script:
+        return None
+    cleaned = {k: v for k, v in raw_script.items() if k != _COMMITTED_PACKAGE_KEY}
+    try:
+        return EpisodeScriptDraft.model_validate(cleaned)
+    except ValidationError:
+        return None
+
+
+def extract_committed_package_from_script_json(
+    raw_script: dict[str, Any] | None,
+) -> ProductionPackage | None:
+    """Extract the immutable committed `ProductionPackage` (V1/V2) from `script_json` if stored."""
+    if not isinstance(raw_script, dict):
+        return None
+    raw_pkg = raw_script.get(_COMMITTED_PACKAGE_KEY)
+    if not isinstance(raw_pkg, dict) or not raw_pkg:
+        return None
+    return parse_production_package(raw_pkg)
+
+
+def _serialize_committed_script_json(
+    *,
+    draft: EpisodeScriptDraft,
+    production_package: ProductionPackage | None,
+    production_package_sha256: str,
+) -> dict[str, Any]:
+    payload = draft.model_dump(mode="json")
+    if production_package is not None:
+        actual_sha = production_package.canonical_sha256()
+        if not hmac.compare_digest(actual_sha, production_package_sha256.lower()):
+            msg = (
+                "Committed ProductionPackage canonical_sha256 disagrees with "
+                "production_package_sha256 argument."
+            )
+            raise ValidationGateError(
+                msg,
+                context={
+                    "actual_sha256": actual_sha,
+                    "provided_sha256": production_package_sha256.lower(),
+                },
+            )
+        payload[_COMMITTED_PACKAGE_KEY] = production_package.model_dump(mode="json")
+    return payload
 
 
 def _parse_visual_continuity_dict(raw: Any) -> VisualContinuitySpec | None:
@@ -138,18 +198,7 @@ def replay_historical_episode_scripts(
     clues: dict[str, HistoricalClueRecord] = {}
 
     for ep_num, raw_script in sorted(episode_scripts, key=lambda pair: pair[0]):
-        if raw_script is None:
-            continue
-        if isinstance(raw_script, EpisodeScriptDraft):
-            draft: EpisodeScriptDraft | None = raw_script
-        elif isinstance(raw_script, dict) and raw_script:
-            try:
-                draft = EpisodeScriptDraft.model_validate(raw_script)
-            except ValidationError:
-                draft = None
-        else:
-            draft = None
-
+        draft = extract_episode_draft_from_script_json(raw_script)
         if draft is None:
             continue
 
@@ -267,8 +316,9 @@ class StoryBibleRepositoryPort(Protocol):
         series_id: uuid.UUID,
         draft: EpisodeScriptDraft,
         production_package_sha256: str,
+        production_package: ProductionPackage | None = None,
     ) -> None:
-        """Atomically persist validated script, new facts, knowledge updates, deaths & timeline."""
+        """Atomically persist validated script, committed package, facts, knowledge & timeline."""
         ...
 
 
@@ -296,6 +346,7 @@ class _InMemorySeriesState:
     timeline_events: list[TimelineEventSpec] = field(default_factory=list)
     episode_packages: dict[int, str] = field(default_factory=dict)
     episode_drafts: dict[int, EpisodeScriptDraft] = field(default_factory=dict)
+    episode_committed_packages: dict[int, ProductionPackage] = field(default_factory=dict)
 
 
 class InMemoryStoryBibleRepository:
@@ -463,11 +514,21 @@ class InMemoryStoryBibleRepository:
         series_id: uuid.UUID,
         draft: EpisodeScriptDraft,
         production_package_sha256: str,
+        production_package: ProductionPackage | None = None,
     ) -> None:
         state = self._series.get((workspace_id, series_id))
         if state is None:
             msg = f"StorySeries not found: {series_id} in workspace {workspace_id}"
             raise LookupError(msg)
+
+        if production_package is not None:
+            actual_sha = production_package.canonical_sha256()
+            if not hmac.compare_digest(actual_sha, production_package_sha256.lower()):
+                msg = (
+                    "Committed ProductionPackage canonical_sha256 disagrees with "
+                    "production_package_sha256 argument."
+                )
+                raise ValidationGateError(msg)
 
         for new_fact in draft.new_facts:
             if new_fact.fact_key in state.facts:
@@ -532,6 +593,8 @@ class InMemoryStoryBibleRepository:
         state.timeline_events.extend(draft.timeline_events)
         state.episode_packages[draft.episode_number] = production_package_sha256
         state.episode_drafts[draft.episode_number] = draft
+        if production_package is not None:
+            state.episode_committed_packages[draft.episode_number] = production_package
 
 
 class PostgresStoryBibleRepository:
@@ -859,7 +922,7 @@ class PostgresStoryBibleRepository:
                     in_world_timestamp=ev.in_world_timestamp,
                     location=ev.location,
                     description=ev.description,
-                    involved_characters=tuple(str(n) for n in ev.involved_character_names),
+                    involved_character_names=tuple(str(n) for n in ev.involved_character_names),
                 )
                 for ev in tl_rows
             )
@@ -904,7 +967,13 @@ class PostgresStoryBibleRepository:
         series_id: uuid.UUID,
         draft: EpisodeScriptDraft,
         production_package_sha256: str,
+        production_package: ProductionPackage | None = None,
     ) -> None:
+        script_payload = _serialize_committed_script_json(
+            draft=draft,
+            production_package=production_package,
+            production_package_sha256=production_package_sha256,
+        )
         with session_scope(self._session_factory) as session:
             series = session.scalar(
                 select(StorySeries)
@@ -1049,7 +1118,7 @@ class PostgresStoryBibleRepository:
                     visual_continuity_override_json=override_json,
                     target_duration_sec=draft.target_duration_sec,
                     status=EpisodeStatus.VALIDATED.value,
-                    script_json=draft.model_dump(mode="json"),
+                    script_json=script_payload,
                     production_package_sha256=production_package_sha256,
                 )
                 session.add(episode_row)
@@ -1059,6 +1128,6 @@ class PostgresStoryBibleRepository:
                 if override_json is not None:
                     episode_row.visual_continuity_override_json = override_json
                 episode_row.status = EpisodeStatus.VALIDATED.value
-                episode_row.script_json = draft.model_dump(mode="json")
+                episode_row.script_json = script_payload
                 episode_row.production_package_sha256 = production_package_sha256
             session.flush()

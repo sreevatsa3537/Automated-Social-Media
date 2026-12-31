@@ -42,6 +42,8 @@ from media_platform.engines.fiction.story_bible import (
     InMemoryStoryBibleRepository,
     PostgresStoryBibleRepository,
     StoryBibleRepositoryPort,
+    extract_committed_package_from_script_json,
+    extract_episode_draft_from_script_json,
     is_prop_state_destroyed_or_removed,
     replay_historical_episode_scripts,
 )
@@ -96,6 +98,8 @@ __all__ = [
     "build_script_beat_id",
     "compile_production_package",
     "derive_orchestration_run_id",
+    "extract_committed_package_from_script_json",
+    "extract_episode_draft_from_script_json",
     "is_prop_state_destroyed_or_removed",
     "replay_historical_episode_scripts",
 ]

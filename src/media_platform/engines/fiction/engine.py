@@ -693,6 +693,7 @@ class FictionEngine:
                     series_id=series_id,
                     draft=draft,
                     production_package_sha256=package_sha,
+                    production_package=package,
                 )
                 with bind_log_context(
                     workspace_id=workspace_id,

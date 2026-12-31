@@ -7,24 +7,29 @@ Architectural invariants:
   media execution strictly through `PostgresJobQueue` (`RENDER_SHORT`) to `MediaRenderWorker`.
 - NEVER automatically transitions runs to `APPROVED` or `PUBLISHED`; human HMAC approval
   remains mandatory at `AWAITING_APPROVAL`.
-- Enforces serialized episode sequencing: episode N+1 cannot start while episode N is still
-  in progress, `AWAITING_APPROVAL`, or `FAILED` (must reach `APPROVED` or `PUBLISHED`).
-- Provides deterministic idempotency and partial-failure recovery between Story Bible commit,
-  `ProductionRun` package persistence, and `RENDER_SHORT` job enqueueing.
+- Enforces version-matched serialized episode sequencing: episode N+1 cannot start unless the
+  latest `ProductionRun` for episode N is `APPROVED` or `PUBLISHED` AND matches the currently
+  committed `StoryEpisode.production_package_sha256`.
+- Provides exact deterministic package recovery (preserving `ShotPlanBatch` and verifying
+  canonical SHA-256 against `StoryEpisode.production_package_sha256`), explicit terminal job
+  rejection (`CANCELLED`, `QUARANTINED_DEAD_LETTER`), and zero duplicate runs/jobs.
 """
 
 from __future__ import annotations
 
 import contextlib
+import hmac
 import uuid
 from collections.abc import Sequence
 from decimal import Decimal
+from typing import Any
 
 from pydantic import BaseModel, ConfigDict, Field
 from sqlalchemy import select
 from sqlalchemy.orm import Session, sessionmaker
 
 from media_platform.contracts.production_package import (
+    ProductionPackage,
     ProductionPackageV2,
     parse_production_package,
 )
@@ -36,12 +41,15 @@ from media_platform.core.errors import (
     ValidationGateError,
 )
 from media_platform.core.logging import bind_log_context, get_logger
-from media_platform.db.models.core import Job, ProductionRun, ProductionRunStatus
+from media_platform.db.models.core import Job, JobStatus, ProductionRun, ProductionRunStatus
 from media_platform.db.models.fiction import StoryEpisode, StorySeries
 from media_platform.db.session import session_scope
 from media_platform.engines.fiction.engine import FictionEngine, compile_production_package
-from media_platform.engines.fiction.schemas import EpisodeScriptDraft
-from media_platform.engines.fiction.story_bible import StoryBibleRepositoryPort
+from media_platform.engines.fiction.story_bible import (
+    StoryBibleRepositoryPort,
+    extract_committed_package_from_script_json,
+    extract_episode_draft_from_script_json,
+)
 
 logger = get_logger(__name__)
 
@@ -52,6 +60,21 @@ _PRIOR_EPISODE_APPROVED_STATES = frozenset(
     {
         ProductionRunStatus.APPROVED,
         ProductionRunStatus.PUBLISHED,
+    }
+)
+_REUSABLE_JOB_STATES = frozenset(
+    {
+        JobStatus.PENDING,
+        JobStatus.LEASED,
+        JobStatus.RUNNING,
+        JobStatus.FAILED_RETRYABLE,
+        JobStatus.SUCCEEDED,
+    }
+)
+_TERMINAL_FAILED_JOB_STATES = frozenset(
+    {
+        JobStatus.CANCELLED,
+        JobStatus.QUARANTINED_DEAD_LETTER,
     }
 )
 
@@ -80,6 +103,16 @@ def _derive_render_job_idempotency_key(
     return f"render:{production_run_id.hex}"
 
 
+def _extract_run_package_sha256(run: ProductionRun) -> str | None:
+    if not isinstance(run.production_package, dict) or not run.production_package:
+        return None
+    try:
+        parsed = parse_production_package(run.production_package)
+    except Exception:
+        return None
+    return parsed.canonical_sha256()
+
+
 class EpisodeOrchestrationResult(BaseModel):
     """Typed orchestration result returned by `AutonomousFilmOrchestrator.start_episode_production`."""
 
@@ -94,6 +127,7 @@ class EpisodeOrchestrationResult(BaseModel):
     render_job_id: uuid.UUID
     production_package_sha256: str = Field(min_length=64, max_length=64)
     run_status: ProductionRunStatus
+    render_job_status: JobStatus | None = None
     reused_existing_run: bool = False
     total_cost_usd: Decimal = Field(default=_ZERO_USD, ge=_ZERO_USD)
 
@@ -125,7 +159,7 @@ class AutonomousFilmOrchestrator:
         series_id: uuid.UUID,
         episode_number: int,
     ) -> None:
-        """Block Episode N until Episode N-1 has reached APPROVED or PUBLISHED."""
+        """Block Episode N until Episode N-1's current committed version is APPROVED/PUBLISHED."""
         if episode_number <= 1:
             return
 
@@ -140,6 +174,14 @@ class AutonomousFilmOrchestrator:
             msg = (
                 f"Cannot start Episode {episode_number}: prerequisite Episode "
                 f"{episode_number - 1} does not exist in series {series_id}."
+            )
+            raise ValidationGateError(msg)
+
+        committed_sha = (prev_ep.production_package_sha256 or "").strip().lower()
+        if len(committed_sha) != 64:
+            msg = (
+                f"Cannot start Episode {episode_number}: prerequisite Episode "
+                f"{episode_number - 1} has no committed production_package_sha256."
             )
             raise ValidationGateError(msg)
 
@@ -161,26 +203,175 @@ class AutonomousFilmOrchestrator:
             )
             raise ValidationGateError(msg)
 
-        if any(
-            ProductionRunStatus(r.status) in _PRIOR_EPISODE_APPROVED_STATES for r in prior_runs
-        ):
-            return
+        # Latest run must itself be APPROVED/PUBLISHED AND match the committed StoryEpisode hash
+        latest_run = prior_runs[0]
+        latest_status = ProductionRunStatus(latest_run.status)
+        latest_sha = _extract_run_package_sha256(latest_run)
 
-        latest_status = prior_runs[0].status
-        msg = (
-            f"Cannot start Episode {episode_number}: prerequisite Episode "
-            f"{episode_number - 1} is in status '{latest_status}' and must reach "
-            "APPROVED or PUBLISHED before advancing the series."
+        if latest_status not in _PRIOR_EPISODE_APPROVED_STATES:
+            msg = (
+                f"Cannot start Episode {episode_number}: prerequisite Episode "
+                f"{episode_number - 1} latest run is in status '{latest_status.value}' and must "
+                "reach APPROVED or PUBLISHED before advancing the series."
+            )
+            raise ValidationGateError(
+                msg,
+                context={
+                    "series_id": str(series_id),
+                    "episode_number": episode_number,
+                    "prerequisite_episode": episode_number - 1,
+                    "prerequisite_status": latest_status.value,
+                    "expected_package_sha256": committed_sha,
+                    "latest_run_package_sha256": latest_sha,
+                },
+            )
+
+        if latest_sha is None or not hmac.compare_digest(latest_sha, committed_sha):
+            msg = (
+                f"Cannot start Episode {episode_number}: prerequisite Episode "
+                f"{episode_number - 1} approved ProductionRun package hash does not match the "
+                "currently committed StoryEpisode version."
+            )
+            raise ValidationGateError(
+                msg,
+                context={
+                    "series_id": str(series_id),
+                    "episode_number": episode_number,
+                    "prerequisite_episode": episode_number - 1,
+                    "expected_package_sha256": committed_sha,
+                    "approved_run_package_sha256": latest_sha,
+                },
+            )
+
+    def _validate_existing_render_job(
+        self,
+        *,
+        existing_job: Job,
+        workspace_id: uuid.UUID,
+        production_run_id: uuid.UUID,
+        expected_package_sha256: str,
+    ) -> JobStatus:
+        """Verify job ownership, run/package binding, and reject terminal cancelled/dead-letter."""
+        if (
+            existing_job.workspace_id != workspace_id
+            or existing_job.production_run_id != production_run_id
+            or existing_job.job_type != ORCHESTRATOR_RENDER_JOB_TYPE
+        ):
+            msg = (
+                f"Existing job {existing_job.id} ownership/binding mismatch for "
+                f"ProductionRun {production_run_id}."
+            )
+            raise SecurityViolationError(
+                msg,
+                context={
+                    "job_id": str(existing_job.id),
+                    "expected_run_id": str(production_run_id),
+                    "actual_run_id": str(existing_job.production_run_id),
+                    "job_type": existing_job.job_type,
+                },
+            )
+
+        job_pkg_sha = (
+            str(existing_job.payload.get("production_package_sha256") or "").strip().lower()
+            if isinstance(existing_job.payload, dict)
+            else ""
         )
-        raise ValidationGateError(
-            msg,
-            context={
-                "series_id": str(series_id),
-                "episode_number": episode_number,
-                "prerequisite_episode": episode_number - 1,
-                "prerequisite_status": latest_status,
-            },
+        if not job_pkg_sha or not hmac.compare_digest(job_pkg_sha, expected_package_sha256.lower()):
+            msg = (
+                f"Existing render job {existing_job.id} payload package digest disagrees with "
+                f"ProductionRun {production_run_id} package digest."
+            )
+            raise SecurityViolationError(
+                msg,
+                context={
+                    "job_id": str(existing_job.id),
+                    "expected_package_sha256": expected_package_sha256.lower(),
+                    "job_package_sha256": job_pkg_sha,
+                },
+            )
+
+        job_status = JobStatus(existing_job.status)
+        if job_status in _TERMINAL_FAILED_JOB_STATES:
+            msg = (
+                f"Existing render job {existing_job.id} for ProductionRun {production_run_id} "
+                f"is in terminal status '{job_status.value}' and cannot be returned as active "
+                "work; inspect the failure or start a new run with a fresh idempotency_key."
+            )
+            raise ValidationGateError(
+                msg,
+                context={
+                    "job_id": str(existing_job.id),
+                    "job_status": job_status.value,
+                    "production_run_id": str(production_run_id),
+                },
+            )
+        if job_status not in _REUSABLE_JOB_STATES:
+            msg = f"Unsupported job status '{job_status.value}' on job {existing_job.id}."
+            raise ValidationGateError(msg)
+        return job_status
+
+    def _recover_committed_package(
+        self,
+        *,
+        workspace_id: uuid.UUID,
+        series_id: uuid.UUID,
+        episode_number: int,
+        recovered_script_json: dict[str, Any],
+        expected_committed_sha: str | None,
+    ) -> tuple[ProductionPackage, str]:
+        """Recover the exact committed package and verify canonical SHA-256 fail-closed."""
+        expected_norm = (expected_committed_sha or "").strip().lower()
+        committed_pkg = extract_committed_package_from_script_json(recovered_script_json)
+
+        if committed_pkg is not None:
+            actual_sha = committed_pkg.canonical_sha256()
+            if expected_norm and not hmac.compare_digest(actual_sha, expected_norm):
+                msg = (
+                    f"Recovered committed package for Episode {episode_number} has SHA-256 "
+                    f"{actual_sha[:12]}, which disagrees with StoryEpisode committed hash "
+                    f"{expected_norm[:12]}."
+                )
+                raise ValidationGateError(
+                    msg,
+                    context={
+                        "episode_number": episode_number,
+                        "recovered_sha256": actual_sha,
+                        "expected_sha256": expected_norm,
+                    },
+                )
+            return committed_pkg, actual_sha
+
+        # Historical/legacy script_json without embedded package: recompile ONLY if hash matches
+        draft = extract_episode_draft_from_script_json(recovered_script_json)
+        if draft is None:
+            msg = (
+                f"Cannot recover Episode {episode_number}: persisted StoryEpisode.script_json "
+                "is neither a valid committed package nor a valid EpisodeScriptDraft."
+            )
+            raise ValidationGateError(msg)
+
+        snapshot = self._story_bible_repo.load_snapshot(
+            workspace_id=workspace_id,
+            series_id=series_id,
+            up_to_episode=episode_number - 1,
         )
+        recompiled = compile_production_package(snapshot=snapshot, draft=draft)
+        recompiled_sha = recompiled.canonical_sha256()
+        if expected_norm and not hmac.compare_digest(recompiled_sha, expected_norm):
+            msg = (
+                f"Exact package recovery failed for Episode {episode_number}: recompiled package "
+                f"SHA-256 ({recompiled_sha[:12]}) does not match committed StoryEpisode hash "
+                f"({expected_norm[:12]}), refusing to silently substitute a different package."
+            )
+            raise ValidationGateError(
+                msg,
+                context={
+                    "episode_number": episode_number,
+                    "recompiled_sha256": recompiled_sha,
+                    "expected_sha256": expected_norm,
+                },
+            )
+        return recompiled, recompiled_sha
 
     def _mark_run_failed_best_effort(
         self,
@@ -249,7 +440,8 @@ class AutonomousFilmOrchestrator:
 
         with bind_log_context(workspace_id=workspace_id, production_run_id=run_id):
             # Transaction 1: Validate ownership, episode sequencing, and resolve/create run
-            recovered_script_json: dict[str, object] | None = None
+            recovered_script_json: dict[str, Any] | None = None
+            expected_committed_sha: str | None = None
             with session_scope(self._session_factory) as session:
                 series = session.scalar(
                     select(StorySeries)
@@ -311,7 +503,7 @@ class AutonomousFilmOrchestrator:
                         )
                         raise ValidationGateError(msg)
 
-                    # Case A: Package already persisted on ProductionRun -> reuse & ensure job exists
+                    # Case A: Package already persisted on ProductionRun -> validate job & return
                     if isinstance(existing_run.production_package, dict):
                         parsed_pkg = parse_production_package(existing_run.production_package)
                         if (
@@ -335,10 +527,17 @@ class AutonomousFilmOrchestrator:
                         existing_job = session.scalar(
                             select(Job).where(
                                 Job.workspace_id == workspace_id,
+                                Job.job_type == ORCHESTRATOR_RENDER_JOB_TYPE,
                                 Job.idempotency_key == render_job_key,
                             )
                         )
                         if existing_job is not None:
+                            job_status = self._validate_existing_render_job(
+                                existing_job=existing_job,
+                                workspace_id=workspace_id,
+                                production_run_id=run_id,
+                                expected_package_sha256=pkg_sha,
+                            )
                             job_id = existing_job.id
                         else:
                             # Partial-failure recovery: package saved, job not yet enqueued
@@ -362,6 +561,7 @@ class AutonomousFilmOrchestrator:
                                 required_capabilities=required_capabilities,
                                 max_attempts=max_attempts,
                             )
+                            job_status = JobStatus.PENDING
 
                         return EpisodeOrchestrationResult(
                             workspace_id=workspace_id,
@@ -373,11 +573,12 @@ class AutonomousFilmOrchestrator:
                             render_job_id=job_id,
                             production_package_sha256=pkg_sha,
                             run_status=ProductionRunStatus(existing_run.status),
+                            render_job_status=job_status,
                             reused_existing_run=True,
                             total_cost_usd=Decimal(str(existing_run.total_cost_usd)),
                         )
 
-                    # Case B: Run exists without package yet (partial failure during/after scripting)
+                    # Case B: Run exists without package yet (crash during/after scripting)
                     cur_status = ProductionRunStatus(existing_run.status)
                     if cur_status in {
                         ProductionRunStatus.CREATED,
@@ -401,8 +602,9 @@ class AutonomousFilmOrchestrator:
 
                     if isinstance(episode_row.script_json, dict) and episode_row.script_json:
                         recovered_script_json = dict(episode_row.script_json)
+                        expected_committed_sha = episode_row.production_package_sha256
                 else:
-                    # Fresh orchestration: enforce serialized episode sequencing gate first
+                    # Fresh orchestration: enforce version-matched episode sequencing gate first
                     self._validate_prior_episode_approved_in_session(
                         session,
                         workspace_id=workspace_id,
@@ -429,17 +631,16 @@ class AutonomousFilmOrchestrator:
                         reason=f"starting episode {episode_number} orchestration",
                     )
 
-            # Step 2 (outside DB lock): Generate or recover package without double-scripting
+            # Step 2 (outside DB lock): Recover exact committed package OR generate fresh
             reused_from_story_bible = False
             if recovered_script_json is not None:
-                snapshot = self._story_bible_repo.load_snapshot(
+                package, pkg_sha = self._recover_committed_package(
                     workspace_id=workspace_id,
                     series_id=series_id,
-                    up_to_episode=episode_number - 1,
+                    episode_number=episode_number,
+                    recovered_script_json=recovered_script_json,
+                    expected_committed_sha=expected_committed_sha,
                 )
-                draft = EpisodeScriptDraft.model_validate(recovered_script_json)
-                package = compile_production_package(snapshot=snapshot, draft=draft)
-                pkg_sha = package.canonical_sha256()
                 total_cost = _ZERO_USD
                 reused_from_story_bible = True
             else:
@@ -537,6 +738,7 @@ class AutonomousFilmOrchestrator:
                 render_job_id=job_id,
                 production_package_sha256=pkg_sha,
                 run_status=snap.status,
+                render_job_status=JobStatus.PENDING,
                 reused_existing_run=reused_from_story_bible,
                 total_cost_usd=total_cost,
             )
