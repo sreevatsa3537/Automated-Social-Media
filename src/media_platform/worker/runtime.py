@@ -8,8 +8,9 @@ Key reliability & security invariants:
    verifies `workspace_id`, `channel_id`, and `engine_type`, treats persisted
    `run.production_package` as authoritative immutable settings snapshot when present, and fails
    closed if `leased.payload` carries a conflicting package digest.
-4. Admin ProviderPolicy enforcement: if the channel has a `provider_policy` configured, rejects
-   any visual/TTS/aligner provider not on the Admin allowlist BEFORE execution.
+4. Admin ProviderPolicy & narrator provider consistency enforcement: rejects any visual/TTS/aligner
+   provider not on the Admin allowlist AND rejects V2 packages whose locked narrator/character
+   `tts_provider` disagrees with the worker's active TTS engine BEFORE execution.
 5. Background lease heartbeat thread extends leases AND cooperatively signals a shared
    `CancellationToken` on operator cancellation or lease loss so active pipeline stages & FFmpeg
    subprocesses abort promptly without committing artifacts.
@@ -79,6 +80,18 @@ logger = get_logger(__name__)
 
 RENDER_SHORT_JOB_TYPE = "RENDER_SHORT"
 DEFAULT_MAX_RETAINED_OUTCOMES = 50
+
+_TTS_PROVIDER_ALIASES: dict[str, str] = {
+    "local_voicestudio_tts": "voicestudio",
+    "local_kokoro_onnx": "kokoro",
+    "local_piper_tts": "piper",
+    "local_synthetic_tts": "synthetic",
+}
+
+
+def _normalize_tts_provider(raw: str) -> str:
+    cleaned = raw.strip().lower()
+    return _TTS_PROVIDER_ALIASES.get(cleaned, cleaned)
 
 
 class WorkerExecutionOutcome(BaseModel):
@@ -284,6 +297,50 @@ class MediaRenderWorker:
                 allow_paid_inference=self._allow_paid_inference,
             )
 
+    def _enforce_package_narrator_provider(
+        self,
+        package: ProductionPackage,
+        channel_config: Any,
+    ) -> None:
+        """Verify V2 locked narrator/character TTS providers match worker & Admin policy."""
+        if not isinstance(package, ProductionPackageV2):
+            return
+
+        voice_entries = [
+            ("narrator", package.narrator),
+            *((f"character:{name}", cfg) for name, cfg in package.character_voices.items()),
+        ]
+
+        if self._active_tts_provider:
+            active_norm = _normalize_tts_provider(self._active_tts_provider)
+            for label, cfg in voice_entries:
+                req_norm = _normalize_tts_provider(cfg.tts_provider)
+                if req_norm not in {"", "configured"} and req_norm != active_norm:
+                    msg = (
+                        f"ProductionPackageV2 {label} requires tts_provider='{req_norm}', "
+                        f"but worker is configured with '{active_norm}'."
+                    )
+                    raise ValidationGateError(
+                        msg,
+                        context={
+                            "voice_role": label,
+                            "requested_tts_provider": req_norm,
+                            "active_tts_provider": active_norm,
+                        },
+                    )
+
+        if isinstance(channel_config, dict) and POLICY_CONFIG_KEY in channel_config:
+            policy = ProviderPolicy.model_validate(channel_config[POLICY_CONFIG_KEY])
+            for _label, cfg in voice_entries:
+                req_norm = _normalize_tts_provider(cfg.tts_provider)
+                if req_norm not in {"", "configured"}:
+                    enforce_provider_allowed(
+                        policy,
+                        capability="tts",
+                        provider=req_norm,
+                        allow_paid_inference=self._allow_paid_inference,
+                    )
+
     def _load_package_for_job(self, leased: LeasedJob) -> ProductionPackage:
         """Load immutable ProductionPackage (v1/v2) strictly bound to ProductionRun & Channel."""
         with session_scope(self._session_factory) as session:
@@ -343,8 +400,9 @@ class MediaRenderWorker:
             persisted_sha = persisted_pkg.canonical_sha256()
             payload_sha = payload_pkg.canonical_sha256()
             if not hmac.compare_digest(persisted_sha, payload_sha):
+                pkg_label = type(persisted_pkg).__name__
                 msg = (
-                    f"Conflicting ProductionPackageV1 digest for run {leased.production_run_id}: "
+                    f"Conflicting {pkg_label} digest for run {leased.production_run_id}: "
                     "job payload package differs from authoritative ProductionRun.production_package."
                 )
                 raise SecurityViolationError(
@@ -375,6 +433,8 @@ class MediaRenderWorker:
                 f"hard cap ({MAX_FILM_DURATION_SEC}s)."
             )
             raise ValidationGateError(msg)
+
+        self._enforce_package_narrator_provider(package, channel_config)
 
         if package.workspace_id != run_ws_id or package.workspace_id != leased.workspace_id:
             msg = (

@@ -1,17 +1,22 @@
 """Phase 4B single-laptop media render worker CLI entrypoint.
 
-Visual production & Admin Governance policy:
+Visual production, VoiceStudio capability probing & Duration policy:
 - Production worker ALWAYS uses a real visual provider (`sd_cpp`, `muapi`, `open_gen_ai`,
   `wan2gp`, `hybrid`, `veo`, `fal`, `pexels`, or `local_footage`) resolved from `--visuals` /
   `VISUAL_PROVIDER`, enforcing `allow_placeholder_visuals=False`.
 - Synthetic geometric placeholders are NEVER selected or silently fallen back to by this CLI.
+- Uses `FILM_DURATION_POLICY` (<= 300s hard cap with destination overrides `youtube_shorts: 60s`,
+  `instagram_reels: 90s`, `film: 300s`).
+- For VoiceStudio TTS, probes live capabilities (`/health`, `/openapi.json`, `/profiles`) at
+  startup, enables profile verification by default, and activates single-pass continuous
+  narration fallback automatically when persistent speaker profiles are unavailable.
 - When a channel has an Admin `ProviderPolicy` in PostgreSQL (`scripts/manage_provider_policy.py`),
   `MediaRenderWorker` enforces the Admin allowlist fail-closed before executing any job.
 
 Usage:
-    uv run --active python scripts/run_media_worker.py --once --visuals sd_cpp --tts voicestudio \
-        --trust-local-probe
-    uv run --active python scripts/run_media_worker.py --worker-id <UUID> --worker-token <TOKEN> \
+    uv run --active python scripts/run_media_worker.py --once --visuals sd_cpp --tts voicestudio \\
+        --tts-speed 0.94 --bgm-volume 0.10 --trust-local-probe
+    uv run --active python scripts/run_media_worker.py --worker-id <UUID> --worker-token <TOKEN> \\
         --visuals hybrid --tts voicestudio --aligner whisper
 """
 
@@ -38,11 +43,17 @@ from media_platform.adapters.media import (
     build_visual_adapter,
 )
 from media_platform.control.workers import WorkerRegistryService
+from media_platform.core.constants import MAX_FILM_DURATION_FLOAT
 from media_platform.core.errors import SecurityViolationError, ValidationGateError
 from media_platform.core.logging import get_logger
 from media_platform.core.visual_config import VisualProviderSettings
 from media_platform.ports.media import ForcedAlignmentPort, TTSProviderPort, VisualGeneratorPort
-from media_platform.production import MediaProductionPipeline
+from media_platform.production import (
+    FILM_DURATION_POLICY,
+    FFmpegAudioMixer,
+    MediaProductionPipeline,
+    ProductionDurationPolicy,
+)
 from media_platform.runtime import PlatformContainer
 from media_platform.worker import MediaRenderWorker, WorkerHardwareProbe, probe_worker_hardware
 
@@ -132,27 +143,100 @@ def register_or_resolve_local_worker(
     return wid, reg.bearer_token, True
 
 
-def _build_tts_adapter(args: argparse.Namespace, visual_cfg: VisualProviderSettings) -> TTSProviderPort:
+def build_worker_duration_policy(
+    max_duration_sec: float | None = None,
+) -> ProductionDurationPolicy:
+    """Build the worker's `FILM_DURATION_POLICY` (hard-bounded at <= 300.0 seconds)."""
+    if max_duration_sec is None:
+        return FILM_DURATION_POLICY
+    if max_duration_sec <= 0.0 or max_duration_sec > MAX_FILM_DURATION_FLOAT:
+        msg = (
+            f"--max-duration-sec must be in (0, {MAX_FILM_DURATION_FLOAT}], "
+            f"got {max_duration_sec}."
+        )
+        raise ValidationGateError(msg)
+    bounded_dest = {
+        k: min(v, max_duration_sec)
+        for k, v in FILM_DURATION_POLICY.destination_max_durations_sec.items()
+    }
+    return ProductionDurationPolicy(
+        max_total_duration_sec=max_duration_sec,
+        max_scene_duration_sec=min(FILM_DURATION_POLICY.max_scene_duration_sec, max_duration_sec),
+        max_scene_count=FILM_DURATION_POLICY.max_scene_count,
+        preflight_words_per_second=FILM_DURATION_POLICY.preflight_words_per_second,
+        destination_max_durations_sec=bounded_dest,
+    )
+
+
+def build_worker_tts_adapter(
+    args: argparse.Namespace,
+    visual_cfg: VisualProviderSettings,
+    *,
+    probe_voicestudio: bool = True,
+) -> tuple[TTSProviderPort, bool]:
+    """Construct the worker TTS adapter, probe VoiceStudio caps, and resolve single-pass mode."""
+    speed = max(0.5, min(2.0, float(getattr(args, "tts_speed", 0.94))))
+    explicit_single_pass = bool(getattr(args, "single_pass_narration", False))
+
     if args.tts == "voicestudio":
-        return VoiceStudioTTSAdapter(
+        verify_profiles = not bool(getattr(args, "skip_voice_profile_verify", False))
+        allow_alias = bool(getattr(args, "allow_unconditioned_alias", False))
+        adapter = VoiceStudioTTSAdapter(
             base_url=str(args.voicestudio_url or visual_cfg.voicestudio_base_url),
             model=str(args.voicestudio_model or visual_cfg.voicestudio_model),
             api_key=visual_cfg.voicestudio_api_key,
+            speed=speed,
+            seed=getattr(args, "voice_seed", None),
+            instructions=str(getattr(args, "voice_instructions", "") or ""),
+            allow_unconditioned_alias=allow_alias,
+            verify_profile_exists=verify_profiles,
         )
+        if probe_voicestudio:
+            caps = adapter.probe_capabilities()
+            logger.info(
+                "worker_voicestudio_capabilities_probed",
+                reachable=caps.reachable,
+                active_engine=caps.active_engine,
+                supports_seed=caps.supports_seed,
+                supports_instructions=caps.supports_instructions,
+                supports_persistent_profiles=caps.supports_persistent_profiles,
+                saved_profile_count=len(caps.available_profile_ids),
+            )
+            if not caps.reachable:
+                msg = (
+                    f"VoiceStudio server unreachable at {caps.base_url} during worker preflight. "
+                    "Start VoiceStudio before starting the worker."
+                )
+                raise ValidationGateError(msg)
+        use_single_pass = explicit_single_pass or adapter.requires_single_pass_narration
+        return adapter, use_single_pass
+
     if args.tts == "piper":
         if not args.piper_model:
             msg = "--piper-model is required when --tts=piper."
             raise SystemExit(msg)
-        return PiperTTSAdapter(model_path=Path(args.piper_model))
+        return (
+            PiperTTSAdapter(
+                model_path=Path(args.piper_model),
+                length_scale=round(1.0 / speed, 3),
+            ),
+            explicit_single_pass,
+        )
+
     if args.tts == "kokoro":
         if not args.kokoro_model or not args.kokoro_voices:
             msg = "--kokoro-model and --kokoro-voices are required when --tts=kokoro."
             raise SystemExit(msg)
-        return KokoroOnnxTTSAdapter(
-            model_path=Path(args.kokoro_model),
-            voices_path=Path(args.kokoro_voices),
+        return (
+            KokoroOnnxTTSAdapter(
+                model_path=Path(args.kokoro_model),
+                voices_path=Path(args.kokoro_voices),
+                speed=speed,
+            ),
+            explicit_single_pass,
         )
-    return SyntheticTTSAdapter()
+
+    return SyntheticTTSAdapter(), explicit_single_pass
 
 
 def _build_alignment_adapter(args: argparse.Namespace) -> ForcedAlignmentPort:
@@ -177,7 +261,9 @@ def _build_production_visual_adapter(
     if args.visual_local_dir:
         overrides["visual_local_dir"] = Path(args.visual_local_dir)
     visual_cfg = base_cfg.model_copy(update=overrides)
-    selected = (str(args.visuals) if args.visuals else (visual_cfg.visual_provider or "")).strip().lower()
+    selected = (
+        str(args.visuals) if args.visuals else (visual_cfg.visual_provider or "")
+    ).strip().lower()
     adapter = build_visual_adapter(
         provider=selected or None,
         settings=visual_cfg,
@@ -203,6 +289,12 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument("--poll-interval", type=float, default=2.0)
     parser.add_argument("--lease-seconds", type=int, default=180)
     parser.add_argument("--min-free-disk-gb", type=float, default=2.0)
+    parser.add_argument(
+        "--max-duration-sec",
+        type=float,
+        default=MAX_FILM_DURATION_FLOAT,
+        help="Maximum allowed film duration in seconds (default: 300.0; hard cap 300.0).",
+    )
     parser.add_argument("--no-qsv", action="store_true", help="Force libx264 instead of h264_qsv.")
     parser.add_argument(
         "--visuals",
@@ -217,8 +309,15 @@ def main(argv: Sequence[str] | None = None) -> int:
         choices=("voicestudio", "kokoro", "piper", "synthetic"),
         default="voicestudio",
     )
+    parser.add_argument("--tts-speed", type=float, default=0.94)
+    parser.add_argument("--bgm-volume", type=float, default=0.10)
     parser.add_argument("--voicestudio-url", default="")
     parser.add_argument("--voicestudio-model", default="")
+    parser.add_argument("--voice-seed", type=int, default=None)
+    parser.add_argument("--voice-instructions", default="")
+    parser.add_argument("--allow-unconditioned-alias", action="store_true")
+    parser.add_argument("--skip-voice-profile-verify", action="store_true")
+    parser.add_argument("--single-pass-narration", action="store_true")
     parser.add_argument("--piper-model", default="")
     parser.add_argument("--kokoro-model", default="")
     parser.add_argument("--kokoro-voices", default="")
@@ -240,6 +339,8 @@ def main(argv: Sequence[str] | None = None) -> int:
     if hasattr(signal, "SIGTERM"):
         signal.signal(signal.SIGTERM, _handle_signal)
 
+    duration_policy = build_worker_duration_policy(args.max_duration_sec)
+
     with PlatformContainer.from_settings(configure_structlog=True) as container:
         container.storage.ensure_bucket()
         scratch_dir = container.settings.scratch_dir.resolve()
@@ -249,6 +350,11 @@ def main(argv: Sequence[str] | None = None) -> int:
             args,
             app_env=container.settings.app_env,
             allow_paid_inference=container.settings.allow_paid_inference,
+        )
+        tts_adapter, use_single_pass = build_worker_tts_adapter(
+            args,
+            visual_cfg,
+            probe_voicestudio=True,
         )
 
         worker_id, bearer_token, newly_registered = register_or_resolve_local_worker(
@@ -271,13 +377,16 @@ def main(argv: Sequence[str] | None = None) -> int:
             selected_visual in {"muapi", "open_gen_ai"} and visual_cfg.muapi_mode != "t2i"
         )
         pipeline = MediaProductionPipeline(
-            tts=_build_tts_adapter(args, visual_cfg),
+            tts=tts_adapter,
             aligner=_build_alignment_adapter(args),
             visuals=visual_adapter,
             bgm=SyntheticBGMAdapter(),
             storage=container.storage,
+            duration_policy=duration_policy,
+            audio_mixer=FFmpegAudioMixer(bgm_volume=max(0.0, float(args.bgm_volume))),
             allow_placeholder_visuals=False,
             require_video_visuals=require_video,
+            continuous_narration_fallback=use_single_pass,
         )
         worker = MediaRenderWorker(
             worker_id=worker_id,
