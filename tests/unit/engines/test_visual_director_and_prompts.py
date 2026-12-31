@@ -386,13 +386,13 @@ def test_visual_director_sequential_batching_continuity_deterministic_ids_and_co
         episode_number=1,
         shots=(
             _make_shot(scene_index=0, prop_state="intact on floor", interaction_mode="untouched"),
-            _make_shot(scene_index=1, prop_state="handset lifted", interaction_mode="holding"),
+            _make_shot(scene_index=1, prop_state="handset lifted", interaction_mode="held"),
         ),
     )
     chunk2 = ShotPlanBatch(
         episode_number=1,
         shots=(
-            _make_shot(scene_index=2, prop_state="handset lifted", interaction_mode="holding"),
+            _make_shot(scene_index=2, prop_state="handset lifted", interaction_mode="held"),
         ),
     )
     fake_llm = _FakeStructuredLLM(
@@ -458,20 +458,20 @@ def test_visual_director_bounded_repair_exhaustion_unresolved_and_quota_propagat
                 prop_state="intact on floor",
                 wardrobe="bright red evening dress",
             ),
-            _make_shot(scene_index=1, prop_state="handset lifted", interaction_mode="holding"),
+            _make_shot(scene_index=1, prop_state="handset lifted", interaction_mode="held"),
         ),
     )
     fixed_chunk1 = ShotPlanBatch(
         episode_number=1,
         shots=(
             _make_shot(scene_index=0, prop_state="intact on floor"),
-            _make_shot(scene_index=1, prop_state="handset lifted", interaction_mode="holding"),
+            _make_shot(scene_index=1, prop_state="handset lifted", interaction_mode="held"),
         ),
     )
     chunk2 = ShotPlanBatch(
         episode_number=1,
         shots=(
-            _make_shot(scene_index=2, prop_state="handset lifted", interaction_mode="holding"),
+            _make_shot(scene_index=2, prop_state="handset lifted", interaction_mode="held"),
         ),
     )
     fake_repair_llm = _FakeStructuredLLM([bad_chunk1, fixed_chunk1, chunk2])
@@ -599,13 +599,13 @@ def test_prompt_compiler_determinism_content_and_scene_planner_integration() -> 
     s1 = _make_shot(
         scene_index=1,
         prop_state="handset lifted",
-        interaction_mode="holding",
+        interaction_mode="held",
         shot_id="cellar:ep1:s1:v1",
     )
     s2 = _make_shot(
         scene_index=2,
         prop_state="handset lifted",
-        interaction_mode="holding",
+        interaction_mode="held",
         shot_id="cellar:ep1:s2:v1",
     )
 
@@ -697,13 +697,13 @@ def test_fiction_engine_wires_visual_director_hash_cost_and_atomic_abort() -> No
         episode_number=1,
         shots=(
             _make_shot(scene_index=0, prop_state="intact on floor"),
-            _make_shot(scene_index=1, prop_state="handset lifted", interaction_mode="holding"),
+            _make_shot(scene_index=1, prop_state="handset lifted", interaction_mode="held"),
         ),
     )
     chunk2 = ShotPlanBatch(
         episode_number=1,
         shots=(
-            _make_shot(scene_index=2, prop_state="handset lifted", interaction_mode="holding"),
+            _make_shot(scene_index=2, prop_state="handset lifted", interaction_mode="held"),
         ),
     )
     fake_llm = _FakeStructuredLLM(
