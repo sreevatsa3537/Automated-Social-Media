@@ -312,6 +312,9 @@ def _build_chunk_user_prompt(
         req_rels = [
             r.model_dump(mode="json") for r in required_relations_by_scene.get(beat.scene_index, ())
         ]
+        eff_env = beat.environment_type or (cont.environment_type if cont else "")
+        eff_lighting = beat.lighting_override or (cont.lighting_override if cont else "")
+        eff_transition = beat.transition_reason or (cont.transition_reason if cont else "")
         beats_payload.append(
             {
                 "required_shot_id": shot_id,
@@ -330,10 +333,10 @@ def _build_chunk_user_prompt(
                 "location_description": (
                     beat.location_description or (cont.location_description if cont else "")
                 ),
-                "environment_type": beat.environment_type or (cont.environment_type if cont else ""),
+                "environment_type": eff_env,
                 "time_of_day": beat.time_of_day or (cont.time_of_day if cont else ""),
-                "lighting_override": beat.lighting_override or (cont.lighting_override if cont else ""),
-                "transition_reason": beat.transition_reason or (cont.transition_reason if cont else ""),
+                "lighting_override": eff_lighting,
+                "transition_reason": eff_transition,
                 "prop_changes": [pc.model_dump(mode="json") for pc in beat.prop_changes],
                 "active_props_in_scene": scene_props,
                 "allowed_environment_entities": sorted(env_entities_by_scene[beat.scene_index]),
@@ -393,7 +396,10 @@ class VisualDirector:
         max_schema_repairs: int = MAX_SCHEMA_REPAIR_ATTEMPTS,
     ) -> None:
         if max_shots_per_chunk < 1 or max_shots_per_chunk > MAX_SHOTS_PER_CHUNK:
-            msg = f"max_shots_per_chunk must be in 1..{MAX_SHOTS_PER_CHUNK}, got {max_shots_per_chunk}."
+            msg = (
+                f"max_shots_per_chunk must be in 1..{MAX_SHOTS_PER_CHUNK}, "
+                f"got {max_shots_per_chunk}."
+            )
             raise ValueError(msg)
         if max_semantic_repairs < 0 or max_semantic_repairs > 2:
             msg = f"max_semantic_repairs must be in 0..2, got {max_semantic_repairs}."

@@ -18,7 +18,6 @@ from media_platform.contracts import (
     AudioMixDirective,
     CameraComposition,
     CharacterBlocking,
-    NarratorVoiceConfig,
     ProductionPackageV1,
     ProductionPackageV2,
     PropPlacement,
