@@ -1,9 +1,10 @@
-"""Control Plane (KIOSK) - transactional job queue, workers, runs, approvals, and budgets."""
+"""Control Plane (KIOSK) - queue, workers, runs, approvals, provider policies, GC & budgets."""
 
 from media_platform.control.approvals import (
     ApprovalService,
     PublishBundle,
     compute_publish_bundle_sha256,
+    invalidate_active_approvals_in_session,
     sign_approval_record,
     verify_approval_signature,
 )
@@ -21,25 +22,39 @@ from media_platform.control.job_queue import (
     build_claim_next_job_query,
 )
 from media_platform.control.provider_policy import (
+    ALL_PRODUCTION_ALIGNERS,
+    ALL_PRODUCTION_LLM_PROVIDERS,
+    ALL_PRODUCTION_TTS_PROVIDERS,
+    ALL_PRODUCTION_VISUAL_PROVIDERS,
+    DEFAULT_PROVIDER_POLICY,
+    PAID_VISUAL_PROVIDERS,
     POLICY_CONFIG_KEY,
+    AllowedAlignerProvider,
+    AllowedLLMProvider,
+    AllowedTTSProvider,
+    AllowedVisualProvider,
     ProviderPolicy,
+    ProviderPolicyService,
+    VisualMode,
     enforce_provider_allowed,
 )
 from media_platform.control.runs import (
     ALLOWED_RUN_TRANSITIONS,
-    PublicationReceipt,
     ProductionRunLifecycleService,
     ProductionRunSnapshot,
+    PublicationReceipt,
     is_run_transition_allowed,
     validate_run_transition,
 )
 from media_platform.control.storage_gc import (
     ArtifactGarbageCollector,
-    StorageGCResult,
+    GarbageCollectionReport,
 )
 from media_platform.control.visual_references import PostgresVisualReferenceResolver
 from media_platform.control.workers import (
+    ALLOWED_WORKER_STATUS_TRANSITIONS,
     MIN_WORKER_TOKEN_LENGTH,
+    PERMANENTLY_REVOKED_TOKEN_HASH,
     SUPPORTED_PROTOCOL_VERSIONS,
     RegisteredWorker,
     WorkerRegistryService,
@@ -52,13 +67,26 @@ from media_platform.control.workers import (
 
 __all__ = [
     "ALLOWED_RUN_TRANSITIONS",
+    "ALLOWED_WORKER_STATUS_TRANSITIONS",
+    "ALL_PRODUCTION_ALIGNERS",
+    "ALL_PRODUCTION_LLM_PROVIDERS",
+    "ALL_PRODUCTION_TTS_PROVIDERS",
+    "ALL_PRODUCTION_VISUAL_PROVIDERS",
+    "DEFAULT_PROVIDER_POLICY",
     "MIN_LEASE_SECONDS",
     "MIN_WORKER_TOKEN_LENGTH",
+    "PAID_VISUAL_PROVIDERS",
+    "PERMANENTLY_REVOKED_TOKEN_HASH",
     "POLICY_CONFIG_KEY",
     "SUPPORTED_PROTOCOL_VERSIONS",
+    "AllowedAlignerProvider",
+    "AllowedLLMProvider",
+    "AllowedTTSProvider",
+    "AllowedVisualProvider",
     "ApprovalService",
     "ArtifactGarbageCollector",
     "BudgetPolicyEnforcer",
+    "GarbageCollectionReport",
     "InMemoryBudgetPolicyEnforcer",
     "InMemoryProductionCheckpointStore",
     "PostgresJobQueue",
@@ -67,10 +95,11 @@ __all__ = [
     "ProductionRunLifecycleService",
     "ProductionRunSnapshot",
     "ProviderPolicy",
+    "ProviderPolicyService",
     "PublicationReceipt",
     "PublishBundle",
     "RegisteredWorker",
-    "StorageGCResult",
+    "VisualMode",
     "WorkerRegistryService",
     "WorkerSnapshot",
     "build_claim_next_job_query",
@@ -78,6 +107,7 @@ __all__ = [
     "enforce_provider_allowed",
     "generate_worker_token",
     "hash_worker_token",
+    "invalidate_active_approvals_in_session",
     "is_run_transition_allowed",
     "normalize_capabilities",
     "sign_approval_record",
