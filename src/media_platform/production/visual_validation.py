@@ -8,10 +8,12 @@ Validates every scene visual BEFORE FFmpeg composition:
 4. Supports per-scene video enforcement (`required_video_scenes`) for `HYBRID_KEYFRAME_I2V` mode.
 5. Detects duplicate or near-identical assets across scenes via SHA-256, provider ID, and 64-bit
    perceptual dHash Hamming distance.
-6. Separates prompt/metadata keyword overlap (`evaluate_semantic_relevance`) from actual
-   pixel-level semantic auditing (`run_visual_semantic_audit`), marking runs `UNVERIFIED`
+6. Explicitly distinguishes stock/local asset-metadata matching (`asset_metadata`) from
+   generative prompt-echo coverage (`prompt_echo_only`) and true pixel semantic auditing
+   (`run_visual_semantic_audit`), keeping `pixel_semantics_verified=False` / `UNVERIFIED`
    when no real vision-capable reviewer is configured.
-7. Generates a continuity contact sheet PNG + structured JSON review manifest (zero `drawtext`).
+7. Generates a continuity contact sheet PNG with `setpts=PTS-STARTPTS` before `.ass` overlays
+   (zero `drawtext`) plus a structured JSON review manifest.
 """
 
 from __future__ import annotations
@@ -24,7 +26,7 @@ import subprocess
 import uuid
 from collections.abc import Collection, Sequence
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field
 
@@ -51,9 +53,11 @@ _SAMPLE_H = 112
 _FRAME_BYTES = _SAMPLE_W * _SAMPLE_H * 3
 _WORD_RE = re.compile(r"[a-z0-9]+")
 
+RelevanceEvidenceSource = Literal["asset_metadata", "prompt_echo_only", "none"]
+
 
 class SceneVisualValidationReport(BaseModel):
-    """Per-scene visual validation measurements and pass/fail findings."""
+    """Per-scene technical visual validation measurements and pass/fail findings."""
 
     model_config = ConfigDict(frozen=True, extra="forbid")
 
@@ -69,6 +73,8 @@ class SceneVisualValidationReport(BaseModel):
     horizontal_edge_energy: float = Field(ge=0.0)
     motion_score: float | None = Field(default=None, ge=0.0)
     semantic_relevance_score: float = Field(ge=0.0, le=1.0)
+    relevance_evidence_source: RelevanceEvidenceSource = "none"
+    pixel_semantics_verified: bool = False
     dhash_hex: str = ""
     passed: bool
     failures: tuple[str, ...] = Field(default_factory=tuple)
@@ -94,7 +100,7 @@ def run_visual_semantic_audit(
 ) -> VisualSemanticAuditReport:
     """Audit generated pixels against scene/location/time/lighting expectations.
 
-    Unlike `evaluate_semantic_relevance()` (prompt/metadata keyword overlap only), this function
+    Unlike `evaluate_metadata_relevance()` (prompt/metadata keyword overlap only), this function
     requires a real `VisualSemanticReviewerPort`. When none is configured, it returns
     `status="UNVERIFIED"` and keeps `human_review_required=True` rather than falsely claiming
     pixel correctness.
@@ -122,7 +128,7 @@ def run_visual_semantic_audit(
             human_review_required=True,
             scene_audits=audits,
             summary=(
-                "Prompt-metadata checks ran, but generated pixels are UNVERIFIED because no "
+                "Metadata/prompt checks ran, but generated pixels are UNVERIFIED because no "
                 "vision-capable reviewer was configured. Inspect visual_contact_sheet.png."
             ),
         )
@@ -147,7 +153,10 @@ def run_visual_semantic_audit(
         reviewer_backend=type(reviewer).__name__,
         human_review_required=human_req,
         scene_audits=tuple(audits_list),
-        summary=f"Visual semantic review completed with status={overall} across {len(audits_list)} scenes.",
+        summary=(
+            f"Visual semantic review completed with status={overall} "
+            f"across {len(audits_list)} scenes."
+        ),
     )
 
 
@@ -229,15 +238,22 @@ def _hamming_distance(a: int, b: int) -> int:
     return (a ^ b).bit_count()
 
 
-def evaluate_semantic_relevance(
+def evaluate_metadata_relevance(
     *,
     spec: SceneVisualPromptSpec,
     visual: SceneVisualResult,
-) -> float:
-    """Evaluate prompt/metadata keyword overlap (NOT pixel recognition)."""
+) -> tuple[float, RelevanceEvidenceSource]:
+    """Evaluate keyword coverage and explicitly report its evidence source (NOT pixel QA).
+
+    Returns `(score, evidence_source)`:
+    - `"asset_metadata"` for stock/local footage adapters (scored against returned clip tags/slug).
+    - `"prompt_echo_only"` for generative AI adapters where only prompt text was echoed back
+      (never proves pixel correctness — requires `run_visual_semantic_audit` with a real vision
+      reviewer or human contact-sheet review).
+    """
     expected = set(spec.expected_keywords)
     if not expected:
-        return 1.0
+        return 1.0, "none"
 
     meta = visual.provider_metadata
     if visual.source_provider in {"pexels_video", "local_footage_dir"}:
@@ -251,13 +267,25 @@ def evaluate_semantic_relevance(
             if isinstance(val_list, list):
                 parts.extend(str(item) for item in val_list)
         evidence_text = " ".join(parts).lower()
+        source: RelevanceEvidenceSource = "asset_metadata"
     else:
         evidence_text = f"{visual.prompt_used} {json.dumps(meta, default=str)}".lower()
+        source = "prompt_echo_only"
 
     evidence_tokens = set(_WORD_RE.findall(evidence_text))
     overlap = expected.intersection(evidence_tokens)
     denom = float(max(1, min(len(expected), 4)))
-    return round(min(1.0, len(overlap) / denom), 4)
+    return round(min(1.0, len(overlap) / denom), 4), source
+
+
+def evaluate_semantic_relevance(
+    *,
+    spec: SceneVisualPromptSpec,
+    visual: SceneVisualResult,
+) -> float:
+    """Backward-compatible wrapper returning metadata/prompt keyword overlap score only."""
+    score, _ = evaluate_metadata_relevance(spec=spec, visual=visual)
+    return score
 
 
 def _probe_asset_stream(
@@ -454,6 +482,8 @@ class VisualAssetValidator:
                         horizontal_flat_ratio=1.0,
                         horizontal_edge_energy=0.0,
                         semantic_relevance_score=0.0,
+                        relevance_evidence_source="none",
+                        pixel_semantics_verified=False,
                         passed=False,
                         failures=tuple(failures),
                     )
@@ -521,11 +551,11 @@ class VisualAssetValidator:
                             f"{self._min_video_motion_score})."
                         )
 
-            relevance = evaluate_semantic_relevance(spec=spec, visual=vis)
+            relevance, relevance_source = evaluate_metadata_relevance(spec=spec, visual=vis)
             if not self._allow_placeholder_visuals and relevance < self._min_semantic_relevance:
                 failures.append(
-                    f"Scene {vis.scene_index} semantic relevance ({relevance:.2f}) below "
-                    f"threshold ({self._min_semantic_relevance:.2f})."
+                    f"Scene {vis.scene_index} metadata/prompt keyword coverage ({relevance:.2f}, "
+                    f"source={relevance_source}) below threshold ({self._min_semantic_relevance:.2f})."
                 )
 
             if not self._allow_placeholder_visuals:
@@ -571,6 +601,8 @@ class VisualAssetValidator:
                     horizontal_edge_energy=edge_energy,
                     motion_score=motion_score,
                     semantic_relevance_score=relevance,
+                    relevance_evidence_source=relevance_source,
+                    pixel_semantics_verified=False,
                     dhash_hex=f"{dhash_int:016x}",
                     passed=len(failures) == 0,
                     failures=tuple(failures),
@@ -652,8 +684,8 @@ def generate_visual_contact_sheet(
 ) -> Path:
     """Render an annotated continuity contact sheet PNG + optional JSON review sidecar.
 
-    Uses sanitized `.ass` overlays (never FFmpeg `drawtext`) so scene index, location,
-    time of day, description, and validation status are visible directly on each row.
+    Normalizes tiled frame PTS with `setpts=PTS-STARTPTS` before sanitized `.ass` overlays
+    (never FFmpeg `drawtext`) so row labels always render cleanly regardless of source clip PTS.
     """
     if not visual_results:
         msg = "Cannot generate contact sheet with zero scene visuals."
@@ -699,7 +731,8 @@ def generate_visual_contact_sheet(
                     f"[{idx}:v]fps={sample_fps:.4f},"
                     f"scale={cell_width}:{cell_height}:force_original_aspect_ratio=increase,"
                     f"crop={cell_width}:{cell_height},"
-                    f"tile={frames_per_scene}x1:padding=4:margin=4:color=0x111111"
+                    f"tile={frames_per_scene}x1:padding=4:margin=4:color=0x111111,"
+                    "setpts=PTS-STARTPTS"
                 )
             else:
                 cmd.extend(["-loop", "1", "-t", "1", "-i", str(vis.asset_path.resolve())])
@@ -707,7 +740,8 @@ def generate_visual_contact_sheet(
                     f"[{idx}:v]fps={frames_per_scene + 1},"
                     f"scale={cell_width}:{cell_height}:force_original_aspect_ratio=increase,"
                     f"crop={cell_width}:{cell_height},"
-                    f"tile={frames_per_scene}x1:padding=4:margin=4:color=0x111111"
+                    f"tile={frames_per_scene}x1:padding=4:margin=4:color=0x111111,"
+                    "setpts=PTS-STARTPTS"
                 )
 
             loc_label = spec.location_id if spec and spec.location_id else "unspecified"
@@ -716,6 +750,7 @@ def generate_visual_contact_sheet(
             desc_label = spec.scene_description[:56] if spec else vis.prompt_used[:56]
             tech_status = "PASS" if (vrep is None or vrep.passed) else "FAIL"
             sem_status = saudit.status if saudit is not None else "UNVERIFIED"
+            rel_source = vrep.relevance_evidence_source if vrep is not None else "none"
 
             review_rows.append(
                 {
@@ -724,9 +759,15 @@ def generate_visual_contact_sheet(
                     "location_id": loc_label,
                     "environment_type": env_label,
                     "time_of_day": time_label,
-                    "expected_visual_description": spec.scene_description if spec else vis.prompt_used,
+                    "expected_visual_description": (
+                        spec.scene_description if spec else vis.prompt_used
+                    ),
                     "asset_path": str(vis.asset_path),
                     "technical_validation": tech_status,
+                    "relevance_evidence_source": rel_source,
+                    "pixel_semantics_verified": bool(
+                        saudit is not None and saudit.status == "VERIFIED_PASS"
+                    ),
                     "semantic_audit_status": sem_status,
                 }
             )

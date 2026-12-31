@@ -7,7 +7,7 @@ Enforces:
 - Prop continuity ledger (no unintroduced props or unexplained prop state/location changes).
 - Visual continuity locks (unmotivated location/environment/time transitions, exterior drift
   inside locked interiors, daylight drift inside locked nighttime worlds).
-- Hard 300-second maximum film duration ceiling and per-beat duration ceiling (<=30s).
+- Per-beat duration bounds (<= 30s) and hard 300-second maximum film duration ceiling.
 """
 
 from __future__ import annotations
@@ -91,6 +91,7 @@ _DAYLIGHT_DRIFT_RE = re.compile(
 
 _WORD_RE = re.compile(r"[A-Za-z0-9']+")
 _ALLOWED_SPEAKING_KNOWLEDGE = frozenset({EpistemicState.KNOWS, EpistemicState.SUSPECTS})
+_MAX_BEAT_DURATION_SEC = 30.0
 
 
 def _count_words(text: str) -> int:
@@ -108,7 +109,7 @@ class ValidatorConfig:
     words_per_second: float = 2.75
     min_duration_sec: float = 28.0
     max_duration_sec: float = 62.0
-    max_beat_duration_sec: float = 30.0
+    max_beat_duration_sec: float = _MAX_BEAT_DURATION_SEC
     strict_causal_validation: bool = False
 
     @classmethod
@@ -133,7 +134,7 @@ class ValidatorConfig:
             words_per_second=wps,
             min_duration_sec=min_dur,
             max_duration_sec=max_dur,
-            max_beat_duration_sec=min(30.0, float(bounded_max)),
+            max_beat_duration_sec=_MAX_BEAT_DURATION_SEC,
             strict_causal_validation=strict_causal_validation,
         )
 
@@ -428,7 +429,7 @@ class DeterministicContinuityValidator:
         cliche_hits: list[str] = []
         epistemic_checks = 0
 
-        # 1. Contiguous scene indexing
+        # 1. Contiguous scene indexing & per-beat spoken duration ceiling (<= 30s)
         expected_indices = list(range(len(draft.beats)))
         actual_indices = [b.scene_index for b in draft.beats]
         if actual_indices != expected_indices:
@@ -442,6 +443,22 @@ class DeterministicContinuityValidator:
                     repair_hint="Renumber script beats sequentially starting at scene_index=0.",
                 )
             )
+
+        for beat in draft.beats:
+            beat_est_sec = round(_count_words(beat.narration_text) / self._cfg.words_per_second, 2)
+            if beat_est_sec > self._cfg.max_beat_duration_sec:
+                violations.append(
+                    ContinuityViolation(
+                        code="BEAT_DURATION_EXCEEDED",
+                        severity="ERROR",
+                        scene_index=beat.scene_index,
+                        message=(
+                            f"Beat {beat.scene_index} estimated spoken duration ({beat_est_sec}s) "
+                            f"exceeds per-beat limit ({self._cfg.max_beat_duration_sec}s)."
+                        ),
+                        repair_hint="Split long beat narration across two shorter scenes.",
+                    )
+                )
 
         # 2. Hook strength & opening envelope
         hook_words = _count_words(draft.hook_line)
@@ -469,33 +486,11 @@ class DeterministicContinuityValidator:
                 )
             )
 
-        # 3. Total word count, per-beat duration ceiling, pacing bounds, and hard 300s ceiling
+        # 3. Total word count, pacing bounds, and hard 300s ceiling
         full_narration = " ".join(b.narration_text for b in draft.beats)
         word_count = _count_words(full_narration)
         est_duration = round(word_count / self._cfg.words_per_second, 2)
         hard_series_cap = float(min(MAX_FILM_DURATION_SEC, snapshot.max_film_duration_sec))
-        max_beat_cap = min(self._cfg.max_beat_duration_sec, hard_series_cap)
-
-        for beat in draft.beats:
-            beat_words = _count_words(beat.narration_text)
-            beat_est_sec = round(beat_words / self._cfg.words_per_second, 2)
-            if beat_est_sec > max_beat_cap:
-                violations.append(
-                    ContinuityViolation(
-                        code="BEAT_DURATION_EXCEEDED",
-                        severity="ERROR",
-                        scene_index=beat.scene_index,
-                        message=(
-                            f"Beat {beat.scene_index} narration ({beat_words} words, "
-                            f"~{beat_est_sec}s) exceeds per-scene ceiling ({max_beat_cap:.1f}s)."
-                        ),
-                        repair_hint=(
-                            f"Split or trim beat {beat.scene_index} narration below "
-                            f"{int(max_beat_cap)}s."
-                        ),
-                    )
-                )
-
         if est_duration > hard_series_cap or draft.target_duration_sec > hard_series_cap:
             violations.append(
                 ContinuityViolation(
@@ -565,7 +560,7 @@ class DeterministicContinuityValidator:
                     )
                 )
 
-        # 5. Fact catalog consistency
+        # 5. Fact catalog consistency (existing + new facts in this episode)
         known_facts = set(snapshot.facts.keys())
         new_fact_keys: set[str] = set()
         for nf in draft.new_facts:

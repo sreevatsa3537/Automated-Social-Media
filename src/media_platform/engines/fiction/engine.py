@@ -18,6 +18,7 @@ from media_platform.contracts.production_package import (
     SceneDirective,
     SceneDirectiveV2,
     TimeOfDay,
+    VisualContinuitySpec,
 )
 from media_platform.core.constants import MAX_FILM_DURATION_SEC
 from media_platform.core.errors import ValidationGateError
@@ -44,7 +45,6 @@ logger = get_logger(__name__)
 
 MAX_SCRIPT_REVISIONS = 2  # Hard cap per Risk Register R-03
 _ZERO_USD = Decimal("0.000000")
-_VOICESTUDIO_FOREIGN_PREFIXES = ("kokoro_", "piper_")
 
 
 def _build_episode_system_prompt(
@@ -180,33 +180,45 @@ def _resolve_locked_voice_id(snapshot: StoryBibleSnapshot, draft: EpisodeScriptD
     return draft.voice_id.strip()
 
 
+def _is_voice_compatible_with_provider(voice_id: str, tts_provider: str) -> bool:
+    """Avoid injecting legacy Kokoro/Piper character voice defaults into VoiceStudio packages."""
+    norm_provider = tts_provider.strip().lower()
+    lowered_vid = voice_id.strip().lower()
+    if not lowered_vid:
+        return False
+    if norm_provider in {"voicestudio", "local_voicestudio_tts"}:
+        return not lowered_vid.startswith(("kokoro_", "piper_"))
+    return True
+
+
 def _build_character_voices(
     *,
     snapshot: StoryBibleSnapshot,
     draft: EpisodeScriptDraft,
     narrator_cfg: NarratorVoiceConfig,
 ) -> dict[str, NarratorVoiceConfig]:
-    """Build compatible per-character voice configs for non-narrator speaking beats."""
-    provider = narrator_cfg.tts_provider.strip().lower()
-    speakers = {b.speaker.strip() for b in draft.beats if b.speaker.strip().upper() != "NARRATOR"}
-    char_voices: dict[str, NarratorVoiceConfig] = {}
-    for cname in sorted(speakers):
-        profile = snapshot.characters.get(cname)
-        if profile is None:
+    """Compile distinct character voice configs for speaking characters when compatible."""
+    speaking_names = {
+        b.speaker.strip() for b in draft.beats if b.speaker.strip().upper() != "NARRATOR"
+    }
+    character_voices: dict[str, NarratorVoiceConfig] = {}
+    for cname in sorted(speaking_names):
+        char = snapshot.characters.get(cname)
+        if char is None:
             continue
-        char_vid = profile.voice_id.strip()
-        if not char_vid or char_vid == narrator_cfg.voice_profile_id:
+        c_vid = char.voice_id.strip()
+        if not c_vid or c_vid == narrator_cfg.voice_profile_id:
             continue
-        if provider == "voicestudio" and char_vid.lower().startswith(_VOICESTUDIO_FOREIGN_PREFIXES):
+        if not _is_voice_compatible_with_provider(c_vid, narrator_cfg.tts_provider):
             continue
-        char_voices[cname] = NarratorVoiceConfig(
+        character_voices[cname] = NarratorVoiceConfig(
             tts_provider=narrator_cfg.tts_provider,
             tts_model=narrator_cfg.tts_model,
-            voice_profile_id=char_vid,
+            voice_profile_id=c_vid,
             voice_seed=narrator_cfg.voice_seed,
-            voice_instructions=narrator_cfg.voice_instructions,
+            voice_instructions="",
         )
-    return char_voices
+    return character_voices
 
 
 def compile_production_package(
@@ -219,13 +231,11 @@ def compile_production_package(
     """Compile a validated EpisodeScriptDraft into ProductionPackageV1 or ProductionPackageV2.
 
     - Series-level `narrator_voice_profile_id` ALWAYS takes precedence over LLM `draft.voice_id`.
-    - Emits `ProductionPackageV2` whenever ANY of the following holds:
-      `emit_v2=True`, a `VisualContinuitySpec` is active, any series narrator configuration is
-      persisted (`narrator_tts_provider`, `narrator_tts_model`, `narrator_voice_profile_id`,
-      `voice_seed`, `voice_instructions`), `max_film_duration_sec < 300`, or
-      `target_duration_sec != 60`.
-    - Preserves `ProductionPackageV1` ONLY for legacy snapshots carrying none of those V2
-      configurations so existing V1 canonical hashes stay 100% backward compatible.
+    - Emits `ProductionPackageV2` whenever ANY narrator lock, custom duration configuration,
+      or `VisualContinuitySpec` is active (or `emit_v2=True`), preventing unintended V1
+      downgrades that would discard narrator or duration settings.
+    - Preserves `ProductionPackageV1` for legacy snapshots without V2 settings so existing V1
+      canonical hashes and callers stay 100% backward compatible.
     """
     locked_voice_id = _resolve_locked_voice_id(snapshot, draft)
     ep_outline = snapshot.outlines.get(draft.episode_number)
@@ -234,23 +244,22 @@ def compile_production_package(
         or (ep_outline.visual_continuity_override if ep_outline is not None else None)
         or snapshot.visual_continuity
     )
-    has_series_narrator_cfg = bool(
+    has_narrator_config = bool(
         (snapshot.narrator_voice_profile_id and snapshot.narrator_voice_profile_id.strip())
         or (snapshot.narrator_tts_provider and snapshot.narrator_tts_provider.strip())
         or (snapshot.narrator_tts_model and snapshot.narrator_tts_model.strip())
         or snapshot.voice_seed is not None
         or snapshot.voice_instructions.strip()
     )
-    outline_target = ep_outline.target_duration_sec if ep_outline is not None else 60
-    has_custom_duration_cfg = (
-        snapshot.max_film_duration_sec < MAX_FILM_DURATION_SEC
+    has_duration_config = (
+        snapshot.max_film_duration_sec != MAX_FILM_DURATION_SEC
         or draft.target_duration_sec != 60
-        or outline_target != 60
+        or (ep_outline is not None and ep_outline.target_duration_sec != 60)
     )
     should_emit_v2 = (
         bool(emit_v2)
         if emit_v2 is not None
-        else (active_bible is not None or has_series_narrator_cfg or has_custom_duration_cfg)
+        else (active_bible is not None or has_narrator_config or has_duration_config)
     )
 
     if not should_emit_v2:
@@ -297,12 +306,12 @@ def compile_production_package(
             ),
         )
 
-    resolved_bible = None
     prop_ledger: dict[str, PropRecord] = {p.prop_id: p for p in draft.initial_props}
+    resolved_bible: VisualContinuitySpec | None = None
     cur_loc = ""
     cur_loc_desc = ""
-    cur_env: EnvironmentType = "interior"
-    cur_time: TimeOfDay = "night"
+    cur_env: EnvironmentType | None = None
+    cur_time: TimeOfDay | None = None
 
     if active_bible is not None:
         cur_loc = active_bible.primary_location_id
@@ -326,32 +335,32 @@ def compile_production_package(
 
     v2_scenes: list[SceneDirectiveV2] = []
     for beat in draft.beats:
+        if beat.location_id.strip():
+            cur_loc = beat.location_id.strip()
+        if beat.location_description.strip():
+            cur_loc_desc = beat.location_description.strip()
+        if beat.environment_type is not None:
+            cur_env = beat.environment_type
+        if beat.time_of_day is not None:
+            cur_time = beat.time_of_day
+
+        for pchange in beat.prop_changes:
+            if pchange.prop_id in prop_ledger:
+                existing_p = prop_ledger[pchange.prop_id]
+                prop_ledger[pchange.prop_id] = existing_p.model_copy(
+                    update={
+                        "state": pchange.new_state,
+                        "location_id": pchange.new_location_id or existing_p.location_id,
+                        "holder": (
+                            pchange.new_holder
+                            if pchange.new_holder is not None
+                            else existing_p.holder
+                        ),
+                    }
+                )
+
         continuity_meta: SceneContinuityMetadata | None = None
-        if resolved_bible is not None:
-            if beat.location_id.strip():
-                cur_loc = beat.location_id.strip()
-            if beat.location_description.strip():
-                cur_loc_desc = beat.location_description.strip()
-            if beat.environment_type is not None:
-                cur_env = beat.environment_type
-            if beat.time_of_day is not None:
-                cur_time = beat.time_of_day
-
-            for pchange in beat.prop_changes:
-                if pchange.prop_id in prop_ledger:
-                    existing_p = prop_ledger[pchange.prop_id]
-                    prop_ledger[pchange.prop_id] = existing_p.model_copy(
-                        update={
-                            "state": pchange.new_state,
-                            "location_id": pchange.new_location_id or existing_p.location_id,
-                            "holder": (
-                                pchange.new_holder
-                                if pchange.new_holder is not None
-                                else existing_p.holder
-                            ),
-                        }
-                    )
-
+        if cur_loc and cur_env is not None and cur_time is not None:
             scene_props = tuple(
                 PropStateSnapshot(
                     prop_id=p.prop_id,
@@ -363,6 +372,7 @@ def compile_production_package(
                 for p in prop_ledger.values()
                 if p.location_id == cur_loc or p.holder in beat.characters_present
             )
+            ref_assets = resolved_bible.reference_asset_ids if resolved_bible is not None else ()
             continuity_meta = SceneContinuityMetadata(
                 location_id=cur_loc,
                 location_description=cur_loc_desc,
@@ -375,15 +385,27 @@ def compile_production_package(
                 reference_scene_index=(
                     0 if beat.scene_index > 0 and not beat.transition_reason else None
                 ),
-                reference_asset_ids=resolved_bible.reference_asset_ids,
+                reference_asset_ids=ref_assets,
             )
+
+        visual_prompt_text = beat.visual_prompt
+        if resolved_bible is None:
+            signatures = [
+                f"{cname} ({snapshot.characters[cname].visual_signature})"
+                for cname in beat.characters_present
+                if cname in snapshot.characters
+            ]
+            if signatures:
+                visual_prompt_text = (
+                    f"{beat.visual_prompt} | Consistency cues: {'; '.join(signatures)}"[:1200]
+                )
 
         v2_scenes.append(
             SceneDirectiveV2(
                 scene_index=beat.scene_index,
                 speaker=beat.speaker,
                 narration_text=beat.narration_text,
-                visual_prompt=beat.visual_prompt,
+                visual_prompt=visual_prompt_text,
                 camera_motion=beat.camera_motion,
                 transition_in=beat.transition_in,
                 min_duration_sec=beat.target_duration_sec,
@@ -400,7 +422,7 @@ def compile_production_package(
         voice_seed=snapshot.voice_seed,
         voice_instructions=snapshot.voice_instructions,
     )
-    char_voices = _build_character_voices(
+    character_voices = _build_character_voices(
         snapshot=snapshot,
         draft=draft,
         narrator_cfg=narrator_cfg,
@@ -419,7 +441,7 @@ def compile_production_package(
             subtitle_margin_v=max(420, subtitle_margin_v),
         ),
         narrator=narrator_cfg,
-        character_voices=char_voices,
+        character_voices=character_voices,
         visual_continuity=resolved_bible,
         target_duration_sec=target_dur,
         max_film_duration_sec=max_dur,
@@ -543,6 +565,11 @@ class FictionEngine:
             )
             raise ValidationGateError(msg)
 
+        use_duration_validator = (
+            target_duration_sec is not None
+            or snapshot.visual_continuity is not None
+            or (outline is not None and outline.target_duration_sec != 60)
+        )
         validator = self._validator or (
             DeterministicContinuityValidator(
                 ValidatorConfig.for_target_duration(
@@ -551,11 +578,7 @@ class FictionEngine:
                     strict_causal_validation=snapshot.visual_continuity is not None,
                 )
             )
-            if (
-                target_duration_sec is not None
-                or resolved_target != 60
-                or snapshot.visual_continuity is not None
-            )
+            if use_duration_validator
             else DeterministicContinuityValidator()
         )
 

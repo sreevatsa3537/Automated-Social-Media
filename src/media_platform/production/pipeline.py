@@ -17,16 +17,21 @@ from media_platform.contracts.asset_manifest import (
     RenderSpec,
     derive_deterministic_artifact_id,
 )
-from media_platform.contracts.production_package import ProductionPackage
+from media_platform.contracts.production_package import (
+    NarratorVoiceConfig,
+    ProductionPackage,
+)
 from media_platform.core.config import safe_resolve_path
 from media_platform.core.constants import MAX_FILM_DURATION_FLOAT
-from media_platform.core.errors import SecurityViolationError
+from media_platform.core.errors import SecurityViolationError, ValidationGateError
 from media_platform.core.logging import bind_log_context, get_logger
 from media_platform.ports.media import (
     BGMProviderPort,
+    ConfigurableTTSProviderPort,
     ForcedAlignmentPort,
     SceneVisualPromptSpec,
     SceneVisualResult,
+    SpeechSynthesisResult,
     TTSProviderPort,
     VisualGeneratorPort,
     VisualMediaType,
@@ -50,7 +55,7 @@ from media_platform.production.planner import ScenePlanner, resolve_scene_timing
 from media_platform.production.policy import DEFAULT_DURATION_POLICY, ProductionDurationPolicy
 from media_platform.production.qa import TechnicalQAGate
 from media_platform.production.renderer import FFmpegRenderer
-from media_platform.production.schemas import ProductionResult
+from media_platform.production.schemas import PlannedScene, ProductionResult, SceneBuildPlan
 from media_platform.production.subtitles import compile_ass_subtitles
 from media_platform.production.visual_validation import (
     VisualAssetValidator,
@@ -82,6 +87,17 @@ def _visual_adapter_accepts_reference_image(adapter: VisualGeneratorPort) -> boo
     except (TypeError, ValueError):
         return False
     return "reference_image_path" in sig.parameters
+
+
+def _resolve_scene_voice_config(
+    plan: SceneBuildPlan,
+    scene: PlannedScene,
+) -> NarratorVoiceConfig | None:
+    """Select character-specific voice when speaker differs from NARRATOR, else locked narrator."""
+    speaker_key = scene.speaker.strip()
+    if speaker_key.upper() != "NARRATOR" and speaker_key in plan.character_voices:
+        return plan.character_voices[speaker_key]
+    return plan.narrator
 
 
 class MediaProductionPipeline:
@@ -134,6 +150,30 @@ class MediaProductionPipeline:
     @property
     def duration_policy(self) -> ProductionDurationPolicy:
         return self._duration_policy
+
+    def _synthesize_with_resolved_voice(
+        self,
+        *,
+        text: str,
+        fallback_voice_id: str,
+        voice_config: NarratorVoiceConfig | None,
+        output_path: Path,
+    ) -> SpeechSynthesisResult:
+        """Propagate full `NarratorVoiceConfig` to configurable adapters, else pass voice_id."""
+        if voice_config is not None and isinstance(self._tts, ConfigurableTTSProviderPort):
+            return self._tts.synthesize_with_config(
+                text=text,
+                voice_config=voice_config,
+                output_path=output_path,
+            )
+        effective_voice_id = (
+            voice_config.voice_profile_id if voice_config is not None else fallback_voice_id
+        )
+        return self._tts.synthesize(
+            text=text,
+            voice_id=effective_voice_id,
+            output_path=output_path,
+        )
 
     def _upload_content_addressed_verified(
         self,
@@ -221,23 +261,45 @@ class MediaProductionPipeline:
             manifest_inputs: list[AssetInputRecord] = []
             uploaded_refs: list[ArtifactRef] = []
 
-            # 2. Synthesize narration (per-scene with locked profile, or single-pass fallback)
+            # 2. Synthesize narration (per-scene with locked voice config, or single-pass fallback)
             scene_wav_paths: list[Path] = []
             voice_durations: list[float] = []
             scene_word_timings: list[tuple[WordTiming, ...]] = []
 
+            scene_voice_configs = [_resolve_scene_voice_config(plan, s) for s in plan.scenes]
+            distinct_voice_ids = {
+                (cfg.voice_profile_id if cfg is not None else plan.voice_id)
+                for cfg in scene_voice_configs
+            }
+            adapter_requires_single_pass = bool(
+                getattr(self._tts, "requires_single_pass_narration", False)
+            )
             use_single_pass = (
-                self._continuous_narration_fallback
-                or bool(getattr(self._tts, "requires_single_pass_narration", False))
+                self._continuous_narration_fallback or adapter_requires_single_pass
             ) and len(plan.scenes) > 1
+
+            if use_single_pass and len(distinct_voice_ids) > 1:
+                if adapter_requires_single_pass:
+                    msg = (
+                        "Multi-character voice casting requires persistent TTS profiles; "
+                        "single-pass narration fallback cannot switch speakers mid-track."
+                    )
+                    raise ValidationGateError(
+                        msg,
+                        context={"distinct_voice_count": len(distinct_voice_ids)},
+                    )
+                # Explicit continuous fallback flag is bypassed when multiple distinct character
+                # voices are explicitly configured so each speaker retains their own voice.
+                use_single_pass = False
 
             if use_single_pass:
                 _check_cancel(cancellation_token, "tts_single_pass")
                 full_text = " ".join(s.narration_text for s in plan.scenes)
                 full_wav = safe_resolve_path(resolved_work, "tts/full_narration.wav")
-                full_tts_res = self._tts.synthesize(
+                full_tts_res = self._synthesize_with_resolved_voice(
                     text=full_text,
-                    voice_id=plan.voice_id,
+                    fallback_voice_id=plan.voice_id,
+                    voice_config=scene_voice_configs[0],
                     output_path=full_wav,
                 )
                 _check_cancel(cancellation_token, "align_single_pass")
@@ -327,14 +389,15 @@ class MediaProductionPipeline:
                         )
                     )
             else:
-                for scene in plan.scenes:
+                for scene, voice_cfg in zip(plan.scenes, scene_voice_configs, strict=True):
                     _check_cancel(cancellation_token, f"tts_scene_{scene.scene_index}")
                     wav_path = safe_resolve_path(
                         resolved_work, f"tts/scene_{scene.scene_index:02d}.wav"
                     )
-                    tts_res = self._tts.synthesize(
+                    tts_res = self._synthesize_with_resolved_voice(
                         text=scene.narration_text,
-                        voice_id=plan.voice_id,
+                        fallback_voice_id=plan.voice_id,
+                        voice_config=voice_cfg,
                         output_path=wav_path,
                     )
                     _check_cancel(cancellation_token, f"tts_post_scene_{scene.scene_index}")
@@ -746,6 +809,7 @@ class MediaProductionPipeline:
                 expected_fps=plan.fps,
                 target_lufs=plan.target_lufs,
                 max_duration_sec=effective_max_dur,
+                target_duration_sec=plan.target_duration_sec,
                 strict=True,
                 cancellation_token=cancellation_token,
             )

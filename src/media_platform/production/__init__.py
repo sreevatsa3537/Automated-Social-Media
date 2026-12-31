@@ -54,9 +54,11 @@ from media_platform.production.subtitles import (
     sanitize_ass_text,
 )
 from media_platform.production.visual_validation import (
+    RelevanceEvidenceSource,
     SceneVisualValidationReport,
     VisualAssetValidator,
     VisualValidationSummary,
+    evaluate_metadata_relevance,
     evaluate_semantic_relevance,
     generate_visual_contact_sheet,
     run_visual_semantic_audit,
@@ -80,6 +82,7 @@ __all__ = [
     "ProductionCancelledError",
     "ProductionDurationPolicy",
     "ProductionResult",
+    "RelevanceEvidenceSource",
     "RenderResult",
     "SceneBuildPlan",
     "ScenePlanner",
@@ -93,6 +96,7 @@ __all__ = [
     "compile_ass_subtitles",
     "compute_xfade_offsets",
     "detect_ffmpeg_version",
+    "evaluate_metadata_relevance",
     "evaluate_semantic_relevance",
     "format_ass_timestamp",
     "generate_visual_contact_sheet",

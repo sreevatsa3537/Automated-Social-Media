@@ -167,17 +167,18 @@ class ScenePlanner:
             else:
                 trans_sec = round(min(self._default_transition_sec, scene.min_duration_sec * 0.25), 3)
 
-            continuity = scene.continuity if isinstance(scene, SceneDirectiveV2) else None
+            is_v2_scene = isinstance(scene, SceneDirectiveV2)
             planned_scenes.append(
                 PlannedScene(
                     scene_index=scene.scene_index,
+                    speaker=scene.speaker if is_v2_scene else "NARRATOR",
                     narration_text=scene.narration_text.strip(),
                     visual_prompt=scene.visual_prompt.strip(),
                     camera_motion=scene.camera_motion,
                     transition_in=scene.transition_in,
                     min_duration_sec=scene.min_duration_sec,
                     transition_duration_sec=trans_sec,
-                    continuity=continuity,
+                    continuity=scene.continuity if is_v2_scene else None,
                 )
             )
 
@@ -202,6 +203,7 @@ class ScenePlanner:
             fps=self._fps,
             voice_id=voice_id,
             narrator=package.narrator if is_v2 else None,
+            character_voices=dict(package.character_voices) if is_v2 else {},
             visual_continuity=package.visual_continuity if is_v2 else None,
             target_duration_sec=package.target_duration_sec if is_v2 else None,
             max_film_duration_sec=max_film_dur,

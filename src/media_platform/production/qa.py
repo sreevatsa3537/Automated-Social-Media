@@ -165,6 +165,7 @@ class TechnicalQAGate:
         expected_fps: int = 30,
         target_lufs: float = -14.0,
         max_duration_sec: float | None = None,
+        target_duration_sec: int | None = None,
     ) -> TechnicalQAReport:
         """Apply deterministic QA pass/fail thresholds including hard <=300s duration limit."""
         failures: list[str] = []
@@ -212,6 +213,15 @@ class TechnicalQAGate:
                     f"Rendered duration (video={video_dur:.3f}s, audio={audio_dur:.3f}s) "
                     f"exceeds maximum allowed duration ({effective_max_dur:.3f}s)."
                 )
+            elif target_duration_sec is not None and target_duration_sec > 0:
+                drift_ratio = abs(video_dur - float(target_duration_sec)) / float(
+                    target_duration_sec
+                )
+                if drift_ratio > 0.30:
+                    warnings.append(
+                        f"Rendered duration ({video_dur:.2f}s) drifted >30% from "
+                        f"target_duration_sec ({target_duration_sec}s)."
+                    )
             if av_delta_ms >= self._max_av_sync_delta_ms:
                 failures.append(
                     f"A/V sync delta {av_delta_ms:.2f}ms exceeds limit "
@@ -269,6 +279,7 @@ class TechnicalQAGate:
         expected_fps: int = 30,
         target_lufs: float = -14.0,
         max_duration_sec: float | None = None,
+        target_duration_sec: int | None = None,
         strict: bool = True,
         cancellation_token: CancellationToken | None = None,
     ) -> TechnicalQAReport:
@@ -340,6 +351,7 @@ class TechnicalQAGate:
             expected_fps=expected_fps,
             target_lufs=target_lufs,
             max_duration_sec=max_duration_sec,
+            target_duration_sec=target_duration_sec,
         )
         logger.info(
             "technical_qa_completed",
@@ -347,6 +359,7 @@ class TechnicalQAGate:
             av_sync_delta_ms=report.av_sync_delta_ms,
             integrated_lufs=report.integrated_lufs,
             failures=list(report.failures),
+            warnings=list(report.warnings),
         )
         if strict and not report.passed:
             msg = f"TechnicalQAGate failed: {'; '.join(report.failures)}"

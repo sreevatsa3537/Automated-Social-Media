@@ -28,6 +28,7 @@ class PlannedScene(BaseModel):
     model_config = ConfigDict(frozen=True, extra="forbid")
 
     scene_index: int = Field(ge=0)
+    speaker: str = Field(default="NARRATOR", min_length=1, max_length=120)
     narration_text: str = Field(min_length=1, max_length=1200)
     visual_prompt: str = Field(min_length=1, max_length=1200)
     camera_motion: Literal["static", "zoom_in", "zoom_out", "pan_left", "pan_right"]
@@ -52,6 +53,7 @@ class SceneBuildPlan(BaseModel):
     fps: int = Field(default=30, ge=24, le=60)
     voice_id: str = Field(min_length=1, max_length=128)
     narrator: NarratorVoiceConfig | None = None
+    character_voices: dict[str, NarratorVoiceConfig] = Field(default_factory=dict)
     visual_continuity: VisualContinuitySpec | None = None
     target_duration_sec: int | None = Field(default=None, ge=1, le=MAX_FILM_DURATION_SEC)
     max_film_duration_sec: int = Field(
