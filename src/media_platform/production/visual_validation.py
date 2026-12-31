@@ -161,21 +161,25 @@ def run_visual_semantic_audit(
 
 
 def _compute_frame_metrics(frame_bytes: bytes) -> tuple[float, float, float, int]:
-    """Compute (color_std, horizontal_flat_ratio, horizontal_edge_energy, 64-bit dhash)."""
+    """Compute (per-channel spatial color_std, horizontal_flat_ratio, edge_energy, 64-bit dhash)."""
     n_pixels = _SAMPLE_W * _SAMPLE_H
     if len(frame_bytes) < _FRAME_BYTES:
         return 0.0, 1.0, 0.0, 0
 
-    total = 0.0
-    total_sq = 0.0
-    n_channels = n_pixels * 3
-    for val in frame_bytes[:_FRAME_BYTES]:
-        fval = float(val)
-        total += fval
-        total_sq += fval * fval
-    mean = total / float(n_channels)
-    variance = max(0.0, (total_sq / float(n_channels)) - (mean * mean))
-    color_std = math.sqrt(variance)
+    # Compute spatial standard deviation independently per RGB channel so non-gray solid colors
+    # (e.g., #1e2430 or #ff0000) accurately yield color_std == 0.0 instead of cross-channel spread.
+    channel_stds: list[float] = []
+    for ch in range(3):
+        ch_total = 0.0
+        ch_total_sq = 0.0
+        for idx in range(ch, _FRAME_BYTES, 3):
+            fval = float(frame_bytes[idx])
+            ch_total += fval
+            ch_total_sq += fval * fval
+        ch_mean = ch_total / float(n_pixels)
+        ch_var = max(0.0, (ch_total_sq / float(n_pixels)) - (ch_mean * ch_mean))
+        channel_stds.append(math.sqrt(ch_var))
+    color_std = sum(channel_stds) / 3.0
 
     flat_pairs = 0
     total_pairs = _SAMPLE_H * (_SAMPLE_W - 1)

@@ -59,6 +59,7 @@ from media_platform.production import (
     evaluate_metadata_relevance,
     generate_visual_contact_sheet,
 )
+from media_platform.production.visual_validation import _FRAME_BYTES, _compute_frame_metrics
 from media_platform.worker import MediaRenderWorker
 
 WORKER_CLI_PATH = Path(__file__).resolve().parents[2] / "scripts" / "run_media_worker.py"
@@ -515,7 +516,18 @@ def test_contact_sheet_sets_pts_startpts_honest_relevance_source_and_qa_target_d
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    # 1. Generative provider relevance explicitly marked prompt_echo_only (NOT asset_metadata)
+    # 1. Non-gray solid color frames must yield spatial color_std == 0.0
+    solid_slate = bytes([0x1E, 0x24, 0x30]) * (_FRAME_BYTES // 3)
+    slate_std, slate_flat, slate_edge, _ = _compute_frame_metrics(solid_slate)
+    assert slate_std == 0.0
+    assert slate_flat == 1.0
+    assert slate_edge == 0.0
+
+    solid_red = bytes([255, 0, 0]) * (_FRAME_BYTES // 3)
+    red_std, _, _, _ = _compute_frame_metrics(solid_red)
+    assert red_std == 0.0
+
+    # 2. Generative provider relevance explicitly marked prompt_echo_only (NOT asset_metadata)
     dummy_png = tmp_path / "scene_00.png"
     dummy_png.write_bytes(b"\x89PNG\r\n\x1a\n" + b"0" * 256)
     spec = build_scene_visual_prompt(
@@ -552,7 +564,7 @@ def test_contact_sheet_sets_pts_startpts_honest_relevance_source_and_qa_target_d
     assert stock_score > 0.0
     assert stock_source == "asset_metadata"
 
-    # 2. Contact sheet filtergraph applies setpts=PTS-STARTPTS before ass= overlay
+    # 3. Contact sheet filtergraph applies setpts=PTS-STARTPTS before ass= overlay
     seen_filtergraphs: list[str] = []
 
     def _fake_subproc(cmd: list[str], **_kwargs: Any) -> subprocess.CompletedProcess[str]:
@@ -578,7 +590,7 @@ def test_contact_sheet_sets_pts_startpts_honest_relevance_source_and_qa_target_d
     review_doc = json.loads(manifest_path.read_text(encoding="utf-8"))
     assert review_doc["scenes"][0]["pixel_semantics_verified"] is False
 
-    # 3. TechnicalQAGate warns on >30% target duration drift while still passing <=300s
+    # 4. TechnicalQAGate warns on >30% target duration drift while still passing <=300s
     qa = TechnicalQAGate()
     probe = {
         "has_video": True,
@@ -602,7 +614,7 @@ def test_contact_sheet_sets_pts_startpts_honest_relevance_source_and_qa_target_d
     assert report.passed is True
     assert any("target_duration_sec" in w for w in report.warnings)
 
-    # 4. V1 canonical hash contract remains completely unchanged
+    # 5. V1 canonical hash contract remains completely unchanged
     ws_id, ch_id = uuid.uuid4(), uuid.uuid4()
     v1 = ProductionPackageV1(
         workspace_id=ws_id,
