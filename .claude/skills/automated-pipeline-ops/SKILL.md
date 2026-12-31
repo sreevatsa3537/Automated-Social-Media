@@ -1,6 +1,6 @@
 ---
 name: automated-pipeline-ops
-description: End-to-end operational automation runbook for running Postgres 16 + S3/Silo, configuring real visual providers (Pexels/Veo/fal/local_footage), executing Fiction Engine, running the 3-scene acceptance test, operating MediaRenderWorker, and running ArtifactGarbageCollector. Load when executing or automating media production runs.
+description: End-to-end operational automation runbook for running Postgres 16 + S3/Silo, configuring real visual & VoiceStudio TTS providers, running AutonomousFilmOrchestrator, operating MediaRenderWorker with checkpoints & Gemini Visual QA, managing Admin ProviderPolicy, and running ArtifactGarbageCollector. Load when executing or automating media production runs.
 ---
 
 # Automated Pipeline Operations Runbook
@@ -22,67 +22,70 @@ Use this skill to execute, configure, or troubleshoot automated media generation
    - PostgreSQL DSN: `postgresql+psycopg://media_user:change_me_local_dev_only@127.0.0.1:5432/media_platform`
    - S3/Silo Endpoint: `http://127.0.0.1:9000` (bucket `media-artifacts`, auto-created by `storage.ensure_bucket()`).
 
-## 2. Real Visual Provider Configuration (Mandatory for Production)
+## 2. Visual, TTS & Visual QA Provider Configuration
 
-Production CLIs (`run_media_worker.py`, `demo_render_short.py`, `run_real_visual_acceptance.py`) **NEVER** use or silently fall back to `SyntheticVisualAdapter`. Choose one real provider:
+Production CLIs (`run_media_worker.py`, `demo_render_short.py`, `run_real_visual_acceptance.py`) **NEVER** use or silently fall back to `SyntheticVisualAdapter`.
 
 | Provider | Env Vars Required | Cost | Notes |
 | :--- | :--- | :--- | :--- |
-| **`pexels`** | `VISUAL_PROVIDER=pexels`, `PEXELS_API_KEY=...` | `$0.00` | Free vertical 9:16 HD stock video with keyword scoring & cross-scene dedup |
-| **`veo`** | `VISUAL_PROVIDER=veo`, `GEMINI_API_KEY=...`, `ALLOW_PAID_INFERENCE=true` | ~$5–$10 / 3-scene Short | Bespoke Google Veo text-to-video |
-| **`fal`** | `VISUAL_PROVIDER=fal`, `FAL_KEY=...`, `ALLOW_PAID_INFERENCE=true` | ~$0.15–$1.20 / Short | Bespoke fal.ai text-to-video (Wan 2.1 / Kling / LTX) |
-| **`local_footage`** | `VISUAL_PROVIDER=local_footage`, `VISUAL_LOCAL_DIR=./path/to/clips` | `$0.00` | Local `.mp4`/`.mov` clips mapped via `scenes.json` or `scene_00.mp4` |
+| **`sd_cpp`** | `VISUAL_PROVIDER=sd_cpp`, `SD_CPP_BIN`, `SD_CPP_MODEL` | `$0.00` | Local `stable-diffusion.cpp` Vulkan/CPU/Metal keyframes + FFmpeg 2.5D motion |
+| **`pexels`** | `VISUAL_PROVIDER=pexels`, `PEXELS_API_KEY=...` | `$0.00` | Free vertical 9:16 HD stock video with metadata scoring & dedup |
+| **`local_footage`** | `VISUAL_PROVIDER=local_footage`, `VISUAL_LOCAL_DIR=./clips` | `$0.00` | Local `.mp4`/`.mov` clips mapped via `scenes.json` or `scene_00.mp4` |
+| **`wan2gp`** | `VISUAL_PROVIDER=wan2gp`, `WANGP_DIR` or `WANGP_MCP_URL` | `$0.00` | Local/remote GPU video generation |
+| **`muapi` / `open_gen_ai`** | `VISUAL_PROVIDER=muapi`, `MUAPI_API_KEY=...`, `ALLOW_PAID_INFERENCE=true` | Paid | Cloud T2V/I2V/T2I (also requires Admin `ProviderPolicy.allow_paid_visuals=True`) |
+| **`hybrid`** | `VISUAL_PROVIDER=hybrid`, `HYBRID_KEYFRAME_PROVIDER`, `HYBRID_VIDEO_PROVIDER` | Mixed | Local keyframes for all scenes + I2V video on hero scenes (`0,-1`) |
+| **`veo` / `fal`** | `GEMINI_API_KEY` or `FAL_KEY`, `ALLOW_PAID_INFERENCE=true` | Paid | Cloud bespoke video adapters |
 
-`VisualAssetValidator` enforces before FFmpeg composition:
-- Blocks `is_placeholder=True` / `local_synthetic_visual` (`SecurityViolationError`)
-- Requires valid stream dimensions (`>= 360x360`), sane aspect ratio, and video duration `>= 1.0s`
-- Decodes RGB frames to block solid-color frames (`color_std < 4.0`), flat geometric bands (`flat_ratio > 0.90` & `edge_energy < 2.5`), and frozen videos (`motion_score < 0.5`)
-- Blocks duplicate scene files via SHA-256, `provider_asset_id`, and 64-bit dHash Hamming distance (`<= 2`)
-- Evaluates semantic keyword alignment (`>= 0.25`)
-- Generates `output/visual_contact_sheet.png` (3 frames per scene).
+- **Local TTS (`VoiceStudio`):** Start VoiceStudio on `http://127.0.0.1:3900`. `run_media_worker.py` automatically probes `/health`, `/openapi.json`, and `/profiles` at startup, verifies saved profiles by default, and activates single-pass continuous narration fallback when persistent profiles are unavailable.
+- **Multimodal Visual QA (`GeminiShotPlanVisualQAReviewer`):** Automatically enabled by `PlatformContainer` when `GEMINI_API_KEY` is configured and `gemini_free` passes `validate_free_visual_qa_profile()` (`is_paid_tier=False`, `fallback_profiles=()`). Inspects actual raster images or FFmpeg-sampled video frames (`20%`, `50%`, `80%`) with up to 2 bounded regenerations per scene.
 
-## 3. Running the P0 3-Scene Real-Footage Acceptance Test
+## 3. Running Autonomous Episode Orchestration (`AutonomousFilmOrchestrator`)
 
-Tests the exact 3 thriller scenes (nighttime 2:14 AM clock, macro brass filings, cellar latch):
+Use `PlatformContainer.film_orchestrator` to drive serialized multi-episode production safely:
+- Enforces tenant/channel/series ownership and serialized episode sequencing (Episode `N+1` blocked until Episode `N` is `APPROVED` or `PUBLISHED`).
+- Deterministic UUIDv5 `ProductionRun` IDs from `(workspace_id, idempotency_key)` prevent duplicate runs/jobs on retries and reject conflicting inputs.
+- Automatically recovers partial failures between Story Bible commit, `ProductionRun.production_package` persistence, and `RENDER_SHORT` job enqueueing.
+- Delegates rendering strictly via `PostgresJobQueue` to `MediaRenderWorker` and halts at `AWAITING_APPROVAL` (never auto-approves or auto-publishes).
+
+## 4. Running Acceptance Tests & Admin ProviderPolicy
 
 ```powershell
-$env:VISUAL_PROVIDER="pexels"
-$env:PEXELS_API_KEY="YOUR_KEY"
-uv run --active python scripts/run_real_visual_acceptance.py
+# 3-scene real-visual acceptance (clock, brass filings, cellar latch)
+$env:VISUAL_PROVIDER="sd_cpp"
+uv run --active python scripts/run_real_visual_acceptance.py --tts voicestudio --tts-speed 0.94 --bgm-volume 0.10
+
+# Continuity, voice-lock, and <=300s film-cap acceptance
+uv run --active python scripts/run_continuity_acceptance.py
+
+# Manage per-channel Admin ProviderPolicy allowlists
+uv run --active python scripts/manage_provider_policy.py --help
 ```
 
 **Required Outputs to Inspect:**
-1. `scratch/p0_acceptance/run_<id>/output/visual_contact_sheet.png` — Visually confirm real scene-relevant footage across all 3 rows (no geometric placeholders).
-2. `scratch/p0_acceptance/run_<id>/output/final_short.mp4` — Confirm synced narration, mobile-safe subtitles (`MarginV >= 420`), `-14 LUFS` audio, and smooth transitions.
-3. `scratch/p0_acceptance/run_<id>/output/acceptance_report.json` — Inspect per-scene prompts, provider asset IDs, motion scores, relevance scores, and `qa_report.passed == true`.
+1. `output/visual_contact_sheet.png` + `output/visual_contact_sheet_review.json` — Confirm real scene-relevant visuals, `Tech:PASS`, and `QA:PASS` / review flags.
+2. `output/visual_qa_report.json` — Inspect per-scene multimodal check evidence and regeneration counts.
+3. `output/final_short.mp4` — Confirm synced narration, mobile-safe subtitles (`MarginV >= 420`), `-14 LUFS` audio, and smooth transitions.
 
-## 4. Running the Autonomous Render Worker (`MediaRenderWorker`)
+## 5. Running the Autonomous Render Worker (`MediaRenderWorker`)
 
-### Local Development Bootstrap (Single Job)
+`run_media_worker.py` automatically wires `FILM_DURATION_POLICY` (`<= 300s` hard cap), `container.visual_qa_reviewer`, `container.visual_reference_resolver`, and `container.checkpoint_store` (resuming completed stages across retries and scratch-directory deletion).
+
 ```powershell
-$env:VISUAL_PROVIDER="pexels"
-$env:PEXELS_API_KEY="YOUR_KEY"
-uv run --active python scripts/run_media_worker.py --once --visuals pexels --trust-local-probe
-```
-*Note:* `--trust-local-probe` is strictly forbidden outside `APP_ENV=development`. Without it, new workers register with `capabilities=[]` until an operator promotes capabilities via `WorkerRegistryService.update_capabilities()`.
+# Local dev bootstrap (single job)
+$env:VISUAL_PROVIDER="sd_cpp"
+uv run --active python scripts/run_media_worker.py --once --visuals sd_cpp --tts voicestudio --trust-local-probe
 
-### Production / Continuous Execution (With Real Local TTS & Whisper)
-```powershell
+# Production continuous execution
 uv run --active python scripts/run_media_worker.py `
   --worker-id "<UUID>" `
   --worker-token "<TOKEN>" `
-  --visuals pexels `
-  --tts kokoro `
-  --kokoro-model .\.cache\models\kokoro\kokoro-v1.0.onnx `
-  --kokoro-voices .\.cache\models\kokoro\voices-v1.0.bin `
-  --aligner whisper `
-  --whisper-model base.en
+  --visuals sd_cpp `
+  --tts voicestudio --tts-speed 0.94 --bgm-volume 0.10 `
+  --aligner whisper --whisper-model base.en
 ```
-*Rule:* Never supply only `--worker-id` without `--worker-token` (or vice versa); CLI fails closed rather than creating duplicate worker records.
+*Rules:* `--trust-local-probe` is forbidden outside `APP_ENV=development`. Never supply only `--worker-id` without `--worker-token` (or vice versa).
 
-## 5. Safe Storage Orphan Garbage Collection
-
-Never manually delete individual content-addressed S3 keys after a failed run (other committed runs may reference identical assets). Instead, run `ArtifactGarbageCollector` when the workspace has no `LEASED`/`RUNNING` jobs:
+## 6. Safe Storage Orphan Garbage Collection & Model Smoke Tests
 
 ```python
 from media_platform.control.storage_gc import ArtifactGarbageCollector
@@ -93,15 +96,11 @@ with PlatformContainer.from_settings() as container:
         session_factory=container.session_factory,
         storage=container.storage,
     )
-    # 1. Inspect orphans first
     preview = gc.sweep_workspace(workspace_id=ws_id, dry_run=True)
-    # 2. Delete only unreferenced keys (auto-defers if any job is active; logs STORAGE_ORPHAN_GC)
     report = gc.sweep_workspace(workspace_id=ws_id, dry_run=False)
 ```
 
-## 6. Optional Local Neural Model Smoke Tests
-
-Keep multi-hundred-MB weights inside `./.cache/models/` (gitignored) and test them outside CI:
+Optional local neural model smoke test (outside CI):
 ```powershell
 uv run --active python scripts/smoke_test_local_models.py `
   --kokoro-model .\.cache\models\kokoro\kokoro-v1.0.onnx `

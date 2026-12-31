@@ -1,6 +1,6 @@
 ---
 name: quality-and-ci-gate
-description: Mandatory automated verification workflow (Ruff + Bandit, Mypy strict, AST architecture boundaries, unit/security suites, Alembic round-trip, and zero-skip live Postgres 16 + S3/Silo + FFmpeg integration tests). Load before finishing any code edit, opening a PR, or diagnosing CI failures.
+description: Mandatory automated verification workflow (Ruff + Bandit, Mypy strict, AST architecture boundaries, unit/security suites, Alembic 001-004 round-trip, and zero-skip live Postgres 16 + S3/Silo + FFmpeg integration tests). Load before finishing any code edit, opening a PR, or diagnosing CI failures.
 ---
 
 # Quality, Security & CI Verification Gate
@@ -24,13 +24,13 @@ uv run --active pytest tests/unit tests/security -v -rs
 
 ## 2. Full Live Integration Gate (PostgreSQL 16 + S3/Silo + Alembic + FFmpeg)
 
-Required whenever touching `db/`, `control/`, `adapters/storage/`, `production/`, `worker/`, `runtime/`, or `adapters/media/`:
+Required whenever touching `db/`, `control/`, `adapters/storage/`, `production/`, `worker/`, `runtime/`, `engines/fiction/`, or `adapters/media/`:
 
 ```powershell
 # 1. Ensure Docker Data Plane is running
 docker compose -f docker/docker-compose.infra.yml up -d
 
-# 2. Verify full reversible migration cycle and zero ORM drift
+# 2. Verify full reversible migration cycle (001 -> 004 -> base -> 004) and zero ORM drift
 uv run --active alembic upgrade head
 uv run --active alembic downgrade base
 uv run --active alembic upgrade head
@@ -49,14 +49,16 @@ uv run --active pytest tests/integration -v -rs
 
 - **Ruff `E501`:** Max line length is `110` characters across `src`, `tests`, AND `scripts` (including docstrings).
 - **Ruff `UP012`:** Never pass `"utf-8"` to `.encode("utf-8")` on an f-string or string literal where UTF-8 is the default; use `.encode()`.
-- **Ruff `SIM401`:** Prefer `if mapping.get("key"):` over `if "key" in mapping and mapping["key"]:`.
-- **Ruff `RUF024` / `B905`:** Use `itertools.pairwise(seq)` instead of `zip(seq, seq[1:])`.
+- **Ruff `SIM103` / `SIM401`:** Return boolean expressions directly and prefer `if mapping.get("key"):`.
+- **Ruff `I001` / `RUF022`:** Keep imports sorted (including `__all__` in `__init__.py` modules).
 - **Ruff `S602`/`S605` & `tests/security/test_production_safety.py`:** Never use `shell=True`, `os.system()`, or FFmpeg `drawtext`.
-- **Mypy `--strict`:** All functions require complete parameter & return type annotations; use Python 3.12 PEP 695 generics (`def fn[T: BaseModel](...)`) instead of `TypeVar`/`Generic`.
+- **Mypy `--strict`:** All functions require complete parameter & return type annotations; use Python 3.12 PEP 695 generics (`def fn[T: BaseModel](...)`). Check exact keyword-only signatures (e.g., `detect_ffmpeg_version(ffmpeg_bin=...)`, `ArtifactRef(bucket=..., ...)`, `LLMResponse(raw_text=...)`).
+- **Unit Runner Has No `ffprobe`:** Unit tests under `tests/unit/` must not invoke real `ffprobe`/`ffmpeg` subprocesses; inject a zero-ffprobe `VisualAssetValidator` test double when testing `MediaProductionPipeline` internals in unit tests.
+- **Zero Live Paid/Gemini Calls in CI:** Never make live Gemini or paid API calls in unit or integration tests; mock `LLMProviderPort` / `StructuredLLMGeneratorPort` deterministically and keep `gemini_free` at `is_paid_tier=false`, `fallback_profiles=[]`.
+- **Alembic Revision IDs:** PostgreSQL's `alembic_version.version_num` column is `VARCHAR(32)` — keep every migration revision ID `<= 32` characters (e.g., `004_continuity_voice_film_cap`).
 - **Architecture Boundary Failures:** Check `tests/unit/test_architecture_boundaries.py` — never import `adapters/` from `control/`, `engines/`, or `production/`, and never import `runtime/` from lower planes.
 - **Zero-Skip Integration Gate:** CI parses `integration-results.xml` and fails if `skipped > 0`. Keep optional heavy-model smoke tests in `scripts/smoke_test_local_models.py`, never as skipped tests inside `tests/integration/`.
 - **Test-Only Synthetic Visuals:** Automated unit/integration tests that intentionally use `SyntheticVisualAdapter` MUST explicitly pass `allow_placeholder_visuals=True` to `MediaProductionPipeline(...)`. Production defaults remain fail-closed (`allow_placeholder_visuals=False`).
-- **FFmpeg Determinism:** `FFmpegAudioMixer` uses `-filter_threads 1 -filter_complex_threads 1 -threads 1 -bitexact -map_metadata -1` and `dither_method=none` for deterministic audio mixing across retries.
 
 ## 4. Reporting Integrity Rule
 

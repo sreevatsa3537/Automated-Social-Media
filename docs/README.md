@@ -2,7 +2,7 @@
 
 Canonical architecture records, operational guardrails, setup guides, autonomous agent skills, and audit reports for **Automated Social Media** (`src/media_platform/`).
 
-*Last updated: 2026-12-25 (Phases 0–4B.1 merged to `main` via PRs #1–#12; P0 Real Visual Production layer active on PR #13).*
+*Last updated: 2026-12-31 (Phases 0–4, P0 Real Visuals & Open-Generative-AI, Admin ProviderPolicy, Continuity/Voice Lock + Migration `004_continuity_voice_film_cap`, `VisualDirector` + `ShotPlan`s, Multimodal Gemini Visual QA, Cross-Episode Story State & Reference Selection, Verified Artifact Checkpointing, and `AutonomousFilmOrchestrator` merged to `main` through PR #16).*
 
 ---
 
@@ -10,8 +10,8 @@ Canonical architecture records, operational guardrails, setup guides, autonomous
 
 | Document | Purpose |
 | :--- | :--- |
-| [`README.md`](../README.md) | Master project reference: end-to-end automation pipeline, phase status, 5-plane architecture, `.env` matrix, DB schema, and CLI playbooks |
-| [`CLAUDE.md`](../CLAUDE.md) | Root autonomous agent operating spec, non-negotiable security/budget/visual invariants, and mandatory verification commands |
+| [`README.md`](../README.md) | Master project reference: end-to-end automation pipeline, phase status, 5-plane architecture, `.env` matrix, DB schema (`001`–`004`), and CLI playbooks |
+| [`CLAUDE.md`](../CLAUDE.md) | Root autonomous agent operating spec, non-negotiable security/budget/visual/continuity invariants, and mandatory verification commands |
 | [`.claude/skills/`](../.claude/skills/) | Task-specific Claude Code skills (`project-architecture`, `automated-pipeline-ops`, `quality-and-ci-gate`, `phase-implementation-playbook`) |
 
 ---
@@ -20,14 +20,14 @@ Canonical architecture records, operational guardrails, setup guides, autonomous
 
 | Guide | Covers |
 | :--- | :--- |
-| [`visual_providers.md`](guides/visual_providers.md) | Configuring real video providers (`pexels` $0.00, `veo`, `fal`, `local_footage`), costs, and running the 3-scene P0 acceptance test |
-| [`local_media_models.md`](guides/local_media_models.md) | Installing optional local neural engines (`PiperTTSAdapter`, `KokoroOnnxTTSAdapter`, `FasterWhisperAlignmentAdapter`) and running `scripts/smoke_test_local_models.py` |
+| [`visual_providers.md`](guides/visual_providers.md) | Configuring real visual providers (`sd_cpp`, `muapi`, `open_gen_ai`, `wan2gp`, `hybrid`, `pexels`, `veo`, `fal`, `local_footage`), costs, and running acceptance tests |
+| [`local_media_models.md`](guides/local_media_models.md) | Installing local neural engines (`VoiceStudioTTSAdapter`, `PiperTTSAdapter`, `KokoroOnnxTTSAdapter`, `FasterWhisperAlignmentAdapter`) and running `scripts/smoke_test_local_models.py` |
 
 ---
 
 ## Architecture Specifications (`docs/architecture/`)
 
-| Document | Covers |
+| Document | Purpose |
 | :--- | :--- |
 | [`system_diagrams.md`](architecture/system_diagrams.md) | Historical baseline blueprint vs. active 5-plane gate-driven Mermaid execution diagrams |
 | [`component_matrix.md`](architecture/component_matrix.md) | Plane-by-plane module ownership, forbidden import boundaries, and KIOSK deterministic authority hierarchy |

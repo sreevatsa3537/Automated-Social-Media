@@ -27,10 +27,11 @@ Use this playbook to implement the next milestones cleanly without violating the
   - `GET /runs/{run_id}` — Detailed review view showing:
     - Short-lived presigned MP4 video player (`generate_presigned_url(..., expires_in_seconds=900)`).
     - Visual contact sheet preview (`contact_sheet` artifact presigned URL).
+    - Multimodal `BatchVisualQAReport` (`visual_qa_report` / `run.qa_report["visual_qa"]`) showing `PASS`/`FAIL`/`NEEDS_HUMAN_REVIEW`/`UNVERIFIED` verdicts and regeneration counts.
     - Full `PublishBundle` metadata (title, description, tags, `contains_synthetic_media`, `video_sha256`, `manifest_sha256`).
     - Automated `TechnicalQAReport` & `VisualValidationSummary` breakdown.
     - Review timer (`review_duration_sec`) + Approve / Reject (`REJECTED_SCRIPT`, `REJECTED_VISUALS`, `REJECTED_AUDIO`, `REJECTED_OTHER`) forms with mandatory notes on rejection.
-  - `POST /runs/{run_id}/decision` — Atomic transaction calling `ApprovalService.record_decision_in_session()` + `ProductionRunLifecycleService.transition_run_in_session()` (`APPROVED` on approval; rework/requeue or `FAILED` on rejection).
+  - `POST /runs/{run_id}/decision` — Atomic transaction calling `ApprovalService.record_decision_in_session()` + `ProductionRunLifecycleService.transition_run_in_session()` (`APPROVED` on approval, unlocking Episode `N+1` in `AutonomousFilmOrchestrator`; rework/requeue or `FAILED` on rejection).
   - `GET /audit` — Read-only recent `audit_events` viewer (workspace-scoped).
 - `templates/` — Clean Jinja2 + HTMX templates (auto-escaping enabled; zero `|safe` on untrusted text).
 - `scripts/run_approval_console.py` — Localhost-bound (`127.0.0.1:8000`) Uvicorn launcher.
@@ -45,7 +46,8 @@ Use this playbook to implement the next milestones cleanly without violating the
 
 ## Phase 6 — Official Social Publishing & Analytics (Milestone M5)
 
-### Required Database Migration (`004_publishing_and_analytics`)
+### Required Database Migration (`005_publishing_and_analytics`, revises `004_continuity_voice_film_cap`)
+*(Keep revision ID `<= 32` characters for `alembic_version.version_num VARCHAR(32)`.)*
 - `publication_records` (composite workspace FK, unique `(workspace_id, platform, idempotency_key)`, `resumable_upload_uri`, `external_video_id`, `published_at`, `status`).
 - `analytics_snapshots` (observed-only metrics: views, viewed-vs-swiped %, avg view duration, likes, comments; immutable time-series rows).
 - Encrypted Control-Plane OAuth credential store (`channel_oauth_credentials`, encrypted with `APPROVAL_SIGNING_KEY`/KMS; **never** readable by workers).
@@ -60,8 +62,8 @@ Use this playbook to implement the next milestones cleanly without violating the
 ## Phases 7–13 — Gate-Controlled Scale Roadmap (ADR-003)
 
 Do **NOT** implement premature infrastructure until the corresponding measured gate is crossed:
-- **Phase 7 (Daily Operations):** Staged batch scheduler (3–5 Shorts/day), scheduled `ArtifactGarbageCollector` + scratch cleanup, 9 daily KPI queries.
+- **Phase 7 (Daily Operations):** Staged batch scheduler (3–5 Shorts/day) calling `AutonomousFilmOrchestrator`, scheduled `ArtifactGarbageCollector` + scratch cleanup, 9 daily KPI queries.
 - **Phase 8 (Quality Intelligence):** 3-second hook vs. body retention diagnostics proposing human-gated editorial playbook updates.
-- **Phase 9 (Multi-Engine — Gate: 14d @ 3–5/day, >= 70% approval):** Add `TrendEngine` (`src/media_platform/engines/trend/`) emitting the exact same `ProductionPackageV1` contract with sanitized sources & citations.
+- **Phase 9 (Multi-Engine — Gate: 14d @ 3–5/day, >= 70% approval):** Add `TrendEngine` (`src/media_platform/engines/trend/`) emitting `ProductionPackageV1`/`V2` with sanitized sources & citations.
 - **Phase 10 (Multi-Laptop Fleet — Gate: single-laptop render > 90 min/day):** Control Plane HTTP Worker API (remote workers never hold `DATABASE_URL` or OAuth tokens) + optional Redis/Dramatiq behind `TaskQueuePort`.
 - **Phase 11–13 (KIOSK Hardening, SaaS & HA — Gate: 3+ paying pilots / 10+ nodes):** Prometheus/Grafana, PostgreSQL `FORCE ROW LEVEL SECURITY`, KMS, React customer portal, Kubernetes.

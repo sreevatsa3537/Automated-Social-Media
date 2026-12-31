@@ -1,80 +1,94 @@
 # Automated Social Media — Autonomous AI Media Platform
 
-A proprietary **Python 3.12 modular monolith** (`src/media_platform/`) for autonomously generating, validating, rendering, reviewing, and publishing original serialized short-form vertical videos (**YouTube Shorts** and **Instagram Reels**).
+A proprietary **Python 3.12 modular monolith** (`src/media_platform/`) for autonomously planning, scripting, visually directing, validating, rendering, reviewing, and publishing original serialized short-form vertical films (**YouTube Shorts**, **Instagram Reels**, and **<= 300s vertical films**).
 
 Engineered across **five strict, AST-enforced architectural planes** backed by **PostgreSQL 16**, **S3-compatible object storage (Silo/MinIO/R2)**, and **deterministic FFmpeg rendering**, the platform runs cleanly on a single Windows 11 or Linux laptop today at **`$0.00` default spend** while preserving clean seams for multi-engine content generation, multi-laptop worker fleets, and eventual multi-tenant SaaS.
 
-*Last updated: 2026-12-25 (`main` @ PR #12 + active PR #13 `fix/p0-real-visual-production`).*
+*Last updated: 2026-12-31 (`main` @ PR #16 merged — Phases 0–4, P0 Real Visuals & Open-Generative-AI, Admin ProviderPolicy, Continuity/Voice Lock + Migration 004, VisualDirector + ShotPlans, Multimodal Gemini Visual QA, Cross-Episode Hydration & References, Verified Checkpointing, and `AutonomousFilmOrchestrator` complete and green in GitHub Actions CI).*
 
 ---
 
 ## 1. Project Mission & End-to-End Automation Overview
 
-The system transforms a serialized narrative (or future trend brief) into a publish-ready, technically audited, human-approved **1080×1920 (9:16) 30 fps H.264/AAC MP4** without manual video editing:
+The system transforms a serialized narrative (or future trend brief) into a publish-ready, visually & technically audited, human-approved **1080x1920 (9:16) 30 fps H.264/AAC MP4** without manual video editing:
 
 ```text
-[1. Content Plane: FictionEngine (engines/fiction/)]
-   Relational Story Bible (PostgreSQL 16: series, characters, facts, epistemic knowledge, timeline)
-   -> Stage 1 Zero-Token Continuity Gate (epistemic leaks, dead-character speech, hooks, clichés, pacing)
-   -> Optional Stage 2 Narrative Critic (bounded MAX_SCRIPT_REVISIONS = 2)
-   -> Emits immutable, canonical ProductionPackageV1 (SHA-256)
+[1. Orchestration & Content Plane: AutonomousFilmOrchestrator -> FictionEngine -> VisualDirector]
+   AutonomousFilmOrchestrator.start_episode_production() (deterministic UUIDv5 idempotency,
+   serialized episode sequencing requiring Ep N-1 APPROVED/PUBLISHED, partial-failure recovery)
+   -> Relational Story Bible (PostgreSQL 16: series, characters, facts, epistemic knowledge,
+      cross-episode recurring prop ledger & historical clue replay via StoryEpisode.script_json)
+   -> Stage 1 Zero-Token Continuity Gate (epistemic leaks, introduction/death boundaries,
+      payoff-before-setup clue chronology, destroyed-prop & flashback guards, causal links, <=30s/beat)
+   -> VisualDirector (sequential <=2 shots/chunk, deterministic validate_shot_plan(), hash-bound
+      ShotPlanApproval, bounded semantic repair)
+   -> Emits immutable ProductionPackageV2 (locked narrator/character voices, VisualContinuitySpec,
+      ShotPlanBatch, <=300s cap; ProductionPackageV1 100% preserved)
         │
         ▼
 [2. Control Plane: KIOSK Supervisor (control/)]
    BudgetPolicyEnforcer (ACID FOR UPDATE reservations, ALLOW_PAID_INFERENCE=false default)
+   -> ProviderPolicyService (Admin per-channel allowlists; synthetic permanently banned in prod)
    -> ProductionRunLifecycleService (explicit state machine + strict package binding)
    -> PostgresJobQueue (FOR UPDATE SKIP LOCKED, DB clock_timestamp() leases, fencing_token)
    -> WorkerRegistryService (256-bit salted scrypt bearer tokens, declared vs. verified capabilities)
+   -> PostgresVisualReferenceResolver (tenant-scoped cross-episode Artifact reference staging)
+   -> PostgresProductionCheckpointStore (canonical SHA-256 fingerprint checkpoints on Artifact)
         │
         ▼
 [3. Execution Runtime: MediaRenderWorker (worker/)]
-   Disk Admission Guard -> Serialized Authenticated Claim -> Background Lease Heartbeat & Cancellation
-   -> Strict ProductionRun <-> ProductionPackageV1 Binding (fail-closed on digest/workspace/channel/engine mismatch)
-   -> Preflight ProductionDurationPolicy Check (before any TTS/network spend)
+   Disk Admission Guard -> Serialized Authenticated Claim -> Background Lease Heartbeat & Cancel
+   -> Strict ProductionRun <-> ProductionPackage (V1/V2) Binding + Narrator Provider Consistency
+   -> Preflight FILM_DURATION_POLICY Check (<=300s hard cap; destination overrides 60s/90s/300s)
         │
         ▼
 [4. Production Plane: MediaProductionPipeline (production/)]
-   ScenePlanner (0 ms cumulative xfade drift math)
-   -> TTS (Piper / Kokoro ONNX / test-only Synthetic) + Word Alignment (transcript-constrained faster-whisper / Proportional)
-   -> Post-TTS Actual Duration Policy Revalidation
+   ScenePlanner (ShotPlan-driven deterministic compile_shot_plan_visual_prompt() + 0ms drift math)
+   -> Resumable Artifact Checkpoints (skip completed TTS, alignment, visuals, QA, BGM, mix, render
+      across retries and scratch-directory deletion; invalidate on any material upstream change)
+   -> TTS (VoiceStudio with live capability preflight & single-pass fallback / Kokoro / Piper)
+      + Forced Alignment (transcript-constrained faster-whisper / Proportional)
    -> Padded 48 kHz Voice Master + Mobile-Safe Sanitized .ass Subtitles (MarginV >= 420, zero drawtext)
-   -> Real Scene-Specific Visual Footage (Pexels / Google Veo / fal.ai / Local Footage — NEVER silent synthetic fallback)
-   -> Strict VisualAssetValidator (blocks placeholders, solid/geometric frames, frozen clips, duplicates, off-topic footage)
-   -> 3-Frame/Scene Visual Contact Sheet PNG (visual_contact_sheet.png)
+   -> Compatible Visual Reference Selection (location, env, time, lighting, wardrobe, prop state, SHA-256)
+   -> Real Scene-Specific Visuals (sd_cpp / muapi / open_gen_ai / wan2gp / hybrid / veo / fal / pexels / local_footage)
+   -> Closed-Loop Multimodal Visual QA (GeminiShotPlanVisualQAReviewer on gemini_free, FFmpeg 20%/50%/80%
+      frame sampling, conservative PASS/FAIL/NEEDS_HUMAN_REVIEW/UNVERIFIED, <=2 bounded retries/scene)
+   -> Strict VisualAssetValidator + Annotated Contact Sheet PNG (setpts=PTS-STARTPTS)
    -> Two-Pass EBU R128 (-14 LUFS) Sidechain-Ducked Audio Mix (FFmpegAudioMixer)
-   -> 9:16 1080x1920 MP4 Render (h264_qsv primary -> libx264 fallback, shell=False, cooperative cancellation)
-   -> Automated TechnicalQAGate (ffprobe, < 100 ms A/V sync, -14 +/- 1 LUFS, blackdetect, silencedetect)
-   -> Independently Re-Hashed Content-Addressed S3/Local Uploads + AssetManifestV2 (full audio & visual provenance)
-   -> Atomic Unit-of-Work Commit (complete_job_in_session + deterministic UUIDv5 Artifact rows + Run -> AWAITING_APPROVAL)
-   -> Guaranteed Per-Attempt Scratch Cleanup + Retention-Safe ArtifactGarbageCollector
+   -> 9:16 1080x1920 MP4 Render (h264_qsv primary -> libx264 fallback, shell=False, cancellable)
+   -> Automated TechnicalQAGate (ffprobe, < 100 ms A/V sync, -14 +/- 1 LUFS, black/silence, <=300s)
+   -> Independently Re-Hashed Content-Addressed S3/Local Uploads + AssetManifestV2
+   -> Atomic Unit-of-Work Commit (complete_job_in_session + Artifact rows + Run -> AWAITING_APPROVAL)
         │
         ▼
 [5. Human Approval Gate: ApprovalService (Phase 5 Web Console Next)]
-   Reviewer inspects MP4 + visual_contact_sheet.png + PublishBundle
-   -> v2 HMAC-SHA256 ApprovalRecord (locks approval_id, signing_key_id, MP4 SHA-256, Unicode-NFC PublishBundle SHA-256)
-   -> Any rework automatically invalidates prior approvals
+   Reviewer inspects MP4 + visual_contact_sheet.png + visual_qa_report.json + PublishBundle
+   -> v2 HMAC-SHA256 ApprovalRecord (locks approval_id, signing_key_id, MP4 SHA-256, PublishBundle SHA-256)
+   -> Never auto-approved or auto-published; any rework invalidates prior approvals automatically
         │
         ▼
 [6. Official Publishing & Analytics (Phase 6 Planned)]
-   YouTube Data API v3 + Instagram Graph API -> record_publication() requires verified HMAC approval + live MP4 hash + external receipt -> PUBLISHED
+   YouTube Data API v3 + Instagram Graph API -> record_publication() requires verified HMAC approval + receipt -> PUBLISHED
 ```
 
 ---
 
-## 2. Implementation Status by Phase (as of 2026-12-25)
+## 2. Implementation Status by Phase (as of 2026-12-31)
 
 | Phase / Milestone | Scope Implemented | Status | PRs & Verification |
 | :--- | :--- | :--- | :--- |
 | **Phase 0 — Architecture & Host Audit** | ADRs (`001`–`003`), component responsibility matrix, risk register (`R-01`–`R-09`), Mermaid diagrams, `CLAUDE.md`, host & FFmpeg `h264_qsv` audit (`scripts/verify_host_env.py`) | **Complete** | PR #1 · Reconciled & AST-verified |
-| **Phase 1 — Core Data, Queue, Approvals & Storage** | `uv` + frozen `uv.lock`, fail-fast Pydantic settings, `safe_resolve_path`, cycle-safe post-traceback log redaction (`core/logging.py`), hashed-DSN pooled SQLAlchemy 2.0 engines, 15 PostgreSQL 16 tables with composite `(workspace_id, ...)` FKs & `CHECK` constraints, Alembic `001`–`003`, `PostgresJobQueue` (`FOR UPDATE SKIP LOCKED`, `clock_timestamp()`, `Worker -> Job` lock ordering, fencing tokens, jittered CSPRNG backoff, cancellation-safe UoW), `ApprovalService` (`v2` HMAC-SHA256 with key rotation & mandatory reviewer allowlist), create-only checksummed `S3MinioStorageAdapter` (single-PUT + multipart) & `LocalObjectStorageAdapter`, `ProductionPackageV1` / `AssetManifestV1` | **Complete (Hardened)** | PRs #1–#3, #7 · Green in CI |
-| **Phase 2 — AI Provider Infrastructure & Budgets** | Two-phase ACID `BudgetPolicyEnforcer` (`SELECT ... FROM workspaces FOR UPDATE`, `RESERVED -> SETTLED / FAILED_ZERO_COST / TIMEOUT_UNRECONCILED`, `reconcile_stale_reservations`, fail-closed `ALLOW_PAID_INFERENCE=false` & `$0.00` defaults) + `InMemoryBudgetPolicyEnforcer`, `config/model_profiles.yaml`, `LLMProviderPort` & `StructuredLLMGeneratorPort`, `StructuredLLMService` (`JSONDecoder.raw_decode`, bounded schema repair, fallback cost accumulation, `v2` isolated `FileLLMCache`), `GeminiLLMProvider` (header auth, 2 MiB cap), `OpenAICompatLLMProvider`, `DeterministicMockLLMProvider`, `scripts/benchmark_llm.py` | **Complete (Hardened)** | PRs #4, #7 · Green in CI |
-| **Phase 3 — Fiction Engine & Story Bible** | Relational Story Bible models (`story_series`, `story_characters`, `story_episodes`, `story_facts`, `character_knowledge_states` with Episode-0 baseline knowledge, `story_timeline_events`), Alembic `002` + `003`, `PostgresStoryBibleRepository` & `InMemoryStoryBibleRepository`, two-stage continuity gate (`DeterministicContinuityValidator` + optional `NarrativeContinuityCritic`), `FictionEngine` (`MAX_SCRIPT_REVISIONS=2`, `ProductionPackageV1` compiler), `scripts/demo_fiction_episode.py` | **Complete (Hardened)** | PRs #5, #7 · Green in CI |
-| **Milestone M2 & PR #9 — Control Plane Hardening** | `WorkerRegistryService` (256-bit salted `scrypt` bearer tokens, serialized `FOR SHARE`/`FOR UPDATE` auth, atomic `unquarantine_worker_with_token_rotation()`, irreversible `permanently_revoke_worker()`, `clock_timestamp()` stale-worker reaping, staged declared vs. verified capabilities), `ProductionRunLifecycleService` (mandatory zero-bypass HMAC verification, automatic rework approval invalidation, receipt-gated `record_publication()`), `bind_log_context` + deep redaction, `PlatformContainer` composition root blocking mocks outside `development` | **Complete & Audited** | PRs #8, #9 · Green in CI |
-| **Phase 4A, 4B & 4B.1 — Media Pipeline, Worker & Provenance Hardening** | Media ports (`ports/media.py`), local neural adapters (`PiperTTSAdapter`, `KokoroOnnxTTSAdapter`, transcript-constrained `FasterWhisperAlignmentAdapter`) + test-only deterministic adapters, `ScenePlanner` + zero-drift `resolve_scene_timings`, centralized `ProductionDurationPolicy` (preflight + post-TTS), cooperative `CancellationToken` & `run_cancellable_subprocess`, sanitized `.ass` subtitles (`MarginV >= 420`), bitexact two-pass `-14 LUFS` `FFmpegAudioMixer`, `FFmpegRenderer` (`h264_qsv` -> `libx264`), `TechnicalQAGate`, **`AssetManifestV2`** (full `voice_master` & `mixed_audio` provenance + deterministic UUIDv5 artifact IDs), `MediaRenderWorker` (strict `ProductionRun` binding, memory-bounded `run_forever()`, scratch cleanup), retention-safe `ArtifactGarbageCollector`, `scripts/smoke_test_local_models.py` | **Complete (Merged)** | PRs #10, #11, #12 · Green in CI |
-| **P0 Real Visual Production Layer** | `VisualProviderSettings`, `SceneVisualPromptSpec` & `build_scene_visual_prompt()`, multi-provider real video adapters (`PexelsVideoAdapter`, `GeminiVeoVideoAdapter`, `FalVideoAdapter`, `LocalFootageDirectoryAdapter`), fail-closed `build_visual_adapter()`, strict pre-render `VisualAssetValidator` (blocks `is_placeholder`, solid frames, geometric bands, static clips, duplicates, off-topic metadata), 3-frame/scene `generate_visual_contact_sheet()`, live video-clip ingestion in `FFmpegRenderer`, `scripts/run_real_visual_acceptance.py` | **In Review (PR #13)** | PR #13 (`fix/p0-real-visual-production`): Lint/Mypy/Unit/Security green; live integration & 3-scene real-footage visual acceptance pending verification |
-| **Phase 5 — Human Approval Console** | FastAPI + Jinja2 + HTMX reviewer web UI (`src/media_platform/web/`): reviewer auth mapped to `AUTHORIZED_REVIEWERS`, CSRF protection, pending `AWAITING_APPROVAL` queue, short-lived presigned MP4 & contact-sheet preview, full `PublishBundle` display, approve/reject wired to `ApprovalService` & `ProductionRunLifecycleService`, audit log viewer | **Next** | Planned (Milestone M4) |
-| **Phase 6 — Official Social Publishing & Analytics** | Alembic `004_publishing_and_analytics` (`publication_records`, `analytics_snapshots`, encrypted Control-Plane OAuth store), official YouTube Data API v3 (`videos.insert` resumable upload, `containsSyntheticMedia=True`, 10k/day quota guard) & Instagram Graph API publishers, crash-safe upload reconciliation, analytics poller | **Planned** | Planned (Milestone M5) |
-| **Phases 7–13 — Operations, Trend Engine & Scale** | Daily batch scheduler (3–5 Shorts/day), scheduled GC, retention diagnostics -> Trend Engine (`ProductionPackageV1`) -> Control Plane HTTP Worker API -> Prometheus/Grafana, `FORCE RLS`, KMS, React portal, and Redis/K8s/Rust only when measured bottlenecks cross ADR-003 gates | **Gate-Controlled** | Per `ADR-003` (Milestone M6) |
+| **Phase 1 — Core Data, Queue, Approvals & Storage** | `uv` + frozen `uv.lock`, fail-fast Pydantic settings, `safe_resolve_path`, cycle-safe post-traceback secret redactor, 15 PostgreSQL 16 tables with composite `(workspace_id, ...)` FKs & `CHECK` constraints, Alembic `001`–`003`, `PostgresJobQueue` (`FOR UPDATE SKIP LOCKED`, `clock_timestamp()`, `Worker -> Job` lock order, fencing tokens), `ApprovalService` (`v2` HMAC-SHA256 + key rotation + reviewer allowlist), create-only checksummed `S3MinioStorageAdapter` & `LocalObjectStorageAdapter`, `ProductionPackageV1` / `AssetManifestV1` | **Complete (Hardened)** | PRs #1–#3, #7 · Green in CI |
+| **Phase 2 — AI Provider Infrastructure & Budgets** | Two-phase ACID `BudgetPolicyEnforcer` (`SELECT ... FROM workspaces FOR UPDATE`, fail-closed `ALLOW_PAID_INFERENCE=false` & `$0.00` defaults), `config/model_profiles.yaml` (`gemini_free` with `fallback_profiles: []`), `StructuredLLMService` (multimodal `LLMMediaInput` + bounded repair + `v2` `FileLLMCache`), `GeminiLLMProvider` (header auth + `inlineData`), `OpenAICompatLLMProvider`, `DeterministicMockLLMProvider` | **Complete (Hardened)** | PRs #4, #7, #16 · Green in CI |
+| **Phase 3 — Fiction Engine & Story Bible** | Relational Story Bible models (`story_series`, `story_characters`, `story_episodes`, `story_facts`, `character_knowledge_states`, `story_timeline_events`), `PostgresStoryBibleRepository` & `InMemoryStoryBibleRepository`, two-stage continuity gate (`DeterministicContinuityValidator` + optional `NarrativeContinuityCritic`), `FictionEngine` (`MAX_SCRIPT_REVISIONS=2`) | **Complete (Hardened)** | PRs #5, #7, #15, #16 · Green in CI |
+| **Milestone M2 & PR #9 — Control Plane Hardening** | `WorkerRegistryService` (salted `scrypt` tokens, serialized auth, atomic `unquarantine_worker_with_token_rotation()`, `permanently_revoke_worker()`, staged capabilities), `ProductionRunLifecycleService` (mandatory zero-bypass HMAC verification, rework invalidation, receipt-gated `record_publication()`), `PlatformContainer` composition root | **Complete & Audited** | PRs #8, #9 · Green in CI |
+| **Phase 4A, 4B & 4B.1 — Media Pipeline, Worker & Provenance** | Local neural adapters (`VoiceStudioTTSAdapter`, `PiperTTSAdapter`, `KokoroOnnxTTSAdapter`, transcript-constrained `FasterWhisperAlignmentAdapter`), `ScenePlanner` + zero-drift `resolve_scene_timings`, `FILM_DURATION_POLICY` (`<=300s`), cooperative `CancellationToken`, sanitized `.ass` subtitles (`MarginV >= 420`), bitexact two-pass `-14 LUFS` `FFmpegAudioMixer`, `FFmpegRenderer` (`h264_qsv` -> `libx264`), `TechnicalQAGate`, **`AssetManifestV2`**, `MediaRenderWorker`, `ArtifactGarbageCollector` | **Complete (Merged)** | PRs #10–#12 · Green in CI |
+| **P0 Real Visuals, Open-Generative-AI & Admin Policy** | Multi-provider visual adapters (`sd_cpp`, `muapi`, `open_gen_ai`, `wan2gp`, `hybrid`, `veo`, `fal`, `pexels`, `local_footage`), fail-closed `build_visual_adapter()`, strict `VisualAssetValidator`, annotated contact sheets, `ProviderPolicyService` (`control/provider_policy.py`), `scripts/manage_provider_policy.py`, `scripts/run_real_visual_acceptance.py` | **Complete (Merged)** | PRs #13, #14 · Green in CI |
+| **Continuity, Voice Lock & Migration 004** | `ProductionPackageV2` (`NarratorVoiceConfig`, `character_voices`, `VisualContinuitySpec`, `SceneContinuityMetadata`, `<=300s` cap), Alembic Migration `004_continuity_voice_film_cap`, `scripts/run_continuity_acceptance.py` | **Complete (Merged)** | PR #15 · Green in CI |
+| **Visual Intelligence, Multimodal QA, Checkpoints & Orchestration** | `ConfigurableTTSProviderPort`, VoiceStudio capability preflight & single-pass fallback, immutable `ShotPlan` / `SpatialRelationship` / `ShotPlanBatch` / `ShotPlanApproval` & pure Python `validate_shot_plan()`, `VisualDirector`, `compile_shot_plan_visual_prompt()`, multimodal `LLMMediaInput` + `GeminiShotPlanVisualQAReviewer` (`gemini_free`, `<=2` bounded regens), cross-episode Story Bible hydration (Postgres/in-memory parity), hardened clue/prop/causal validator, `select_compatible_visual_reference()` + `PostgresVisualReferenceResolver`, `ProductionCheckpointPort` + `PostgresProductionCheckpointStore` (scratch-deletion resumption), `AutonomousFilmOrchestrator` + full E2E acceptance | **Complete (Merged)** | PR #16 (`fe43b31d`) · Green in CI |
+| **Phase 5 — Human Approval Console** | FastAPI + Jinja2 + HTMX reviewer web UI (`src/media_platform/web/`): reviewer auth mapped to `AUTHORIZED_REVIEWERS`, CSRF protection, pending `AWAITING_APPROVAL` queue, short-lived presigned MP4, contact-sheet & `visual_qa_report` preview, full `PublishBundle` display, approve/reject wired to `ApprovalService` & `ProductionRunLifecycleService`, audit log viewer | **Next** | Planned (Milestone M4) |
+| **Phase 6 — Official Social Publishing & Analytics** | Alembic Migration `005_publishing_and_analytics` (`publication_records`, `analytics_snapshots`, encrypted Control-Plane OAuth store), official YouTube Data API v3 (`videos.insert` resumable upload, `containsSyntheticMedia=True`, 10k/day quota guard) & Instagram Graph API publishers, crash-safe upload reconciliation, analytics poller | **Planned** | Planned (Milestone M5) |
+| **Phases 7–13 — Operations, Trend Engine & Scale** | Daily batch scheduler (3–5 Shorts/day), scheduled GC, retention diagnostics -> Trend Engine (`ProductionPackageV1`/`V2`) -> Control Plane HTTP Worker API -> Prometheus/Grafana, `FORCE RLS`, KMS, React portal, and Redis/K8s/Rust only when measured bottlenecks cross ADR-003 gates | **Gate-Controlled** | Per `ADR-003` (Milestone M6) |
 
 ---
 
@@ -82,14 +96,14 @@ The system transforms a serialized narrative (or future trend brief) into a publ
 
 All absolute and relative cross-plane imports are **automatically enforced on every commit** by `tests/unit/test_architecture_boundaries.py`:
 
-1. **Control Plane (`src/media_platform/control/`, future `web/`):** KIOSK deterministic supervisor (`budget.py`, `job_queue.py`, `approvals.py`, `workers.py`, `runs.py`, `storage_gc.py`). *Forbidden from importing `adapters/`, `engines/`, `production/`, `runtime/`, or `worker/`.*
-2. **Content Plane (`src/media_platform/engines/`, `contracts/`):** Pluggable narrative/content engines (`engines/fiction/` today; `engines/trend/` in Phase 9) emitting **only** `ProductionPackageV1`. *Forbidden from importing `production/`, `adapters/`, `runtime/`, or `worker/`.*
-3. **Production Plane (`src/media_platform/production/`):** Shared deterministic media factory (`planner.py`, `policy.py`, `cancellation.py`, `subtitles.py`, `audio.py`, `visual_validation.py`, `renderer.py`, `qa.py`, `pipeline.py`, `schemas.py`) consuming only `ProductionPackageV1` and emitting verified MP4s, contact sheets, `TechnicalQAReport`, and `AssetManifestV2`. *Forbidden from importing `engines/`, `adapters/`, `runtime/`, or `worker/`.*
-4. **Data Plane (`src/media_platform/db/`):** PostgreSQL 16 relational system of record (SQLite permanently banned per `ADR-002`) with composite tenant FKs, `CHECK` constraints, `updated_at` triggers, hashed-DSN pooled engines (`session.py`), and reversible Alembic migrations (`001`–`003`). *Forbidden from importing `adapters/`, `control/`, `engines/`, `production/`, `runtime/`, or `worker/`.*
-5. **External Integration Plane (`src/media_platform/ports/`, `adapters/`):** Typed Python `Protocol` contracts (`ports/llm.py`, `ports/media.py`, `ports/queue.py`, `ports/storage.py`) and swappable vendor adapters (`adapters/llm/`, `adapters/media/`, `adapters/storage/`). `ports/` and `contracts/` have zero downward imports; `adapters/` never imports `control/`, `db/`, `engines/`, `production/`, `runtime/`, or `worker/`.
+1. **Control Plane (`src/media_platform/control/`, future `web/`):** KIOSK deterministic supervisor (`budget.py`, `job_queue.py`, `approvals.py`, `workers.py`, `runs.py`, `provider_policy.py`, `storage_gc.py`, `visual_references.py`, `checkpoints.py`). *Forbidden from importing `adapters/`, `engines/`, `production/`, `runtime/`, or `worker/`.*
+2. **Content Plane (`src/media_platform/engines/`, `contracts/`):** Pluggable narrative/content engines (`engines/fiction/` — `story_bible.py`, `continuity.py`, `engine.py`, `visual_director.py`, `orchestrator.py`; `engines/trend/` in Phase 9) emitting immutable `ProductionPackageV1` / `ProductionPackageV2` contracts (`contracts/`). *Forbidden from importing `production/`, `adapters/`, `runtime/`, or `worker/`.*
+3. **Production Plane (`src/media_platform/production/`):** Shared deterministic media factory (`planner.py`, `visual_prompt.py`, `reference_selector.py`, `checkpoints.py`, `policy.py`, `cancellation.py`, `subtitles.py`, `audio.py`, `visual_validation.py`, `renderer.py`, `qa.py`, `pipeline.py`, `schemas.py`) consuming only `ProductionPackage` and `ports/`. *Forbidden from importing `engines/`, `adapters/`, `db/`, `control/`, `runtime/`, or `worker/`.*
+4. **Data Plane (`src/media_platform/db/`):** PostgreSQL 16 relational system of record (SQLite permanently banned per `ADR-002`) with composite tenant FKs, `CHECK` constraints, `updated_at` triggers, hashed-DSN pooled engines (`session.py`), and reversible Alembic migrations (`001`–`004`). *Forbidden from importing `adapters/`, `control/`, `engines/`, `production/`, `runtime/`, or `worker/`.*
+5. **External Integration Plane (`src/media_platform/ports/`, `adapters/`):** Typed Python `Protocol` contracts (`ports/llm.py`, `ports/media.py`, `ports/checkpoint.py`, `ports/queue.py`, `ports/storage.py`) and swappable vendor adapters (`adapters/llm/`, `adapters/media/`, `adapters/storage/`). `ports/` and `contracts/` have zero downward imports; `adapters/` never imports `control/`, `db/`, `engines/`, `production/`, `runtime/`, or `worker/`.
 
 **Edge Topologies (Not Extra Architectural Planes):**
-- **Composition Root (`src/media_platform/runtime/container.py`):** Assembles settings, DB pools, storage, control services, LLM providers, and engines at process startup. Lower planes may never import `runtime/`.
+- **Composition Root (`src/media_platform/runtime/container.py`):** Assembles settings, DB pools, storage, control services, LLM providers, `VisualDirector`, `GeminiShotPlanVisualQAReviewer`, `PostgresVisualReferenceResolver`, `PostgresProductionCheckpointStore`, `FictionEngine`, and `AutonomousFilmOrchestrator` at startup. Lower planes may never import `runtime/`.
 - **Execution Worker Runtime (`src/media_platform/worker/`):** Hardware capability prober (`probe.py`) and single-laptop `MediaRenderWorker` polling loop (`runtime.py`). Never imports `web/`.
 
 ---
@@ -103,7 +117,7 @@ All absolute and relative cross-plane imports are **automatically enforced on ev
 ├── CLAUDE.md                          # Root agent & contributor guardrail specification
 ├── README.md                          # This master project reference
 ├── config/
-│   └── model_profiles.yaml            # Explicit LLM profile registry, micro-USD pricing & fallback chains
+│   └── model_profiles.yaml            # Explicit LLM profile registry (gemini_free has fallback_profiles: [])
 ├── docker/
 │   └── docker-compose.infra.yml       # Localhost-only (127.0.0.1) postgres:16.4-alpine + pgsty/silo S3 server
 ├── docs/
@@ -112,38 +126,40 @@ All absolute and relative cross-plane imports are **automatically enforced on ev
 │   ├── audit/                         # ENGINEERING_AUDIT.md, FINDINGS.md, REMEDIATION_ROADMAP.md, TEST_RESULTS.md
 │   ├── ci/github-actions-ci.yml       # Canonical CI workflow template
 │   └── guides/
-│       ├── local_media_models.md      # Piper, Kokoro ONNX, and faster-whisper local installation guide
-│       └── visual_providers.md        # Pexels ($0.00), Veo, fal.ai, and local_footage setup & cost guide
+│       ├── local_media_models.md      # VoiceStudio, Piper, Kokoro ONNX, and faster-whisper setup guide
+│       └── visual_providers.md        # sd_cpp, muapi, wan2gp, hybrid, pexels, veo, fal, local_footage setup guide
 ├── scripts/
 │   ├── verify_host_env.py             # Non-destructive host hardware & FFmpeg h264_qsv audit
 │   ├── bootstrap.ps1 / .sh            # Local .venv & Docker Data Plane bootstrap
-│   ├── benchmark_llm.py               # Zero-cost Phase 2 structured LLM + FileLLMCache benchmark CLI
-│   ├── demo_fiction_episode.py        # Zero-DB Phase 3 Fiction Engine epistemic leak & auto-repair CLI demo
+│   ├── benchmark_llm.py               # Zero-cost structured LLM + FileLLMCache benchmark CLI
+│   ├── demo_fiction_episode.py        # Zero-DB Fiction Engine epistemic leak & auto-repair CLI demo
 │   ├── demo_render_short.py           # Zero-DB CLI rendering a 9:16 MP4 with real configured visual footage
-│   ├── run_real_visual_acceptance.py  # P0 3-scene real-footage acceptance runner (clock, brass filings, cellar latch)
-│   ├── run_media_worker.py            # Production MediaRenderWorker daemon CLI (real visuals mandatory)
+│   ├── manage_provider_policy.py      # Admin CLI to inspect/update per-channel ProviderPolicy allowlists
+│   ├── run_continuity_acceptance.py   # Continuity, voice-lock, and <=300s film-cap acceptance runner
+│   ├── run_real_visual_acceptance.py  # P0 3-scene real-footage acceptance runner
+│   ├── run_media_worker.py            # Production MediaRenderWorker daemon CLI (real visuals, VoiceStudio preflight, QA, checkpoints)
 │   └── smoke_test_local_models.py     # On-demand local Piper / Kokoro ONNX / faster-whisper smoke test CLI
 ├── src/media_platform/
-│   ├── core/                          # config.py, visual_config.py, logging.py (secret redaction), errors.py
-│   ├── contracts/                     # production_package.py (V1), asset_manifest.py (V1 + V2 + UUIDv5 helper)
-│   ├── ports/                         # llm.py, media.py (prompt builder + video DTOs), queue.py, storage.py
+│   ├── core/                          # config.py, constants.py (MAX_FILM_DURATION_SEC=300), visual_config.py, logging.py, errors.py
+│   ├── contracts/                     # production_package.py (V1/V2), shot_plan.py, shot_validation.py, visual_qa.py, visual_types.py, asset_manifest.py (V1/V2)
+│   ├── ports/                         # llm.py (LLMMediaInput), media.py (ConfigurableTTS, VisualReferenceResolver, ShotPlanVisualQA), checkpoint.py, queue.py, storage.py
 │   ├── db/
 │   │   ├── session.py                 # Hashed-DSN cached SQLAlchemy 2.0 pools & session_scope()
 │   │   ├── models/                    # core.py (9 tables) & fiction.py (6 Story Bible tables)
-│   │   └── migrations/versions/       # 001_initial_core, 002_fiction_story_bible, 003_audit_hardening
-│   ├── control/                       # budget.py, job_queue.py, approvals.py, workers.py, runs.py, storage_gc.py
+│   │   └── migrations/versions/       # 001_initial_core, 002_fiction_story_bible, 003_audit_hardening, 004_continuity_voice_film_cap
+│   ├── control/                       # budget.py, job_queue.py, approvals.py, workers.py, runs.py, provider_policy.py, storage_gc.py, visual_references.py, checkpoints.py
 │   ├── adapters/
-│   │   ├── llm/                       # gemini_provider.py, openai_compat_provider.py, mock_provider.py, cache.py, structured.py
-│   │   ├── media/                     # visual_providers.py, piper_tts.py, kokoro_tts.py, whisper_aligner.py, synthetic.py (test-only)
+│   │   ├── llm/                       # gemini_provider.py (inlineData), openai_compat_provider.py, mock_provider.py, cache.py, structured.py
+│   │   ├── media/                     # visual_providers.py, gemini_visual_qa.py, voicestudio_tts.py, piper_tts.py, kokoro_tts.py, whisper_aligner.py, synthetic.py (test-only)
 │   │   └── storage/                   # s3_minio.py (create-only single/multipart) & local_fs.py (hardlink + signed URLs)
-│   ├── engines/fiction/               # story_bible.py, validator.py, engine.py, schemas.py
-│   ├── production/                    # planner.py, policy.py, cancellation.py, subtitles.py, audio.py, visual_validation.py, renderer.py, qa.py, pipeline.py, schemas.py
+│   ├── engines/fiction/               # story_bible.py, continuity.py, engine.py, visual_director.py, orchestrator.py, schemas.py
+│   ├── production/                    # planner.py, visual_prompt.py, reference_selector.py, checkpoints.py, policy.py, cancellation.py, subtitles.py, audio.py, visual_validation.py, renderer.py, qa.py, pipeline.py, schemas.py
 │   ├── worker/                        # probe.py (FFmpeg 4–7+ hardware prober) & runtime.py (MediaRenderWorker)
 │   └── runtime/                       # container.py (PlatformContainer composition root)
 └── tests/
-    ├── unit/                          # Boundaries, config, container, budget, queue, workers, runs, LLM, fiction, adapters, production, probe
+    ├── unit/                          # Boundaries, contracts, config, container, budget, queue, workers, runs, LLM, fiction, VisualDirector, VisualQA, references, checkpoints, orchestrator
     ├── security/                      # Approval HMAC lock, path safety, log redaction, storage immutability, shell/drawtext AST checks
-    └── integration/                   # Live PG16 migrations/FKs, concurrency races, Story Bible, S3/Silo, FFmpeg real-video & worker E2E, orphan GC
+    └── integration/                   # Live PG16 migrations/FKs, concurrency races, Story Bible parity, reference resolver, checkpointing, orchestrator E2E, S3/Silo, FFmpeg worker E2E, orphan GC
 ```
 
 ---
@@ -160,17 +176,16 @@ Copy `.env.example` to `.env` (never commit `.env`). All credentials use `pydant
 | **Object Storage** | `STORAGE_BACKEND` | `s3` | `s3` (Silo/MinIO/R2/AWS) or `local` (forbidden outside `development`). |
 | | `S3_ENDPOINT_URL`, `S3_REGION`, `S3_BUCKET` | `http://127.0.0.1:9000`, `us-east-1`, `media-artifacts` | S3-compatible endpoint and bucket (`ensure_bucket()` auto-creates locally). |
 | | `S3_ACCESS_KEY_ID`, `S3_SECRET_ACCESS_KEY` | *(required for `s3`)* | Must not contain placeholder markers in staging/production. |
-| **Budget & Safety** | `ALLOW_PAID_INFERENCE` | `false` | **Must** be `true` to invoke paid LLM profiles or paid video APIs (`veo`, `fal`). |
+| **Budget & Safety** | `ALLOW_PAID_INFERENCE` | `false` | **Must** be `true` to invoke paid LLM profiles or paid visual APIs (`muapi`, `open_gen_ai`, `veo`, `fal`). |
 | | `DAILY_BUDGET_USD` / `PER_JOB_MAX_COST_USD` | `0.00` / `0.00` | Hard PostgreSQL two-phase reservation ceilings per workspace/job. |
 | **Approvals** | `APPROVAL_SIGNING_KEY` | *(required in staging/prod)* | Control-Plane-only HMAC-SHA256 key (`>= 32` chars, high entropy, no edge whitespace). Never provisioned to workers. |
 | | `AUTHORIZED_REVIEWERS` | `[]` | Comma-separated or JSON list of allowed reviewer IDs (non-empty required in staging/prod). |
-| **LLM Providers** | `GEMINI_API_KEY` | *(optional)* | Header-only (`x-goog-api-key`) auth for Gemini LLM and Google Veo. |
-| | `OPENAI_COMPAT_BASE_URL`, `OPENAI_COMPAT_API_KEY` | *(optional)* | OpenAI-compatible or local Ollama (`http://127.0.0.1:11434/v1`) endpoint. |
-| **Visual Providers** | `VISUAL_PROVIDER` | *(none — fail-closed)* | **`pexels`** ($0.00 stock video), **`veo`** (Google Veo), **`fal`** (fal.ai Wan 2.1/Kling), or **`local_footage`** ($0.00 local clips). **Production never defaults or falls back to `synthetic`.** |
-| | `PEXELS_API_KEY` | *(required for `pexels`)* | Free Pexels Video API key (`Authorization` header, $0.00, 200 req/hr). |
-| | `FAL_KEY` | *(required for `fal`)* | fal.ai API key (`Authorization: Key ...`, requires `ALLOW_PAID_INFERENCE=true`). |
-| | `VISUAL_MODEL` | provider default | Optional override (`veo-3.0-generate-001` or `fal-ai/wan/v2.1/1.3b/text-to-video`). |
-| | `VISUAL_LOCAL_DIR` | *(required for `local_footage`)* | Directory containing `scenes.json` or `scene_00.mp4`..`scene_NN.mp4`. |
+| **LLM & Visual QA** | `GEMINI_API_KEY` | *(optional)* | Header-only (`x-goog-api-key`) auth for `gemini_free` (`VisualDirector`, `GeminiShotPlanVisualQAReviewer`) and Veo. |
+| | `OPENAI_COMPAT_BASE_URL`, `OPENAI_COMPAT_API_KEY` | *(optional)* | OpenAI-compatible or local FreeLLMAPI/Ollama endpoint (rejects multimodal image inputs fail-closed). |
+| **Visual Providers** | `VISUAL_PROVIDER` | *(none — fail-closed)* | `sd_cpp` ($0.00 local keyframes), `muapi`/`open_gen_ai`, `wan2gp`, `hybrid`, `veo`, `fal`, `pexels` ($0.00 stock), or `local_footage`. **Production never defaults or falls back to `synthetic`.** |
+| | `SD_CPP_BIN`, `SD_CPP_MODEL`, `SD_CPP_VAE`, `SD_CPP_LLM` | *(optional)* | Local `stable-diffusion.cpp` (`sd-cli`) Vulkan/CPU/Metal keyframe engine ($0.00). |
+| | `PEXELS_API_KEY`, `MUAPI_API_KEY`, `FAL_KEY` | *(optional)* | Provider API keys sent strictly via HTTP headers. |
+| **Local Neural TTS** | `VOICESTUDIO_BASE_URL`, `VOICESTUDIO_MODEL`, `VOICESTUDIO_API_KEY` | `http://127.0.0.1:3900`, `omnivoice` | Local VoiceStudio Vulkan/CPU TTS server with live `/health`, `/openapi.json`, `/profiles` preflight. |
 
 ---
 
@@ -180,7 +195,10 @@ All 15 relational tables enforce composite tenant foreign keys (`(workspace_id, 
 
 - **`001_initial_core` (9 tables):** `workspaces`, `channels`, `workers`, `production_runs`, `jobs`, `artifacts`, `approval_records`, `model_usage_ledger`, `audit_events` + `trg_production_runs_updated_at`.
 - **`002_fiction_story_bible` (6 tables):** `story_series`, `story_characters`, `story_episodes`, `story_facts`, `character_knowledge_states`, `story_timeline_events` + `updated_at` triggers.
-- **`003_audit_hardening`:** Adds `approval_records.signing_key_id` & `signature_version` (`v1`/`v2`), `story_episodes.featured_characters_json` & `facts_to_reveal_json`, and `learned_in_episode_num >= 0` for Episode-0 baseline knowledge.
+- **`003_audit_hardening`:** Adds `approval_records.signing_key_id` & `signature_version` (`v1`/`v2`), `story_episodes.featured_characters_json` & `facts_to_reveal_json`, and `learned_in_episode_num >= 0`.
+- **`004_continuity_voice_film_cap`:** Adds persistent narrator lock (`narrator_tts_provider`, `narrator_tts_model`, `narrator_voice_profile_id`, `voice_seed`, `voice_instructions`), `visual_continuity_json`, and `max_film_duration_sec` (`1..300`) on `story_series`; `visual_continuity_override_json` and `target_duration_sec` (`1..300`) on `story_episodes`; and `package_schema_version` (`1.0`/`2.0`) on `production_runs`.
+
+*Note: PR #16 introduced zero new tables or migrations—cross-episode prop/clue state replays from `story_episodes.script_json`, and visual reference metadata and resumable checkpoints reuse `artifacts.provenance_metadata` + content-addressed `ObjectStoragePort`.*
 
 ---
 
@@ -215,7 +233,7 @@ uv run pytest tests/unit tests/security -v -rs
 # 1. Start localhost-only Postgres 16.4 + Silo S3 server
 .\scripts\bootstrap.ps1
 
-# 2. Verify full reversible Alembic migration cycle
+# 2. Verify full reversible Alembic migration cycle (001 -> 004 -> base -> 004)
 uv run --active alembic upgrade head
 uv run --active alembic downgrade base
 uv run --active alembic upgrade head
@@ -226,67 +244,66 @@ $env:TEST_DATABASE_URL="postgresql+psycopg://media_user:change_me_local_dev_only
 uv run --active pytest tests/integration -v -rs
 ```
 
-### C. Content & Real-Visual End-to-End Automated Runs
+### C. Autonomous Film Orchestration & Acceptance Runs
 
 ```powershell
-# Phase 2: Benchmark structured LLM + FileLLMCache ($0.00 mock or configured provider)
+# Phase 2: Benchmark structured LLM + FileLLMCache
 uv run --active python scripts/benchmark_llm.py --profile mock_dev --runs 3
 
 # Phase 3: Run Fiction Engine Story Bible epistemic-leak detection & auto-repair demo
 uv run --active python scripts/demo_fiction_episode.py
 
-# Phase 4 (P0 Acceptance): Render the 3-scene real-footage thriller Short + Contact Sheet + JSON Report
-# Option 1 ($0.00 real vertical stock video via Pexels):
-$env:VISUAL_PROVIDER="pexels"
-$env:PEXELS_API_KEY="YOUR_PEXELS_KEY"
-uv run --active python scripts/run_real_visual_acceptance.py
+# P0 Real-Footage Acceptance (supports sd_cpp, pexels, hybrid, veo, fal, local_footage)
+$env:VISUAL_PROVIDER="sd_cpp"
+uv run --active python scripts/run_real_visual_acceptance.py --tts voicestudio --tts-speed 0.94 --bgm-volume 0.10
 
-# Option 2 (Bespoke AI video via Google Veo or fal.ai — requires explicit paid opt-in):
-$env:VISUAL_PROVIDER="veo"           # or "fal"
-$env:GEMINI_API_KEY="YOUR_KEY"       # or $env:FAL_KEY="YOUR_KEY"
-$env:ALLOW_PAID_INFERENCE="true"
-uv run --active python scripts/run_real_visual_acceptance.py
-
-# Option 3 ($0.00 local real footage directory):
-uv run --active python scripts/run_real_visual_acceptance.py --visuals local_footage --visual-local-dir ./my_clips
+# Admin ProviderPolicy governance CLI
+uv run --active python scripts/manage_provider_policy.py --help
 ```
 
-Inspect the acceptance outputs before approving:
-- `scratch/p0_acceptance/run_<id>/output/visual_contact_sheet.png` (3-frame/scene visual inspection grid)
-- `scratch/p0_acceptance/run_<id>/output/final_short.mp4` (final 1080×1920 MP4 with synced narration & `.ass` captions)
-- `scratch/p0_acceptance/run_<id>/output/acceptance_report.json` (per-scene prompts, provider IDs, paths, motion & relevance scores, QA report)
+Programmatic entry point for serialized episode production (via `PlatformContainer`):
+```python
+from media_platform.runtime import PlatformContainer
+
+with PlatformContainer.from_settings() as container:
+    assert container.film_orchestrator is not None
+    result = container.film_orchestrator.start_episode_production(
+        workspace_id=ws_id,
+        channel_id=ch_id,
+        series_id=series_id,
+        episode_number=1,
+        profile_name="gemini_free",
+        idempotency_key="series:ep1:v1",
+        target_duration_sec=60,
+    )
+    # Enqueues RENDER_SHORT -> MediaRenderWorker renders & halts at AWAITING_APPROVAL
+```
 
 ### D. Autonomous Single-Laptop Production Worker (`MediaRenderWorker`)
 
 ```powershell
-# Development single-job execution with explicit local hardware capability promotion & real visuals:
-$env:VISUAL_PROVIDER="pexels"
-$env:PEXELS_API_KEY="YOUR_PEXELS_KEY"
-uv run --active python scripts/run_media_worker.py --once --visuals pexels --trust-local-probe
+# Development single-job execution with real local visuals, VoiceStudio preflight, Visual QA & checkpoints:
+$env:VISUAL_PROVIDER="sd_cpp"
+uv run --active python scripts/run_media_worker.py --once --visuals sd_cpp --tts voicestudio --trust-local-probe
 
-# Production continuous worker with existing registered credentials, Kokoro ONNX TTS & faster-whisper:
+# Production continuous worker with existing registered credentials & <=300s FILM_DURATION_POLICY:
 uv run --active python scripts/run_media_worker.py `
   --worker-id "<WORKER_UUID>" `
   --worker-token "<BEARER_TOKEN>" `
-  --visuals pexels `
-  --tts kokoro --kokoro-model .\.cache\models\kokoro\kokoro-v1.0.onnx --kokoro-voices .\.cache\models\kokoro\voices-v1.0.bin `
+  --visuals sd_cpp `
+  --tts voicestudio --tts-speed 0.94 --bgm-volume 0.10 `
   --aligner whisper --whisper-model base.en
-```
-
-Optional local neural model verification (outside CI):
-```powershell
-uv run --active python scripts/smoke_test_local_models.py --piper-model .\.cache\models\piper\en_US-lessac-medium.onnx
 ```
 
 ---
 
-## 8. Hard Security, Budget, Anti-Placeholder & Reliability Guarantees
+## 8. Hard Security, Budget, Visual QA & Reliability Guarantees
 
-- **Zero Silent Paid Spend:** `ALLOW_PAID_INFERENCE=false`, `DAILY_BUDGET_USD=0.00`, and `PER_JOB_MAX_COST_USD=0.00` by default. Paid LLM calls use ACID `SELECT ... FROM workspaces FOR UPDATE` reservations; paid visual providers (`veo`, `fal`) raise `BudgetEnforcementError` unless `ALLOW_PAID_INFERENCE=true`.
-- **Zero Production Placeholders:** Production CLIs (`run_media_worker.py`, `demo_render_short.py`, `run_real_visual_acceptance.py`) and default `MediaProductionPipeline(allow_placeholder_visuals=False)` reject `SyntheticVisualAdapter`, solid-color frames, flat geometric color bands, static/frozen videos, duplicate scene clips, and off-topic footage before FFmpeg composition.
-- **Strict Run Binding & Complete `AssetManifestV2` Lineage:** `MediaRenderWorker` binds every job's `ProductionPackageV1` to its exact PostgreSQL `ProductionRun` and `Channel` (failing closed on payload vs. persisted digest divergence). `AssetManifestV2` independently re-hashes all files on disk, records full `voice_master` and `mixed_audio` provenance, and assigns retry-stable deterministic UUIDv5 artifact IDs.
-- **Cooperative Cancellation & Orphan Storage GC:** Operator cancellation or lease loss signals `CancellationToken`, terminates active FFmpeg/ffprobe subprocesses cleanly, rolls back without committing `Artifact` rows, cleans up scratch files in `finally:`, and leaves unreferenced S3 objects for retention-safe `ArtifactGarbageCollector` sweeps (which defer automatically while workspace jobs are active).
-- **Cryptographic Approval Lock (Zero Bypass):** Transitioning to `APPROVED` or `PUBLISHED` unconditionally verifies a `v2` HMAC-SHA256 `ApprovalRecord` binding MP4 bytes and Unicode-NFC `PublishBundle`. Rework automatically invalidates prior approvals; `PUBLISHED` requires receipt-gated `record_publication()`.
+- **Zero Silent Paid Spend:** `ALLOW_PAID_INFERENCE=false`, `DAILY_BUDGET_USD=0.00`, and `PER_JOB_MAX_COST_USD=0.00` by default. `gemini_free` has `fallback_profiles: []` (zero silent paid/local fallback). Paid LLM calls use ACID `SELECT ... FROM workspaces FOR UPDATE` reservations; paid visual providers raise `BudgetEnforcementError` unless both Admin `ProviderPolicy.allow_paid_visuals=True` and `ALLOW_PAID_INFERENCE=true`.
+- **Zero Production Placeholders & Honest Visual QA:** Production CLIs and default `MediaProductionPipeline(allow_placeholder_visuals=False)` reject `SyntheticVisualAdapter`, solid frames (per-channel spatial `color_std`), flat geometric bands, static clips, and cross-scene duplicates. `GeminiShotPlanVisualQAReviewer` inspects actual pixels/sampled video frames on `gemini_free` with conservative `PASS`/`FAIL`/`NEEDS_HUMAN_REVIEW`/`UNVERIFIED` verdicts and at most 2 bounded per-scene regenerations.
+- **Cross-Episode Continuity & Tenant-Safe References:** `StoryBibleSnapshot` reconstructs episode-N character life state, fact visibility, recurring prop state, and historical clues deterministically from `StoryEpisode.script_json` (exact PostgreSQL/in-memory parity). `PostgresVisualReferenceResolver` enforces workspace ownership, series/episode bounds, path-traversal rejection, and live SHA-256 verification before `select_compatible_visual_reference()` conditions generation.
+- **Verified Resumable Checkpoints:** `ProductionCheckpointPort` hashes all material upstream inputs per stage (never bare filenames/scene indices), persists only verified objects in `ObjectStoragePort` + `Artifact`, never caches `FAIL`/`UNVERIFIED` visuals as accepted passes, and resumes cleanly after scratch-directory deletion.
+- **Cryptographic Approval Lock (Zero Bypass):** `AutonomousFilmOrchestrator` blocks Episode `N+1` until Episode `N` reaches `APPROVED` or `PUBLISHED` and halts every run at `AWAITING_APPROVAL`. Transitioning to `APPROVED` or `PUBLISHED` unconditionally verifies a `v2` HMAC-SHA256 `ApprovalRecord` via `ApprovalService`.
 - **Zero Shell Injection & Path/Secret Hygiene:** `shell=True`, `os.system()`, and FFmpeg `drawtext` are banned (`ruff S602/S605` + AST tests). All paths pass `safe_resolve_path()`, API keys travel exclusively in HTTP headers, and post-traceback log redaction scrubs secrets while preserving `fencing_token` and LLM token counts.
 
 ---
@@ -304,8 +321,8 @@ Every PR and push to `main` runs two least-privilege (`permissions: contents: re
 
 - **[`CLAUDE.md`](CLAUDE.md)** — Root operating specification and non-negotiable engineering guardrails for coding agents.
 - **[`.claude/skills/`](.claude/skills/)** — Modular Claude Code automation skills:
-  - [`project-architecture`](.claude/skills/project-architecture/SKILL.md) — Complete 5-plane architecture, DB schema, contracts, and AST boundary rules.
-  - [`automated-pipeline-ops`](.claude/skills/automated-pipeline-ops/SKILL.md) — End-to-end local/worker execution, visual providers, acceptance testing, and storage GC runbook.
+  - [`project-architecture`](.claude/skills/project-architecture/SKILL.md) — Complete 5-plane architecture, DB schema (`001`–`004`), V1/V2/ShotPlan/VisualQA contracts, and AST boundary rules.
+  - [`automated-pipeline-ops`](.claude/skills/automated-pipeline-ops/SKILL.md) — End-to-end local/worker execution, visual & VoiceStudio providers, orchestration, checkpoints, and storage GC runbook.
   - [`quality-and-ci-gate`](.claude/skills/quality-and-ci-gate/SKILL.md) — Mandatory lint, strict mypy, security, Alembic, and zero-skip integration verification workflow.
   - [`phase-implementation-playbook`](.claude/skills/phase-implementation-playbook/SKILL.md) — Autonomous build playbooks for Phase 5 (Approval Console), Phase 6 (Publishers), and Phases 7–13.
 - **[`docs/README.md`](docs/README.md)** — Architecture ADRs (`001`–`003`), component matrix, risk register, audit reports (`docs/audit/`), and setup guides (`docs/guides/`).
