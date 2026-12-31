@@ -65,16 +65,17 @@ def _build_episode_system_prompt(
         "(8) reversal reframing an earlier clue, and (9) payoff tied back to the opening hook. "
         "Every beat MUST connect causally from the previous beat (`cause_from_previous_beat`) "
         "and produce concrete information or consequence — never write a disconnected sequence "
-        "of eerie props. Track recurring props in `initial_props` and `prop_changes` with explicit "
-        "reasons. Obey the Story Bible epistemic matrix and Visual Continuity Bible strictly: "
-        "preserve location, interior/exterior lock, and time of day unless a beat declares an "
-        "explicit `transition_reason`. Zero AI thriller cliches. Return strict "
+        "of eerie props. Track newly introduced props in `initial_props` (never redeclare "
+        "already-active historical props) and mutate props via `prop_changes` with explicit "
+        "reasons. Obey the Story Bible epistemic matrix, historical clues, and Visual Continuity "
+        "Bible strictly: preserve location, interior/exterior lock, and time of day unless a beat "
+        "declares an explicit `transition_reason`. Zero AI thriller cliches. Return strict "
         "EpisodeScriptDraft JSON."
     )
 
 
 def _format_story_bible_context(snapshot: StoryBibleSnapshot, episode_number: int) -> str:
-    """Render a compact, structured Story Bible prompt block including voice & visual bible."""
+    """Render a compact, structured Story Bible prompt block including props & clue ledgers."""
     lines = [
         f"SERIES: {snapshot.series_title} (slug={snapshot.series_slug})",
         f"PREMISE: {snapshot.premise}",
@@ -122,6 +123,24 @@ def _format_story_bible_context(snapshot: StoryBibleSnapshot, episode_number: in
         lines.append(
             f"- {char.name} [{char.role.value}] | {alive_label} | visual: {char.visual_signature}"
         )
+
+    if snapshot.active_props:
+        lines.extend(["", "ACTIVE RECURRING PROPS (FROM PRIOR EPISODES — DO NOT REDECLARE):"])
+        for prop in snapshot.active_props.values():
+            holder_lbl = prop.holder or "none"
+            lines.append(
+                f"- {prop.prop_id}: {prop.description} | state={prop.state} | "
+                f"loc={prop.location_id} | holder={holder_lbl}"
+            )
+
+    if snapshot.historical_clues:
+        lines.extend(["", "HISTORICAL CLUES AVAILABLE FOR PAYOFF:"])
+        for clue in snapshot.historical_clues.values():
+            status_lbl = "PAID_OFF" if clue.paid_off else "OPEN"
+            lines.append(
+                f"- {clue.clue_key} [{status_lbl}] (setup Ep {clue.setup_episode_num} "
+                f"scene {clue.setup_scene_index}): {clue.source}"
+            )
 
     lines.append("")
     lines.append("CANONICAL FACTS & EPISTEMIC MATRIX (WHO KNOWS WHAT ENTERING THIS EPISODE):")
@@ -229,15 +248,7 @@ def compile_production_package(
     subtitle_margin_v: int = 440,
     emit_v2: bool | None = None,
 ) -> ProductionPackage:
-    """Compile a validated EpisodeScriptDraft into ProductionPackageV1 or ProductionPackageV2.
-
-    - Series-level `narrator_voice_profile_id` ALWAYS takes precedence over LLM `draft.voice_id`.
-    - Emits `ProductionPackageV2` whenever ANY narrator lock, custom duration configuration,
-      or `VisualContinuitySpec` is active (or `emit_v2=True`), preventing unintended V1
-      downgrades that would discard narrator or duration settings.
-    - Preserves `ProductionPackageV1` for legacy snapshots without V2 settings so existing V1
-      canonical hashes and callers stay 100% backward compatible.
-    """
+    """Compile a validated EpisodeScriptDraft into ProductionPackageV1 or ProductionPackageV2."""
     locked_voice_id = _resolve_locked_voice_id(snapshot, draft)
     ep_outline = snapshot.outlines.get(draft.episode_number)
     active_bible = (
@@ -307,7 +318,23 @@ def compile_production_package(
             ),
         )
 
-    prop_ledger: dict[str, PropRecord] = {p.prop_id: p for p in draft.initial_props}
+    # Seed prop ledger with cross-episode hydrated props, then add newly introduced props
+    prop_ledger: dict[str, PropRecord] = {
+        pid: PropRecord(
+            prop_id=hp.prop_id,
+            description=hp.description,
+            location_id=hp.location_id,
+            state=hp.state,
+            holder=hp.holder,
+            introduced_scene_index=hp.introduced_scene_index,
+            last_changed_scene_index=hp.last_changed_scene_index,
+            last_change_reason=hp.last_change_reason,
+        )
+        for pid, hp in snapshot.active_props.items()
+    }
+    for init_prop in draft.initial_props:
+        prop_ledger.setdefault(init_prop.prop_id, init_prop)
+
     resolved_bible: VisualContinuitySpec | None = None
     cur_loc = ""
     cur_loc_desc = ""
@@ -324,7 +351,7 @@ def compile_production_package(
             **active_bible.character_visual_signatures,
         }
         merged_prop_descs = {
-            **{p.prop_id: p.description for p in draft.initial_props},
+            **{pid: p.description for pid, p in prop_ledger.items()},
             **active_bible.recurring_prop_descriptions,
         }
         resolved_bible = active_bible.model_copy(
@@ -345,20 +372,21 @@ def compile_production_package(
         if beat.time_of_day is not None:
             cur_time = beat.time_of_day
 
-        for pchange in beat.prop_changes:
-            if pchange.prop_id in prop_ledger:
-                existing_p = prop_ledger[pchange.prop_id]
-                prop_ledger[pchange.prop_id] = existing_p.model_copy(
-                    update={
-                        "state": pchange.new_state,
-                        "location_id": pchange.new_location_id or existing_p.location_id,
-                        "holder": (
-                            pchange.new_holder
-                            if pchange.new_holder is not None
-                            else existing_p.holder
-                        ),
-                    }
-                )
+        if not beat.is_flashback:
+            for pchange in beat.prop_changes:
+                if pchange.prop_id in prop_ledger:
+                    existing_p = prop_ledger[pchange.prop_id]
+                    prop_ledger[pchange.prop_id] = existing_p.model_copy(
+                        update={
+                            "state": pchange.new_state,
+                            "location_id": pchange.new_location_id or existing_p.location_id,
+                            "holder": (
+                                pchange.new_holder
+                                if pchange.new_holder is not None
+                                else existing_p.holder
+                            ),
+                        }
+                    )
 
         continuity_meta: SceneContinuityMetadata | None = None
         if cur_loc and cur_env is not None and cur_time is not None:

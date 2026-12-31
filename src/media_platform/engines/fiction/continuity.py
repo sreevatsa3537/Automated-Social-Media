@@ -1,10 +1,12 @@
 """Two-stage Fiction Engine continuity validator (deterministic-first, optional LLM critic).
 
 Enforces:
-- Epistemic leaks, character life states, weak hooks, clichés, generic outros.
-- Causal plot progression (protagonist goal, personal stakes, beat cause->consequence chain,
-  clue setup before payoff/reversal).
-- Prop continuity ledger (no unintroduced props or unexplained prop state/location changes).
+- Epistemic leaks, character lifecycle (introduction & death boundaries), weak hooks, cliches.
+- Causal plot progression (protagonist goal, personal stakes, non-placeholder beat
+  cause->consequence chain, chronological clue setup before payoff/reversal).
+- Cross-episode prop continuity ledger (no unintroduced props, no unexplained reintroduction,
+  no mutation of destroyed/removed props outside flashbacks, no unsupported state/location/holder
+  changes, flashback isolation).
 - Visual continuity locks (unmotivated location/environment/time transitions, exterior drift
   inside locked interiors, daylight drift inside locked nighttime worlds).
 - Per-beat duration bounds (<= 30s) and hard 300-second maximum film duration ceiling.
@@ -27,6 +29,7 @@ from media_platform.engines.fiction.schemas import (
     PropRecord,
     StoryBibleSnapshot,
 )
+from media_platform.engines.fiction.story_bible import is_prop_state_destroyed_or_removed
 from media_platform.ports.llm import StructuredLLMGeneratorPort
 
 DEFAULT_CLICHE_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
@@ -89,6 +92,38 @@ _DAYLIGHT_DRIFT_RE = re.compile(
     re.IGNORECASE,
 )
 
+_GENERIC_CAUSAL_PLACEHOLDERS: frozenset[str] = frozenset(
+    {
+        "n/a",
+        "na",
+        "none",
+        "null",
+        "tbd",
+        "todo",
+        "same",
+        "continues",
+        "continued",
+        "next",
+        "next scene",
+        "next beat",
+        "previous beat",
+        "from previous beat",
+        "story continues",
+        "things escalate",
+        "action continues",
+        "placeholder",
+    }
+)
+_PROP_RECOVERY_MARKERS: tuple[str, ...] = (
+    "repaired",
+    "replaced",
+    "recovered",
+    "rebuilt",
+    "restored",
+    "new copy",
+    "spare",
+)
+
 _WORD_RE = re.compile(r"[A-Za-z0-9']+")
 _ALLOWED_SPEAKING_KNOWLEDGE = frozenset({EpistemicState.KNOWS, EpistemicState.SUSPECTS})
 _MAX_BEAT_DURATION_SEC = 30.0
@@ -96,6 +131,19 @@ _MAX_BEAT_DURATION_SEC = 30.0
 
 def _count_words(text: str) -> int:
     return len(_WORD_RE.findall(text))
+
+
+def _norm_text(text: str) -> str:
+    return " ".join(text.strip().lower().split())
+
+
+def _is_generic_causal_placeholder(text: str) -> bool:
+    norm = _norm_text(text)
+    if not norm:
+        return True
+    if norm in _GENERIC_CAUSAL_PLACEHOLDERS:
+        return True
+    return len(_WORD_RE.findall(norm)) < 2
 
 
 @dataclass(frozen=True)
@@ -147,7 +195,7 @@ def _draft_uses_causal_structure(
         return True
     if draft.initial_props or draft.visual_continuity_override is not None:
         return True
-    if snapshot.visual_continuity is not None:
+    if snapshot.visual_continuity is not None or snapshot.active_props or snapshot.historical_clues:
         return True
     return any(
         b.narrative_function is not None
@@ -175,9 +223,10 @@ class DeterministicContinuityValidator:
         *,
         snapshot: StoryBibleSnapshot,
         draft: EpisodeScriptDraft,
-        all_valid_facts: set[str],
+        historical_facts: set[str],
         violations: list[ContinuityViolation],
     ) -> None:
+        # A. Protagonist objective & personal stakes
         has_goal = bool(draft.protagonist_goal.strip()) or any(
             bool(b.protagonist_objective.strip()) for b in draft.beats
         )
@@ -203,9 +252,29 @@ class DeterministicContinuityValidator:
                 )
             )
 
-        prop_ledger: dict[str, PropRecord] = {}
+        # B. Cross-episode hydrated prop ledger + new episode initial_props
+        historical_prop_ids = set(snapshot.active_props.keys())
+        prop_ledger: dict[str, PropRecord] = {
+            pid: PropRecord(
+                prop_id=hp.prop_id,
+                description=hp.description,
+                location_id=hp.location_id,
+                state=hp.state,
+                holder=hp.holder,
+                introduced_scene_index=hp.introduced_scene_index,
+                last_changed_scene_index=hp.last_changed_scene_index,
+                last_change_reason=hp.last_change_reason,
+            )
+            for pid, hp in snapshot.active_props.items()
+        }
+        destroyed_props: set[str] = {
+            pid for pid, hp in snapshot.active_props.items() if hp.is_removed_or_destroyed
+        }
+        seen_new_props: set[str] = set()
+        new_props_by_scene: dict[int, list[str]] = {}
+
         for prop in draft.initial_props:
-            if prop.prop_id in prop_ledger:
+            if prop.prop_id in seen_new_props:
                 violations.append(
                     ContinuityViolation(
                         code="DUPLICATE_PROP_ID",
@@ -215,8 +284,33 @@ class DeterministicContinuityValidator:
                         repair_hint="Keep every recurring prop_id unique in the ledger.",
                     )
                 )
-            prop_ledger[prop.prop_id] = prop
+                continue
+            seen_new_props.add(prop.prop_id)
 
+            if prop.prop_id in historical_prop_ids:
+                violations.append(
+                    ContinuityViolation(
+                        code="UNEXPLAINED_PROP_REINTRODUCTION",
+                        severity="ERROR",
+                        scene_index=prop.introduced_scene_index,
+                        message=(
+                            f"Prop '{prop.prop_id}' already exists in the cross-episode Story "
+                            "Bible ledger and must not be redeclared in initial_props."
+                        ),
+                        repair_hint=(
+                            f"Remove '{prop.prop_id}' from initial_props and mutate its state "
+                            "via beat.prop_changes if needed."
+                        ),
+                    )
+                )
+                continue
+
+            prop_ledger[prop.prop_id] = prop
+            if is_prop_state_destroyed_or_removed(prop.state):
+                destroyed_props.add(prop.prop_id)
+            new_props_by_scene.setdefault(prop.introduced_scene_index, []).append(prop.prop_id)
+
+        # C. Visual continuity baseline (episode override > series bible)
         ep_outline = snapshot.outlines.get(draft.episode_number)
         active_bible = (
             draft.visual_continuity_override
@@ -229,9 +323,18 @@ class DeterministicContinuityValidator:
         )
         prev_time: TimeOfDay | None = active_bible.time_of_day if active_bible is not None else None
 
-        setup_clues: set[str] = set(all_valid_facts) | set(prop_ledger.keys())
+        # D. Chronological clue setup catalog: ONLY historical clues, historical facts, and
+        #    historical props exist before beat 0. Current-episode setups enter strictly AFTER
+        #    payoff validation on their setup beat (closing the same-beat setup/payoff loophole).
+        setup_clues: set[str] = (
+            set(snapshot.historical_clues.keys())
+            | set(historical_facts)
+            | set(historical_prop_ids)
+        )
+        seen_causes: set[str] = set()
 
         for beat in draft.beats:
+            # 1. Beat contribution & causal chain
             has_contribution = bool(
                 beat.information_revealed.strip()
                 or beat.consequence.strip()
@@ -253,43 +356,111 @@ class DeterministicContinuityValidator:
                     )
                 )
 
-            if beat.scene_index > 0 and not beat.cause_from_previous_beat.strip():
+            if beat.consequence.strip() and _is_generic_causal_placeholder(beat.consequence):
                 violations.append(
                     ContinuityViolation(
-                        code="DISCONNECTED_CAUSAL_BEAT",
+                        code="GENERIC_CAUSAL_PLACEHOLDER",
                         severity="ERROR",
                         scene_index=beat.scene_index,
                         message=(
-                            f"Beat {beat.scene_index} is missing cause_from_previous_beat linking "
-                            "it causally to the preceding scene."
+                            f"Beat {beat.scene_index} consequence '{beat.consequence}' is a "
+                            "generic placeholder rather than a concrete story consequence."
                         ),
-                        repair_hint=(
-                            "Populate cause_from_previous_beat explaining how the prior beat "
-                            "directly triggers this beat."
-                        ),
+                        repair_hint="Describe the concrete narrative consequence of this beat.",
                     )
                 )
 
-            for clue in beat.clue_setup_keys:
-                setup_clues.add(clue)
-
-            for payoff_key in beat.clue_payoff_keys:
-                if payoff_key not in setup_clues:
+            if beat.scene_index > 0:
+                if not beat.cause_from_previous_beat.strip():
                     violations.append(
                         ContinuityViolation(
-                            code="CLUE_WITHOUT_SETUP",
+                            code="DISCONNECTED_CAUSAL_BEAT",
                             severity="ERROR",
                             scene_index=beat.scene_index,
                             message=(
-                                f"Beat {beat.scene_index} pays off clue '{payoff_key}' that was "
-                                "never established in an earlier beat, prop, or Story Bible fact."
+                                f"Beat {beat.scene_index} is missing cause_from_previous_beat "
+                                "linking it causally to the preceding scene."
                             ),
                             repair_hint=(
-                                f"Introduce '{payoff_key}' via clue_setup_keys or initial_props "
-                                "in an earlier beat before paying it off."
+                                "Populate cause_from_previous_beat explaining how the prior beat "
+                                "directly triggers this beat."
                             ),
                         )
                     )
+                elif _is_generic_causal_placeholder(beat.cause_from_previous_beat):
+                    violations.append(
+                        ContinuityViolation(
+                            code="GENERIC_CAUSAL_PLACEHOLDER",
+                            severity="ERROR",
+                            scene_index=beat.scene_index,
+                            message=(
+                                f"Beat {beat.scene_index} cause_from_previous_beat "
+                                f"'{beat.cause_from_previous_beat}' is a generic placeholder."
+                            ),
+                            repair_hint=(
+                                "Explain the specific event from the previous beat that triggers "
+                                "this scene."
+                            ),
+                        )
+                    )
+                else:
+                    norm_cause = _norm_text(beat.cause_from_previous_beat)
+                    if norm_cause in seen_causes:
+                        violations.append(
+                            ContinuityViolation(
+                                code="REPEATED_CAUSAL_LINK",
+                                severity="ERROR",
+                                scene_index=beat.scene_index,
+                                message=(
+                                    f"Beat {beat.scene_index} repeats an identical "
+                                    "cause_from_previous_beat used by an earlier beat."
+                                ),
+                                repair_hint=(
+                                    "Write a distinct causal link connecting directly from beat "
+                                    f"{beat.scene_index - 1}."
+                                ),
+                            )
+                        )
+                    seen_causes.add(norm_cause)
+
+            # 2. Chronological clue payoff validation BEFORE registering current beat's setups
+            beat_setups = set(beat.clue_setup_keys)
+            for payoff_key in beat.clue_payoff_keys:
+                if payoff_key not in setup_clues:
+                    if payoff_key in beat_setups:
+                        violations.append(
+                            ContinuityViolation(
+                                code="SAME_BEAT_CLUE_SETUP_AND_PAYOFF",
+                                severity="ERROR",
+                                scene_index=beat.scene_index,
+                                message=(
+                                    f"Beat {beat.scene_index} sets up and pays off clue "
+                                    f"'{payoff_key}' in the same beat."
+                                ),
+                                repair_hint=(
+                                    f"Introduce '{payoff_key}' in an earlier beat or prior "
+                                    "episode before paying it off."
+                                ),
+                            )
+                        )
+                    else:
+                        violations.append(
+                            ContinuityViolation(
+                                code="CLUE_WITHOUT_SETUP",
+                                severity="ERROR",
+                                scene_index=beat.scene_index,
+                                message=(
+                                    f"Beat {beat.scene_index} pays off clue '{payoff_key}' that "
+                                    "was never established in an earlier beat or committed prior "
+                                    "episode."
+                                ),
+                                repair_hint=(
+                                    f"Introduce '{payoff_key}' via clue_setup_keys in an earlier "
+                                    "beat before paying it off."
+                                ),
+                            )
+                        )
+
             if beat.narrative_function == "reversal" and not beat.clue_payoff_keys:
                 violations.append(
                     ContinuityViolation(
@@ -307,6 +478,13 @@ class DeterministicContinuityValidator:
                     )
                 )
 
+            # Register current beat's setups ONLY AFTER payoff checks complete
+            for clue in beat.clue_setup_keys:
+                setup_clues.add(clue)
+            for introduced_pid in new_props_by_scene.get(beat.scene_index, ()):
+                setup_clues.add(introduced_pid)
+
+            # 3. Prop continuity mutations (with destruction guard & flashback isolation)
             for pchange in beat.prop_changes:
                 if pchange.prop_id not in prop_ledger:
                     violations.append(
@@ -338,6 +516,29 @@ class DeterministicContinuityValidator:
                         )
                     )
                     continue
+                if pchange.prop_id in destroyed_props and not beat.is_flashback:
+                    reason_low = pchange.reason.strip().lower()
+                    if not any(m in reason_low for m in _PROP_RECOVERY_MARKERS):
+                        violations.append(
+                            ContinuityViolation(
+                                code="DESTROYED_PROP_MUTATION",
+                                severity="ERROR",
+                                scene_index=beat.scene_index,
+                                message=(
+                                    f"Beat {beat.scene_index} mutates previously destroyed/removed "
+                                    f"prop '{pchange.prop_id}' without flashback or explicit "
+                                    "recovery/replacement reason."
+                                ),
+                                repair_hint=(
+                                    f"Keep '{pchange.prop_id}' destroyed/removed, mark the beat "
+                                    "is_flashback=true, or state explicit repair/replacement."
+                                ),
+                            )
+                        )
+                        continue
+                if beat.is_flashback:
+                    continue
+
                 cur = prop_ledger[pchange.prop_id]
                 prop_ledger[pchange.prop_id] = cur.model_copy(
                     update={
@@ -350,7 +551,12 @@ class DeterministicContinuityValidator:
                         "last_change_reason": pchange.reason.strip(),
                     }
                 )
+                if is_prop_state_destroyed_or_removed(pchange.new_state):
+                    destroyed_props.add(pchange.prop_id)
+                else:
+                    destroyed_props.discard(pchange.prop_id)
 
+            # 4. Location, environment_type, and time_of_day transition locking
             eff_loc = beat.location_id.strip() or prev_location
             eff_env = beat.environment_type or prev_env
             eff_time = beat.time_of_day or prev_time
@@ -378,6 +584,7 @@ class DeterministicContinuityValidator:
                     )
                 )
 
+            # 5. Visual prompt drift vs effective interior/night locks
             if eff_env == "interior" and _EXTERIOR_DRIFT_RE.search(beat.visual_prompt):
                 violations.append(
                     ContinuityViolation(
@@ -588,6 +795,18 @@ class DeterministicContinuityValidator:
                         repair_hint="Only reference canonical character names from the Story Bible.",
                     )
                 )
+            elif not snapshot.is_character_alive_entering_episode(dead_name, draft.episode_number):
+                violations.append(
+                    ContinuityViolation(
+                        code="CHARACTER_ALREADY_DEAD",
+                        severity="ERROR",
+                        message=(
+                            f"character_deaths lists '{dead_name}', who already died prior to "
+                            f"Episode {draft.episode_number}."
+                        ),
+                        repair_hint=f"Remove '{dead_name}' from character_deaths.",
+                    )
+                )
 
         mutations_by_scene: dict[int, list[tuple[str, str, EpistemicState]]] = {}
         for mut in draft.epistemic_mutations:
@@ -710,12 +929,12 @@ class DeterministicContinuityValidator:
                             )
                         )
 
-        # 8. Causal narrative, prop ledger, and visual continuity validation
+        # 8. Causal narrative, cross-episode prop ledger, clue chronology & visual locks
         if self._cfg.strict_causal_validation or _draft_uses_causal_structure(snapshot, draft):
             self._validate_causal_props_and_visual_locks(
                 snapshot=snapshot,
                 draft=draft,
-                all_valid_facts=all_valid_facts,
+                historical_facts=known_facts,
                 violations=violations,
             )
 

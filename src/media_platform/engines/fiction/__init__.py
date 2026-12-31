@@ -20,6 +20,8 @@ from media_platform.engines.fiction.schemas import (
     EpisodeScriptDraft,
     EpistemicMutation,
     FictionEpisodeResult,
+    HistoricalClueRecord,
+    HistoricalPropState,
     NarrativeCriticVerdict,
     NarrativeFunction,
     PropRecord,
@@ -34,6 +36,8 @@ from media_platform.engines.fiction.story_bible import (
     InMemoryStoryBibleRepository,
     PostgresStoryBibleRepository,
     StoryBibleRepositoryPort,
+    is_prop_state_destroyed_or_removed,
+    replay_historical_episode_scripts,
 )
 from media_platform.engines.fiction.visual_director import (
     MAX_SCHEMA_REPAIR_ATTEMPTS,
@@ -61,6 +65,8 @@ __all__ = [
     "EpistemicMutation",
     "FictionEngine",
     "FictionEpisodeResult",
+    "HistoricalClueRecord",
+    "HistoricalPropState",
     "InMemoryStoryBibleRepository",
     "NarrativeContinuityCritic",
     "NarrativeCriticVerdict",
@@ -80,4 +86,6 @@ __all__ = [
     "build_deterministic_shot_id",
     "build_script_beat_id",
     "compile_production_package",
+    "is_prop_state_destroyed_or_removed",
+    "replay_historical_episode_scripts",
 ]
