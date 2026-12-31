@@ -10,9 +10,8 @@ Visual production, VoiceStudio capability probing & Duration policy:
 - For VoiceStudio TTS, probes live capabilities (`/health`, `/openapi.json`, `/profiles`) at
   startup, enables profile verification by default, and activates single-pass continuous
   narration fallback automatically when persistent speaker profiles are unavailable.
-- Wires `container.visual_qa_reviewer` (Gemini free-tier multimodal reviewer) when `GEMINI_API_KEY`
-  is configured and `gemini_free` is non-paid with zero fallbacks; otherwise marks ShotPlan visual
-  QA `UNVERIFIED` with human review required.
+- Wires `container.visual_qa_reviewer` (Gemini free-tier multimodal reviewer) and
+  `container.visual_reference_resolver` (tenant-scoped cross-episode artifact reference resolver).
 """
 
 from __future__ import annotations
@@ -380,6 +379,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             duration_policy=duration_policy,
             audio_mixer=FFmpegAudioMixer(bgm_volume=max(0.0, float(args.bgm_volume))),
             shot_plan_qa_reviewer=container.visual_qa_reviewer,
+            reference_resolver=container.visual_reference_resolver,
             allow_placeholder_visuals=False,
             require_video_visuals=require_video,
             continuous_narration_fallback=use_single_pass,

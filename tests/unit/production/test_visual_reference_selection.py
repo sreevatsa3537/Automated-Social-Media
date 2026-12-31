@@ -5,7 +5,6 @@ from __future__ import annotations
 import hashlib
 import uuid
 from pathlib import Path
-from typing import Any
 
 from media_platform.adapters.media import (
     ProportionalAlignmentAdapter,

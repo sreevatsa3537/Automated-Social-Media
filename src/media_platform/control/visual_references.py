@@ -151,7 +151,11 @@ class PostgresVisualReferenceResolver:
 
             raw_ep = meta.get("episode_number")
             art_ep: int | None = int(raw_ep) if isinstance(raw_ep, int) and raw_ep >= 1 else None
-            if max_episode_number is not None and art_ep is not None and art_ep >= max_episode_number:
+            if (
+                max_episode_number is not None
+                and art_ep is not None
+                and art_ep >= max_episode_number
+            ):
                 logger.warning(
                     "visual_reference_future_episode_rejected",
                     workspace_id=str(workspace_id),
