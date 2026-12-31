@@ -12,10 +12,12 @@ from media_platform.contracts.production_package import (
     SceneDirectiveV2,
     VisualContinuitySpec,
 )
+from media_platform.contracts.shot_plan import ShotPlan
 from media_platform.core.constants import MAX_FILM_DURATION_SEC
 from media_platform.core.errors import ValidationGateError
 from media_platform.production.policy import DEFAULT_DURATION_POLICY, ProductionDurationPolicy
 from media_platform.production.schemas import PlannedScene, SceneBuildPlan
+from media_platform.production.visual_prompt import compile_shot_plan_visual_prompt
 
 DEFAULT_WIDTH = 1080
 DEFAULT_HEIGHT = 1920
@@ -163,6 +165,17 @@ class ScenePlanner:
             )
             raise ValidationGateError(msg)
 
+        shots_by_scene: dict[int, ShotPlan] | None = None
+        if isinstance(package, ProductionPackageV2) and package.shot_plan_batch is not None:
+            shot_indices = [s.scene_index for s in package.shot_plan_batch.shots]
+            if shot_indices != expected_indices:
+                msg = (
+                    f"ProductionPackageV2 shot_plan_batch scene_index mapping ({shot_indices}) "
+                    f"does not match package scenes ({expected_indices})."
+                )
+                raise ValidationGateError(msg)
+            shots_by_scene = {s.scene_index: s for s in package.shot_plan_batch.shots}
+
         planned_scenes: list[PlannedScene] = []
         for idx, scene in enumerate(ordered):
             if idx == 0 or scene.transition_in == "cut":
@@ -178,12 +191,21 @@ class ScenePlanner:
                 scene_speaker = "NARRATOR"
                 scene_continuity = None
 
+            if shots_by_scene is not None:
+                matched_shot = shots_by_scene.get(scene.scene_index)
+                if matched_shot is None:
+                    msg = f"Missing ShotPlan for scene_index={scene.scene_index}."
+                    raise ValidationGateError(msg)
+                resolved_visual_prompt = compile_shot_plan_visual_prompt(matched_shot)[:4000]
+            else:
+                resolved_visual_prompt = scene.visual_prompt.strip()
+
             planned_scenes.append(
                 PlannedScene(
                     scene_index=scene.scene_index,
                     speaker=scene_speaker,
                     narration_text=scene.narration_text.strip(),
-                    visual_prompt=scene.visual_prompt.strip(),
+                    visual_prompt=resolved_visual_prompt,
                     camera_motion=scene.camera_motion,
                     transition_in=scene.transition_in,
                     min_duration_sec=scene.min_duration_sec,

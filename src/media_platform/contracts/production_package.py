@@ -7,8 +7,9 @@ Versioning guarantee:
 - `ProductionPackageV1` (`schema_version="1.0"`) is strictly preserved without extra serialized
   default fields so already-persisted V1 packages retain identical `canonical_sha256()` digests.
 - `ProductionPackageV2` (`schema_version="2.0"`) adds persistent narrator identity locking,
-  optional character voice mappings, optional series/scene visual continuity bible, prop state
-  tracking, and explicit duration bounds capped at `MAX_FILM_DURATION_SEC` (300s).
+  optional character voice mappings, optional series/scene visual continuity bible, optional
+  validated `shot_plan_batch`, prop state tracking, and explicit duration bounds capped at
+  `MAX_FILM_DURATION_SEC` (300s).
 """
 
 from __future__ import annotations
@@ -21,10 +22,9 @@ from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
+from media_platform.contracts.shot_plan import ShotPlanBatch
+from media_platform.contracts.visual_types import EnvironmentType, TimeOfDay
 from media_platform.core.constants import MAX_FILM_DURATION_SEC
-
-EnvironmentType = Literal["interior", "exterior", "mixed"]
-TimeOfDay = Literal["night", "dusk", "dawn", "day", "overcast"]
 
 
 class SceneDirective(BaseModel):
@@ -176,7 +176,7 @@ class SceneDirectiveV2(SceneDirective):
 
 
 class ProductionPackageV2(BaseModel):
-    """v2 contract adding locked narrator/character voices, visual bible, and <=300s bounds."""
+    """v2 contract adding locked narrator/character voices, visual bible, shot plans & <=300s."""
 
     model_config = ConfigDict(frozen=True, extra="forbid")
 
@@ -191,6 +191,7 @@ class ProductionPackageV2(BaseModel):
     narrator: NarratorVoiceConfig
     character_voices: dict[str, NarratorVoiceConfig] = Field(default_factory=dict)
     visual_continuity: VisualContinuitySpec | None = None
+    shot_plan_batch: ShotPlanBatch | None = None
     target_duration_sec: int = Field(default=60, ge=1, le=MAX_FILM_DURATION_SEC)
     max_film_duration_sec: int = Field(
         default=MAX_FILM_DURATION_SEC, ge=1, le=MAX_FILM_DURATION_SEC
@@ -211,6 +212,15 @@ class ProductionPackageV2(BaseModel):
                 f"narrator.voice_profile_id ('{self.narrator.voice_profile_id}')."
             )
             raise ValueError(msg)
+        if self.shot_plan_batch is not None:
+            expected_indices = sorted(s.scene_index for s in self.scenes)
+            actual_indices = [s.scene_index for s in self.shot_plan_batch.shots]
+            if actual_indices != expected_indices:
+                msg = (
+                    f"shot_plan_batch scene_index sequence ({actual_indices}) must match "
+                    f"ProductionPackageV2 scenes in deterministic order ({expected_indices})."
+                )
+                raise ValueError(msg)
         return self
 
     def canonical_sha256(self) -> str:

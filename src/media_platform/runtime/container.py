@@ -33,7 +33,11 @@ from media_platform.core.config import PlatformSettings, get_settings
 from media_platform.core.errors import SecurityViolationError
 from media_platform.core.logging import configure_logging, get_logger
 from media_platform.db.session import dispose_all_engines, get_session_factory
-from media_platform.engines.fiction import FictionEngine, PostgresStoryBibleRepository
+from media_platform.engines.fiction import (
+    FictionEngine,
+    PostgresStoryBibleRepository,
+    VisualDirector,
+)
 from media_platform.ports.llm import LLMProviderPort, ModelProfileRegistry
 from media_platform.ports.storage import ObjectStoragePort
 
@@ -142,6 +146,7 @@ class PlatformContainer:
     story_bible_repo: PostgresStoryBibleRepository
     fiction_engine: FictionEngine
     owns_session_factory: bool = True
+    visual_director: VisualDirector | None = None
 
     @classmethod
     def from_settings(
@@ -223,9 +228,11 @@ class PlatformContainer:
             raise SecurityViolationError(msg)
 
         story_bible_repo = PostgresStoryBibleRepository(sf)
+        visual_director = VisualDirector(llm=llm_service)
         fiction_engine = FictionEngine(
             llm=llm_service,
             repository=story_bible_repo,
+            visual_director=visual_director,
         )
 
         logger.info(
@@ -253,6 +260,7 @@ class PlatformContainer:
             story_bible_repo=story_bible_repo,
             fiction_engine=fiction_engine,
             owns_session_factory=owns_sf,
+            visual_director=visual_director,
         )
 
     def require_approval_service(self) -> ApprovalService:

@@ -53,6 +53,7 @@ from media_platform.production.subtitles import (
     format_ass_timestamp,
     sanitize_ass_text,
 )
+from media_platform.production.visual_prompt import compile_shot_plan_visual_prompt
 from media_platform.production.visual_validation import (
     RelevanceEvidenceSource,
     SceneVisualValidationReport,
@@ -94,6 +95,7 @@ __all__ = [
     "build_padded_voice_track",
     "build_render_filtergraph",
     "compile_ass_subtitles",
+    "compile_shot_plan_visual_prompt",
     "compute_xfade_offsets",
     "detect_ffmpeg_version",
     "evaluate_metadata_relevance",

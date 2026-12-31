@@ -39,6 +39,7 @@ from media_platform.engines.fiction.schemas import (
     StoryBibleSnapshot,
 )
 from media_platform.engines.fiction.story_bible import StoryBibleRepositoryPort
+from media_platform.engines.fiction.visual_director import VisualDirector
 from media_platform.ports.llm import StructuredLLMGeneratorPort
 
 logger = get_logger(__name__)
@@ -464,6 +465,7 @@ class FictionEngine:
         repository: StoryBibleRepositoryPort,
         validator: DeterministicContinuityValidator | None = None,
         critic: NarrativeContinuityCritic | None = None,
+        visual_director: VisualDirector | None = None,
         max_revisions: int = MAX_SCRIPT_REVISIONS,
     ) -> None:
         if max_revisions < 0 or max_revisions > 5:
@@ -473,7 +475,13 @@ class FictionEngine:
         self._repo = repository
         self._validator = validator
         self._critic = critic
+        self._visual_director = visual_director
         self._max_revisions = max_revisions
+
+    @property
+    def visual_director(self) -> VisualDirector | None:
+        """Return the injected VisualDirector, if configured."""
+        return self._visual_director
 
     def plan_season_arc(
         self,
@@ -541,7 +549,7 @@ class FictionEngine:
         enable_llm_critic: bool = False,
         use_cache: bool = True,
     ) -> FictionEpisodeResult:
-        """Draft, continuity-validate, revise (bounded), commit Story Bible, and emit package."""
+        """Draft, continuity-validate, direct shots (V2), commit Story Bible, and emit package."""
         if episode_number < 1:
             msg = "episode_number must be >= 1."
             raise ValueError(msg)
@@ -636,6 +644,21 @@ class FictionEngine:
             last_report = report
             if report.passed:
                 package = compile_production_package(snapshot=snapshot, draft=draft)
+                if isinstance(package, ProductionPackageV2) and self._visual_director is not None:
+                    vd_result = self._visual_director.direct_episode(
+                        workspace_id=workspace_id,
+                        production_run_id=production_run_id,
+                        profile_name=profile_name,
+                        snapshot=snapshot,
+                        draft=draft,
+                        package=package,
+                        use_cache=use_cache,
+                    )
+                    total_cost += vd_result.total_cost_usd
+                    enriched_payload = package.model_dump(mode="python")
+                    enriched_payload["shot_plan_batch"] = vd_result.shot_plan_batch
+                    package = ProductionPackageV2.model_validate(enriched_payload)
+
                 package_sha = package.canonical_sha256()
                 self._repo.commit_episode_mutations(
                     workspace_id=workspace_id,
@@ -652,6 +675,10 @@ class FictionEngine:
                         series_id=str(series_id),
                         episode_number=episode_number,
                         package_schema_version=package.schema_version,
+                        has_shot_plan_batch=(
+                            isinstance(package, ProductionPackageV2)
+                            and package.shot_plan_batch is not None
+                        ),
                         target_duration_sec=resolved_target,
                         revisions_used=revision_idx,
                         package_sha256=package_sha,

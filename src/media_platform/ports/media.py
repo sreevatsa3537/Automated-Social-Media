@@ -124,8 +124,8 @@ class SceneVisualPromptSpec(BaseModel):
 
     scene_index: int = Field(ge=0)
     narration_text: str = Field(default="", max_length=1200)
-    scene_description: str = Field(min_length=1, max_length=1200)
-    cinematic_prompt: str = Field(min_length=1, max_length=2400)
+    scene_description: str = Field(min_length=1, max_length=4000)
+    cinematic_prompt: str = Field(min_length=1, max_length=4800)
     negative_prompt: str = Field(default=_DEFAULT_NEGATIVE_PROMPT, max_length=1200)
     search_queries: tuple[str, ...] = Field(min_length=1, max_length=5)
     expected_keywords: tuple[str, ...] = Field(min_length=1, max_length=24)
@@ -329,7 +329,7 @@ def build_scene_visual_prompt(
         prompt_parts.append(f"Camera movement: {motion_desc}.")
         prompt_parts.append("No on-screen text or watermarks.")
 
-    cinematic_prompt = " ".join(prompt_parts)[:2400]
+    cinematic_prompt = " ".join(prompt_parts)[:4800]
 
     neg_parts: list[str] = [_DEFAULT_NEGATIVE_PROMPT]
     if eff_time == "night":
@@ -372,7 +372,7 @@ def build_scene_visual_prompt(
     return SceneVisualPromptSpec(
         scene_index=scene_index,
         narration_text=clean_narr[:1200],
-        scene_description=clean_desc[:1200],
+        scene_description=clean_desc[:4000],
         cinematic_prompt=cinematic_prompt,
         negative_prompt=negative_prompt,
         search_queries=tuple(queries[:5]),
@@ -465,7 +465,7 @@ class SceneVisualResult(BaseModel):
     model_id: str = Field(min_length=1, max_length=128)
     model_version: str = Field(default="1.0", min_length=1, max_length=64)
     params_hash: str = Field(min_length=64, max_length=64)
-    prompt_used: str = Field(default="", max_length=2400)
+    prompt_used: str = Field(default="", max_length=4800)
     provider_asset_id: str = Field(default="", max_length=256)
     is_placeholder: bool = Field(default=False)
     provider_metadata: dict[str, Any] = Field(default_factory=dict)

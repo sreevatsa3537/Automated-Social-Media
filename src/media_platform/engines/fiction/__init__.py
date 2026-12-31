@@ -35,10 +35,22 @@ from media_platform.engines.fiction.story_bible import (
     PostgresStoryBibleRepository,
     StoryBibleRepositoryPort,
 )
+from media_platform.engines.fiction.visual_director import (
+    MAX_SCHEMA_REPAIR_ATTEMPTS,
+    MAX_SEMANTIC_REPAIR_ATTEMPTS,
+    MAX_SHOTS_PER_CHUNK,
+    VisualDirector,
+    VisualDirectorResult,
+    build_deterministic_shot_id,
+    build_script_beat_id,
+)
 
 __all__ = [
     "DEFAULT_CLICHE_PATTERNS",
+    "MAX_SCHEMA_REPAIR_ATTEMPTS",
     "MAX_SCRIPT_REVISIONS",
+    "MAX_SEMANTIC_REPAIR_ATTEMPTS",
+    "MAX_SHOTS_PER_CHUNK",
     "CharacterKnowledgeEntry",
     "CharacterProfile",
     "ContinuityReport",
@@ -63,5 +75,9 @@ __all__ = [
     "StoryFactSpec",
     "TimelineEventSpec",
     "ValidatorConfig",
+    "VisualDirector",
+    "VisualDirectorResult",
+    "build_deterministic_shot_id",
+    "build_script_beat_id",
     "compile_production_package",
 ]

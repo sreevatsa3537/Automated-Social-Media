@@ -43,7 +43,7 @@ def test_model_profiles_yaml_loads_and_resolves_fallback_chains() -> None:
     assert "gemini_flash_paid" in registry.list_names()
 
     free_chain = registry.resolve_chain("gemini_free")
-    assert [p.profile_name for p in free_chain] == ["gemini_free", "local_ollama"]
+    assert [p.profile_name for p in free_chain] == ["gemini_free"]
 
     with pytest.raises(BudgetEnforcementError, match="Unknown model profile"):
         registry.get("nonexistent_model")

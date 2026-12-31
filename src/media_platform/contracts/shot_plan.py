@@ -21,7 +21,7 @@ from typing import Literal
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
-from media_platform.contracts.production_package import EnvironmentType, TimeOfDay
+from media_platform.contracts.visual_types import EnvironmentType, TimeOfDay
 
 _SHA256_HEX_RE = re.compile(r"^[0-9a-f]{64}$")
 

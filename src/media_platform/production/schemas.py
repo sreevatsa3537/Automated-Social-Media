@@ -30,7 +30,7 @@ class PlannedScene(BaseModel):
     scene_index: int = Field(ge=0)
     speaker: str = Field(default="NARRATOR", min_length=1, max_length=120)
     narration_text: str = Field(min_length=1, max_length=1200)
-    visual_prompt: str = Field(min_length=1, max_length=1200)
+    visual_prompt: str = Field(min_length=1, max_length=4000)
     camera_motion: Literal["static", "zoom_in", "zoom_out", "pan_left", "pan_right"]
     transition_in: Literal["cut", "fade", "dissolve"]
     min_duration_sec: float = Field(gt=0.0, le=30.0)
