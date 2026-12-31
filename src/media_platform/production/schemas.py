@@ -16,6 +16,8 @@ from media_platform.contracts.production_package import (
     SceneContinuityMetadata,
     VisualContinuitySpec,
 )
+from media_platform.contracts.shot_plan import ShotPlan
+from media_platform.contracts.visual_qa import BatchVisualQAReport
 from media_platform.core.constants import MAX_FILM_DURATION_SEC
 from media_platform.ports.media import SceneVisualResult, VisualSemanticAuditReport
 from media_platform.ports.storage import ArtifactRef, validate_sha256_hex
@@ -36,6 +38,7 @@ class PlannedScene(BaseModel):
     min_duration_sec: float = Field(gt=0.0, le=30.0)
     transition_duration_sec: float = Field(ge=0.0, le=2.0)
     continuity: SceneContinuityMetadata | None = None
+    shot_plan: ShotPlan | None = None
 
 
 class SceneBuildPlan(BaseModel):
@@ -182,6 +185,8 @@ class ProductionResult(BaseModel):
     uploaded_input_refs: tuple[ArtifactRef, ...]
     visual_validation: VisualValidationSummary | None = None
     visual_semantic_audit: VisualSemanticAuditReport | None = None
+    visual_qa_report: BatchVisualQAReport | None = None
+    visual_qa_report_ref: ArtifactRef | None = None
     contact_sheet_path: Path | None = None
     contact_sheet_ref: ArtifactRef | None = None
     contact_sheet_manifest_path: Path | None = None
@@ -199,4 +204,6 @@ class ProductionResult(BaseModel):
         }
         if self.contact_sheet_ref is not None:
             keys.add(self.contact_sheet_ref.object_key)
+        if self.visual_qa_report_ref is not None:
+            keys.add(self.visual_qa_report_ref.object_key)
         return sorted(keys)

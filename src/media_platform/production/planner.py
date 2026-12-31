@@ -191,6 +191,7 @@ class ScenePlanner:
                 scene_speaker = "NARRATOR"
                 scene_continuity = None
 
+            matched_shot: ShotPlan | None = None
             if shots_by_scene is not None:
                 matched_shot = shots_by_scene.get(scene.scene_index)
                 if matched_shot is None:
@@ -211,6 +212,7 @@ class ScenePlanner:
                     min_duration_sec=scene.min_duration_sec,
                     transition_duration_sec=trans_sec,
                     continuity=scene_continuity,
+                    shot_plan=matched_shot,
                 )
             )
 

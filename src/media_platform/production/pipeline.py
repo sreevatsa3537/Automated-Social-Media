@@ -7,6 +7,8 @@ import hmac
 import inspect
 import json
 import uuid
+from collections.abc import Sequence
+from decimal import Decimal
 from pathlib import Path
 from typing import Any
 
@@ -21,6 +23,12 @@ from media_platform.contracts.production_package import (
     NarratorVoiceConfig,
     ProductionPackage,
 )
+from media_platform.contracts.shot_plan import ShotPlan
+from media_platform.contracts.visual_qa import (
+    BatchVisualQAReport,
+    ShotVisualQAResult,
+    build_batch_visual_qa_report,
+)
 from media_platform.core.config import safe_resolve_path
 from media_platform.core.constants import MAX_FILM_DURATION_FLOAT
 from media_platform.core.errors import SecurityViolationError, ValidationGateError
@@ -31,6 +39,7 @@ from media_platform.ports.media import (
     ForcedAlignmentPort,
     SceneVisualPromptSpec,
     SceneVisualResult,
+    ShotPlanVisualQAReviewerPort,
     SpeechSynthesisResult,
     TTSProviderPort,
     VisualGeneratorPort,
@@ -66,6 +75,8 @@ from media_platform.production.visual_validation import (
 logger = get_logger(__name__)
 
 _CHUNK_SIZE = 1024 * 1024
+MAX_VISUAL_REGENERATIONS_PER_SCENE = 2
+_ZERO_USD = Decimal("0.000000")
 
 
 def _sha256_file(path: Path) -> str:
@@ -100,6 +111,38 @@ def _resolve_scene_voice_config(
     return plan.narrator
 
 
+def _append_visual_qa_correction(base_prompt: str, corrections: Sequence[str]) -> str:
+    """Append reviewer corrective instructions without mutating the immutable ShotPlan."""
+    cleaned = [c.strip() for c in corrections if c.strip()]
+    if not cleaned:
+        return base_prompt
+    correction_block = " Visual QA Correction (preserve approved ShotPlan): " + "; ".join(cleaned)
+    return f"{base_prompt.strip()}{correction_block}"[:4000]
+
+
+def _build_unverified_shot_qa_result(
+    *,
+    visual: SceneVisualResult,
+    shot_plan: ShotPlan,
+    reason: str,
+) -> ShotVisualQAResult:
+    return ShotVisualQAResult(
+        scene_index=visual.scene_index,
+        shot_id=shot_plan.shot_id,
+        shot_plan_sha256=shot_plan.canonical_sha256(),
+        visual_sha256=visual.sha256_hash.lower(),
+        reviewer_provider="none",
+        model_id="unconfigured",
+        status="UNVERIFIED",
+        confidence=None,
+        checks=(),
+        summary=reason[:800],
+        corrective_instructions=(),
+        regeneration_attempts=0,
+        human_review_required=True,
+    )
+
+
 class MediaProductionPipeline:
     """Deterministic Production Plane pipeline transforming ProductionPackage into verified MP4."""
 
@@ -118,11 +161,19 @@ class MediaProductionPipeline:
         duration_policy: ProductionDurationPolicy | None = None,
         visual_validator: VisualAssetValidator | None = None,
         semantic_reviewer: VisualSemanticReviewerPort | None = None,
+        shot_plan_qa_reviewer: ShotPlanVisualQAReviewerPort | None = None,
+        max_visual_regenerations: int = MAX_VISUAL_REGENERATIONS_PER_SCENE,
         allow_placeholder_visuals: bool = False,
         require_video_visuals: bool = False,
         continuous_narration_fallback: bool = False,
         platform_git_sha: str = "devlocal",
     ) -> None:
+        if max_visual_regenerations < 0 or max_visual_regenerations > MAX_VISUAL_REGENERATIONS_PER_SCENE:
+            msg = (
+                f"max_visual_regenerations must be in 0..{MAX_VISUAL_REGENERATIONS_PER_SCENE}, "
+                f"got {max_visual_regenerations}."
+            )
+            raise ValueError(msg)
         self._tts = tts
         self._aligner = aligner
         self._visuals = visuals
@@ -141,6 +192,8 @@ class MediaProductionPipeline:
         self._require_video_visuals = require_video_visuals
         self._continuous_narration_fallback = continuous_narration_fallback
         self._semantic_reviewer = semantic_reviewer
+        self._shot_plan_qa_reviewer = shot_plan_qa_reviewer
+        self._max_visual_regenerations = max_visual_regenerations
         self._visual_validator = visual_validator or VisualAssetValidator(
             allow_placeholder_visuals=allow_placeholder_visuals,
             require_video_footage=require_video_visuals,
@@ -150,6 +203,10 @@ class MediaProductionPipeline:
     @property
     def duration_policy(self) -> ProductionDurationPolicy:
         return self._duration_policy
+
+    @property
+    def shot_plan_qa_reviewer(self) -> ShotPlanVisualQAReviewerPort | None:
+        return self._shot_plan_qa_reviewer
 
     def _synthesize_with_resolved_voice(
         self,
@@ -230,6 +287,221 @@ class MediaProductionPipeline:
             )
         return ref
 
+    def _generate_and_review_scene_visual(
+        self,
+        *,
+        plan: SceneBuildPlan,
+        scene: PlannedScene,
+        clip_dur: float,
+        resolved_work: Path,
+        ws_id: uuid.UUID,
+        production_run_id: uuid.UUID,
+        prior_scene_paths: Sequence[Path],
+        supports_ref_img: bool,
+        cancellation_token: CancellationToken | None,
+    ) -> tuple[
+        SceneVisualResult,
+        SceneVisualPromptSpec,
+        ShotVisualQAResult | None,
+        int,
+        int,
+        int,
+        int,
+        Decimal,
+    ]:
+        """Generate one scene visual and run bounded multimodal ShotPlan QA when applicable."""
+        continuity_ctx = encode_scene_continuity_context(
+            visual_continuity=plan.visual_continuity,
+            scene_continuity=scene.continuity,
+        )
+        base_prompt = scene.visual_prompt
+        base_spec = build_scene_visual_prompt(
+            scene_index=scene.scene_index,
+            visual_prompt=base_prompt,
+            narration_text=scene.narration_text,
+            camera_motion=scene.camera_motion,
+            target_duration_sec=clip_dur,
+            scene_context=continuity_ctx,
+        )
+
+        ref_candidate: Path | None = None
+        if (
+            supports_ref_img
+            and scene.continuity is not None
+            and scene.continuity.reference_scene_index is not None
+            and 0 <= scene.continuity.reference_scene_index < len(prior_scene_paths)
+        ):
+            cand = prior_scene_paths[scene.continuity.reference_scene_index]
+            if cand.suffix.lower() in {".png", ".jpg", ".jpeg"}:
+                ref_candidate = cand
+
+        # Legacy V1 / V2-without-ShotPlan path: single generation, no ShotPlan QA loop
+        if scene.shot_plan is None:
+            _check_cancel(cancellation_token, f"visual_scene_{scene.scene_index}")
+            requested_out = safe_resolve_path(
+                resolved_work, f"visuals/scene_{scene.scene_index:02d}.png"
+            )
+            gen_kwargs: dict[str, Any] = {
+                "scene_index": scene.scene_index,
+                "visual_prompt": base_prompt,
+                "width": plan.width,
+                "height": plan.height,
+                "output_path": requested_out,
+                "narration_text": scene.narration_text,
+                "camera_motion": scene.camera_motion,
+                "target_duration_sec": clip_dur,
+                "scene_context": continuity_ctx,
+            }
+            if ref_candidate is not None:
+                gen_kwargs["reference_image_path"] = ref_candidate
+            vis_res = self._visuals.generate_scene_visual(**gen_kwargs)
+            _check_cancel(cancellation_token, f"visual_post_scene_{scene.scene_index}")
+            return vis_res, base_spec, None, 0, 0, 0, 0, _ZERO_USD
+
+        shot_plan = scene.shot_plan
+        expected_plan_sha = shot_plan.canonical_sha256()
+        current_prompt = base_prompt
+        reviewer_requests = 0
+        total_in = 0
+        total_out = 0
+        total_ms = 0
+        total_cost = _ZERO_USD
+        last_qa: ShotVisualQAResult | None = None
+
+        for attempt in range(self._max_visual_regenerations + 1):
+            _check_cancel(cancellation_token, f"visual_scene_{scene.scene_index}_try_{attempt}")
+            out_rel = (
+                f"visuals/scene_{scene.scene_index:02d}.png"
+                if attempt == 0
+                else f"visuals/scene_{scene.scene_index:02d}_regen_{attempt}.png"
+            )
+            requested_out = safe_resolve_path(resolved_work, out_rel)
+            gen_kwargs = {
+                "scene_index": scene.scene_index,
+                "visual_prompt": current_prompt,
+                "width": plan.width,
+                "height": plan.height,
+                "output_path": requested_out,
+                "narration_text": scene.narration_text,
+                "camera_motion": scene.camera_motion,
+                "target_duration_sec": clip_dur,
+                "scene_context": continuity_ctx,
+            }
+            if ref_candidate is not None:
+                gen_kwargs["reference_image_path"] = ref_candidate
+
+            vis_res = self._visuals.generate_scene_visual(**gen_kwargs)
+            _check_cancel(
+                cancellation_token, f"visual_post_scene_{scene.scene_index}_try_{attempt}"
+            )
+
+            # Verify file exists & hash matches before submitting to multimodal reviewer
+            if not vis_res.asset_path.is_file():
+                msg = f"Visual adapter did not produce file for scene {scene.scene_index}."
+                raise ValidationGateError(msg)
+            actual_sha = _sha256_file(vis_res.asset_path)
+            if not hmac.compare_digest(actual_sha, vis_res.sha256_hash.lower()):
+                msg = f"Visual SHA-256 mismatch for scene {scene.scene_index} before Visual QA."
+                raise SecurityViolationError(msg)
+
+            # Run per-scene technical validation before invoking multimodal reviewer
+            self._visual_validator.validate_scene_assets(
+                visual_results=[vis_res],
+                prompt_specs=[base_spec],
+                cancellation_token=cancellation_token,
+                strict=True,
+            )
+
+            if self._shot_plan_qa_reviewer is None:
+                unverified = _build_unverified_shot_qa_result(
+                    visual=vis_res,
+                    shot_plan=shot_plan,
+                    reason=(
+                        "No multimodal ShotPlan visual QA reviewer configured; "
+                        "visual is UNVERIFIED and requires human contact-sheet review."
+                    ),
+                )
+                return vis_res, base_spec, unverified, 0, 0, 0, 0, _ZERO_USD
+
+            _check_cancel(cancellation_token, f"visual_qa_scene_{scene.scene_index}_try_{attempt}")
+            qa_res = self._shot_plan_qa_reviewer.review_shot_visual(
+                visual=vis_res,
+                shot_plan=shot_plan,
+                narration_text=scene.narration_text,
+                workspace_id=ws_id,
+                production_run_id=production_run_id,
+                continuity_summary=continuity_ctx[:600],
+                cancellation_check=cancellation_token,
+            )
+            reviewer_requests += 1
+            total_in += qa_res.input_tokens
+            total_out += qa_res.output_tokens
+            total_ms += qa_res.latency_ms
+            total_cost += qa_res.cost_usd
+
+            # Enforce strict hash binding between reviewed result, ShotPlan, and visual bytes
+            if (
+                qa_res.shot_plan_sha256 != expected_plan_sha
+                or qa_res.visual_sha256 != actual_sha
+            ):
+                msg = (
+                    f"Visual QA result hash binding mismatch for scene {scene.scene_index} "
+                    "(shot_plan_sha256 or visual_sha256 disagrees with reviewed artifacts)."
+                )
+                raise SecurityViolationError(msg)
+
+            recorded_qa = qa_res.model_copy(update={"regeneration_attempts": attempt})
+            last_qa = recorded_qa
+
+            if recorded_qa.status in {"PASS", "NEEDS_HUMAN_REVIEW", "UNVERIFIED"}:
+                return (
+                    vis_res,
+                    base_spec,
+                    recorded_qa,
+                    reviewer_requests,
+                    total_in,
+                    total_out,
+                    total_ms,
+                    total_cost,
+                )
+
+            # Status == FAIL: bounded per-scene corrective regeneration
+            if attempt < self._max_visual_regenerations:
+                logger.warning(
+                    "visual_qa_scene_failed_regenerating",
+                    scene_index=scene.scene_index,
+                    shot_id=shot_plan.shot_id,
+                    attempt=attempt + 1,
+                    max_regenerations=self._max_visual_regenerations,
+                    corrections=list(recorded_qa.corrective_instructions),
+                )
+                current_prompt = _append_visual_qa_correction(
+                    base_prompt,
+                    recorded_qa.corrective_instructions or (recorded_qa.summary,),
+                )
+                continue
+
+        # All attempts exhausted with FAIL -> block production completion
+        summary_msg = last_qa.summary if last_qa is not None else "Visual QA failed."
+        msg = (
+            f"Scene {scene.scene_index} ({shot_plan.shot_id}) failed multimodal Visual QA "
+            f"after {self._max_visual_regenerations + 1} attempt(s): {summary_msg}"
+        )
+        raise ValidationGateError(
+            msg,
+            context={
+                "scene_index": scene.scene_index,
+                "shot_id": shot_plan.shot_id,
+                "attempts": self._max_visual_regenerations + 1,
+                "status": "FAIL",
+                "failed_checks": [
+                    c.check_id
+                    for c in (last_qa.checks if last_qa is not None else ())
+                    if c.status == "FAIL"
+                ],
+            },
+        )
+
     def produce_package(
         self,
         *,
@@ -288,8 +560,6 @@ class MediaProductionPipeline:
                         msg,
                         context={"distinct_voice_count": len(distinct_voice_ids)},
                     )
-                # Explicit continuous fallback flag is bypassed when multiple distinct character
-                # voices are explicitly configured so each speaker retains their own voice.
                 use_single_pass = False
 
             if use_single_pass:
@@ -574,58 +844,82 @@ class MediaProductionPipeline:
                 )
             )
 
-            # 4. Generate continuity-locked scene visuals (NEVER repeating hook_text blindly)
+            # 4. Generate scene visuals + bounded multimodal ShotPlan QA gate (when ShotPlans exist)
             scene_asset_paths: list[Path] = []
             scene_media_types: list[VisualMediaType] = []
             scene_visual_results: list[SceneVisualResult] = []
             prompt_specs: list[SceneVisualPromptSpec] = []
             visual_shas: list[str] = []
+            shot_qa_results: list[ShotVisualQAResult] = []
+            vqa_requests = 0
+            vqa_in_tokens = 0
+            vqa_out_tokens = 0
+            vqa_latency_ms = 0
+            vqa_cost_usd = _ZERO_USD
             supports_ref_img = _visual_adapter_accepts_reference_image(self._visuals)
 
             for scene, clip_dur in zip(plan.scenes, clip_durations, strict=True):
-                _check_cancel(cancellation_token, f"visual_scene_{scene.scene_index}")
-                continuity_ctx = encode_scene_continuity_context(
-                    visual_continuity=plan.visual_continuity,
-                    scene_continuity=scene.continuity,
-                )
-                spec = build_scene_visual_prompt(
-                    scene_index=scene.scene_index,
-                    visual_prompt=scene.visual_prompt,
-                    narration_text=scene.narration_text,
-                    camera_motion=scene.camera_motion,
-                    target_duration_sec=clip_dur,
-                    scene_context=continuity_ctx,
+                (
+                    vis_res,
+                    spec,
+                    qa_item,
+                    req_cnt,
+                    in_tok,
+                    out_tok,
+                    lat_ms,
+                    cost_usd,
+                ) = self._generate_and_review_scene_visual(
+                    plan=plan,
+                    scene=scene,
+                    clip_dur=clip_dur,
+                    resolved_work=resolved_work,
+                    ws_id=ws_id,
+                    production_run_id=production_run_id,
+                    prior_scene_paths=scene_asset_paths,
+                    supports_ref_img=supports_ref_img,
+                    cancellation_token=cancellation_token,
                 )
                 prompt_specs.append(spec)
-                requested_out = safe_resolve_path(
-                    resolved_work, f"visuals/scene_{scene.scene_index:02d}.png"
-                )
-                gen_kwargs: dict[str, Any] = {
-                    "scene_index": scene.scene_index,
-                    "visual_prompt": scene.visual_prompt,
-                    "width": plan.width,
-                    "height": plan.height,
-                    "output_path": requested_out,
-                    "narration_text": scene.narration_text,
-                    "camera_motion": scene.camera_motion,
-                    "target_duration_sec": clip_dur,
-                    "scene_context": continuity_ctx,
-                }
-                if (
-                    supports_ref_img
-                    and scene.continuity is not None
-                    and scene.continuity.reference_scene_index is not None
-                    and 0 <= scene.continuity.reference_scene_index < len(scene_asset_paths)
-                ):
-                    ref_candidate = scene_asset_paths[scene.continuity.reference_scene_index]
-                    if ref_candidate.suffix.lower() in {".png", ".jpg", ".jpeg"}:
-                        gen_kwargs["reference_image_path"] = ref_candidate
-
-                vis_res = self._visuals.generate_scene_visual(**gen_kwargs)
-                _check_cancel(cancellation_token, f"visual_post_scene_{scene.scene_index}")
                 scene_visual_results.append(vis_res)
                 scene_asset_paths.append(vis_res.asset_path)
                 scene_media_types.append(vis_res.media_type)
+                if qa_item is not None:
+                    shot_qa_results.append(qa_item)
+                    vqa_requests += req_cnt
+                    vqa_in_tokens += in_tok
+                    vqa_out_tokens += out_tok
+                    vqa_latency_ms += lat_ms
+                    vqa_cost_usd += cost_usd
+
+            visual_qa_report: BatchVisualQAReport | None = None
+            visual_qa_report_ref: ArtifactRef | None = None
+            if shot_qa_results:
+                visual_qa_report = build_batch_visual_qa_report(
+                    shot_qa_results,
+                    total_reviewer_requests=vqa_requests,
+                    total_input_tokens=vqa_in_tokens,
+                    total_output_tokens=vqa_out_tokens,
+                    total_latency_ms=vqa_latency_ms,
+                    total_cost_usd=vqa_cost_usd,
+                )
+                vqa_path = safe_resolve_path(resolved_work, "output/visual_qa_report.json")
+                vqa_path.parent.mkdir(parents=True, exist_ok=True)
+                vqa_path.write_text(
+                    json.dumps(
+                        visual_qa_report.model_dump(mode="json"),
+                        sort_keys=True,
+                        indent=2,
+                        ensure_ascii=True,
+                    ),
+                    encoding="utf-8",
+                )
+                visual_qa_report_ref = self._upload_content_addressed_verified(
+                    workspace_id=ws_id,
+                    local_path=vqa_path,
+                    artifact_type="visual_qa_report",
+                    extension="json",
+                    content_type="application/json",
+                )
 
             visual_validation = self._visual_validator.validate_scene_assets(
                 visual_results=scene_visual_results,
@@ -649,6 +943,7 @@ class MediaProductionPipeline:
                 prompt_specs=prompt_specs,
                 validation_summary=visual_validation,
                 semantic_audit=semantic_audit,
+                visual_qa_report=visual_qa_report,
                 manifest_output_path=contact_sheet_manifest_path,
                 cancellation_token=cancellation_token,
             )
@@ -813,10 +1108,13 @@ class MediaProductionPipeline:
                 strict=True,
                 cancellation_token=cancellation_token,
             )
+            qa_report_payload: dict[str, Any] = qa_report.model_dump(mode="json")
+            if visual_qa_report is not None:
+                qa_report_payload["visual_qa"] = visual_qa_report.model_dump(mode="json")
             qa_report_path = safe_resolve_path(resolved_work, "output/qa_report.json")
             qa_report_path.write_text(
                 json.dumps(
-                    qa_report.model_dump(mode="json"),
+                    qa_report_payload,
                     sort_keys=True,
                     indent=2,
                     ensure_ascii=True,
@@ -926,6 +1224,9 @@ class MediaProductionPipeline:
                 manifest_sha256=manifest_sha,
                 contact_sheet_key=contact_sheet_ref.object_key,
                 semantic_audit_status=semantic_audit.status,
+                visual_qa_status=(
+                    visual_qa_report.overall_status if visual_qa_report is not None else "N/A"
+                ),
                 av_sync_delta_ms=qa_report.av_sync_delta_ms,
                 integrated_lufs=qa_report.integrated_lufs,
             )
@@ -947,6 +1248,8 @@ class MediaProductionPipeline:
                 uploaded_input_refs=tuple(uploaded_refs),
                 visual_validation=visual_validation,
                 visual_semantic_audit=semantic_audit,
+                visual_qa_report=visual_qa_report,
+                visual_qa_report_ref=visual_qa_report_ref,
                 contact_sheet_path=contact_sheet_path,
                 contact_sheet_ref=contact_sheet_ref,
                 contact_sheet_manifest_path=contact_sheet_manifest_path,

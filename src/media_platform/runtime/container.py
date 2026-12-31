@@ -20,6 +20,11 @@ from media_platform.adapters.llm import (
     OpenAICompatLLMProvider,
     StructuredLLMService,
 )
+from media_platform.adapters.media.gemini_visual_qa import (
+    DEFAULT_VISUAL_QA_PROFILE,
+    GeminiShotPlanVisualQAReviewer,
+    validate_free_visual_qa_profile,
+)
 from media_platform.adapters.storage import (
     LocalObjectStorageAdapter,
     S3MinioStorageAdapter,
@@ -30,7 +35,7 @@ from media_platform.control.job_queue import PostgresJobQueue
 from media_platform.control.runs import ProductionRunLifecycleService
 from media_platform.control.workers import WorkerRegistryService
 from media_platform.core.config import PlatformSettings, get_settings
-from media_platform.core.errors import SecurityViolationError
+from media_platform.core.errors import BudgetEnforcementError, SecurityViolationError
 from media_platform.core.logging import configure_logging, get_logger
 from media_platform.db.session import dispose_all_engines, get_session_factory
 from media_platform.engines.fiction import (
@@ -127,6 +132,34 @@ def _build_llm_providers(
     return providers
 
 
+def _build_visual_qa_reviewer(
+    *,
+    providers: Mapping[str, LLMProviderPort],
+    registry: ModelProfileRegistry,
+    llm_service: StructuredLLMService,
+) -> GeminiShotPlanVisualQAReviewer | None:
+    """Wire GeminiShotPlanVisualQAReviewer only when Gemini free-tier profile is valid & active."""
+    if "gemini" not in providers:
+        return None
+    try:
+        validate_free_visual_qa_profile(
+            profile_name=DEFAULT_VISUAL_QA_PROFILE,
+            registry=registry,
+        )
+    except (BudgetEnforcementError, SecurityViolationError) as exc:
+        logger.warning(
+            "visual_qa_reviewer_disabled_invalid_profile",
+            profile_name=DEFAULT_VISUAL_QA_PROFILE,
+            error=str(exc)[:300],
+        )
+        return None
+    return GeminiShotPlanVisualQAReviewer(
+        llm=llm_service,
+        model_registry=registry,
+        profile_name=DEFAULT_VISUAL_QA_PROFILE,
+    )
+
+
 @dataclass(frozen=True)
 class PlatformContainer:
     """Explicit dependency container for Control Plane, Content Plane, and Data Plane services."""
@@ -147,6 +180,7 @@ class PlatformContainer:
     fiction_engine: FictionEngine
     owns_session_factory: bool = True
     visual_director: VisualDirector | None = None
+    visual_qa_reviewer: GeminiShotPlanVisualQAReviewer | None = None
 
     @classmethod
     def from_settings(
@@ -229,6 +263,11 @@ class PlatformContainer:
 
         story_bible_repo = PostgresStoryBibleRepository(sf)
         visual_director = VisualDirector(llm=llm_service)
+        visual_qa_reviewer = _build_visual_qa_reviewer(
+            providers=providers,
+            registry=registry,
+            llm_service=llm_service,
+        )
         fiction_engine = FictionEngine(
             llm=llm_service,
             repository=story_bible_repo,
@@ -242,6 +281,7 @@ class PlatformContainer:
             allow_paid_inference=cfg.allow_paid_inference,
             llm_providers=sorted(providers.keys()),
             approval_service_enabled=approval_service is not None,
+            visual_qa_reviewer_enabled=visual_qa_reviewer is not None,
         )
 
         return cls(
@@ -261,6 +301,7 @@ class PlatformContainer:
             fiction_engine=fiction_engine,
             owns_session_factory=owns_sf,
             visual_director=visual_director,
+            visual_qa_reviewer=visual_qa_reviewer,
         )
 
     def require_approval_service(self) -> ApprovalService:

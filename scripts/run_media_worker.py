@@ -10,14 +10,9 @@ Visual production, VoiceStudio capability probing & Duration policy:
 - For VoiceStudio TTS, probes live capabilities (`/health`, `/openapi.json`, `/profiles`) at
   startup, enables profile verification by default, and activates single-pass continuous
   narration fallback automatically when persistent speaker profiles are unavailable.
-- When a channel has an Admin `ProviderPolicy` in PostgreSQL (`scripts/manage_provider_policy.py`),
-  `MediaRenderWorker` enforces the Admin allowlist fail-closed before executing any job.
-
-Usage:
-    uv run --active python scripts/run_media_worker.py --once --visuals sd_cpp --tts voicestudio \\
-        --tts-speed 0.94 --bgm-volume 0.10 --trust-local-probe
-    uv run --active python scripts/run_media_worker.py --worker-id <UUID> --worker-token <TOKEN> \\
-        --visuals hybrid --tts voicestudio --aligner whisper
+- Wires `container.visual_qa_reviewer` (Gemini free-tier multimodal reviewer) when `GEMINI_API_KEY`
+  is configured and `gemini_free` is non-paid with zero fallbacks; otherwise marks ShotPlan visual
+  QA `UNVERIFIED` with human review required.
 """
 
 from __future__ import annotations
@@ -384,6 +379,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             storage=container.storage,
             duration_policy=duration_policy,
             audio_mixer=FFmpegAudioMixer(bgm_volume=max(0.0, float(args.bgm_volume))),
+            shot_plan_qa_reviewer=container.visual_qa_reviewer,
             allow_placeholder_visuals=False,
             require_video_visuals=require_video,
             continuous_narration_fallback=use_single_pass,

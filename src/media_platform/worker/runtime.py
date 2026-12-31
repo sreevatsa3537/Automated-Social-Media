@@ -1,26 +1,4 @@
-"""Single-laptop MediaRenderWorker loop wired to PostgresJobQueue, WorkerRegistry, and Pipeline.
-
-Key reliability & security invariants:
-1. Disk admission guard prevents claiming render jobs when free scratch space is below threshold.
-2. Serialized authenticated claim executes `WorkerRegistryService.authenticate_worker_in_session`
-   (`FOR UPDATE`) and `PostgresJobQueue.claim_next_job_in_session` in the same DB transaction.
-3. Strict ProductionRun <-> ProductionPackage (v1/v2) binding: loads `ProductionRun` + `Channel`,
-   verifies `workspace_id`, `channel_id`, and `engine_type`, treats persisted
-   `run.production_package` as authoritative immutable settings snapshot when present, and fails
-   closed if `leased.payload` carries a conflicting package digest.
-4. Admin ProviderPolicy & narrator provider consistency enforcement: rejects any visual/TTS/aligner
-   provider not on the Admin allowlist AND rejects V2 packages whose locked narrator/character
-   `tts_provider` disagrees with the worker's active TTS engine BEFORE execution.
-5. Background lease heartbeat thread extends leases AND cooperatively signals a shared
-   `CancellationToken` on operator cancellation or lease loss so active pipeline stages & FFmpeg
-   subprocesses abort promptly without committing artifacts.
-6. Atomic Unit-of-Work commit verifies fencing token via `complete_job_in_session`, upserts
-   deterministic UUIDv5 `Artifact` rows (`final_video`, `asset_manifest`, `qa_report`, including
-   complete `referenced_object_keys` for safe orphan GC), and advances `ProductionRun` to
-   `AWAITING_APPROVAL` inside ONE PostgreSQL transaction.
-7. Continuous `run_forever()` is strictly memory-bounded via counters + `deque(maxlen=...)`.
-8. Isolated per-attempt scratch directory is always cleaned up in a `finally:` block.
-"""
+"""Single-laptop MediaRenderWorker loop wired to PostgresJobQueue, WorkerRegistry, and Pipeline."""
 
 from __future__ import annotations
 
@@ -380,7 +358,9 @@ class MediaRenderWorker:
             run_ch_id = run.channel_id
             run_engine = run.engine_type.strip().upper()
             persisted_raw = run.production_package
-            channel_config = dict(channel.config_json) if isinstance(channel.config_json, dict) else {}
+            channel_config = (
+                dict(channel.config_json) if isinstance(channel.config_json, dict) else {}
+            )
 
         self._enforce_channel_provider_policy(channel_config)
 
@@ -655,9 +635,18 @@ class MediaRenderWorker:
                     **common_provenance,
                     "object_key": result.qa_report_ref.object_key,
                     "qa_passed": result.qa_report.passed,
+                    "visual_qa_status": (
+                        result.visual_qa_report.overall_status
+                        if result.visual_qa_report is not None
+                        else None
+                    ),
                 },
             )
             session.flush()
+
+            run_qa_payload: dict[str, Any] = result.qa_report.model_dump(mode="json")
+            if result.visual_qa_report is not None:
+                run_qa_payload["visual_qa"] = result.visual_qa_report.model_dump(mode="json")
 
             self._run_lifecycle.transition_run_in_session(
                 session,
@@ -666,7 +655,7 @@ class MediaRenderWorker:
                 target_status=ProductionRunStatus.QA_CHECK,
                 actor=self._actor,
                 reason="render finished, QA passed",
-                qa_report=result.qa_report.model_dump(mode="json"),
+                qa_report=run_qa_payload,
             )
             self._run_lifecycle.transition_run_in_session(
                 session,
