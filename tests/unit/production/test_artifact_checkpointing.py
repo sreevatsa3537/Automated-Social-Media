@@ -1,4 +1,4 @@
-"""Unit tests for Commit 4B.1: deterministic fingerprints, verified checkpoints, and resumption."""
+"""Unit tests for checkpoint fingerprints, model-identity invalidation, and resumption."""
 
 from __future__ import annotations
 
@@ -6,6 +6,7 @@ import hashlib
 import shutil
 import uuid
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 
 import pytest
@@ -42,10 +43,17 @@ from media_platform.production import (
     VisualAssetValidator,
     compute_alignment_fingerprint,
     compute_audio_mix_fingerprint,
+    compute_bgm_fingerprint,
     compute_final_render_fingerprint,
     compute_tts_fingerprint,
     compute_visual_fingerprint,
     compute_visual_qa_fingerprint,
+    extract_aligner_identity,
+    extract_bgm_provider_identity,
+    extract_renderer_identity,
+    extract_tts_provider_identity,
+    extract_visual_provider_identity,
+    extract_visual_qa_reviewer_identity,
 )
 from media_platform.production.visual_validation import (
     SceneVisualValidationReport,
@@ -242,6 +250,174 @@ def test_canonical_fingerprints_change_on_any_material_upstream_mutation() -> No
     assert ren_a != ren_b
 
 
+def test_stage4_model_identity_weights_and_config_changes_invalidate_checkpoints(
+    tmp_path: Path,
+) -> None:
+    # 1. TTS: changing model weight bytes or speed invalidates fingerprint; identical stays same
+    tts_weights = tmp_path / "kokoro.onnx"
+    tts_weights.write_bytes(b"weights-v1")
+    tts_v1 = SimpleNamespace(_model="omnivoice", _speed=0.94, _model_path=tts_weights)
+    fp_tts_1 = compute_tts_fingerprint(
+        narration_text="Hello",
+        voice_id="v1",
+        voice_config=None,
+        provider_name="Kokoro",
+        provider_identity=extract_tts_provider_identity(tts_v1),
+    )
+    fp_tts_1_repeat = compute_tts_fingerprint(
+        narration_text="Hello",
+        voice_id="v1",
+        voice_config=None,
+        provider_name="Kokoro",
+        provider_identity=extract_tts_provider_identity(tts_v1),
+    )
+    assert fp_tts_1 == fp_tts_1_repeat
+
+    tts_weights.write_bytes(b"weights-v2-retrained")
+    fp_tts_weights_changed = compute_tts_fingerprint(
+        narration_text="Hello",
+        voice_id="v1",
+        voice_config=None,
+        provider_name="Kokoro",
+        provider_identity=extract_tts_provider_identity(tts_v1),
+    )
+    assert fp_tts_weights_changed != fp_tts_1
+
+    tts_speed_changed = SimpleNamespace(_model="omnivoice", _speed=1.05, _model_path=tts_weights)
+    assert (
+        compute_tts_fingerprint(
+            narration_text="Hello",
+            voice_id="v1",
+            voice_config=None,
+            provider_name="Kokoro",
+            provider_identity=extract_tts_provider_identity(tts_speed_changed),
+        )
+        != fp_tts_weights_changed
+    )
+
+    # 2. Aligner: changing model_size or compute_type invalidates fingerprint
+    al1 = SimpleNamespace(_model_size="base.en", _compute_type="int8")
+    al2 = SimpleNamespace(_model_size="small.en", _compute_type="int8")
+    assert compute_alignment_fingerprint(
+        audio_sha256="a" * 64,
+        transcript_text="Hello",
+        aligner_name="FasterWhisper",
+        provider_identity=extract_aligner_identity(al1),
+    ) != compute_alignment_fingerprint(
+        audio_sha256="a" * 64,
+        transcript_text="Hello",
+        aligner_name="FasterWhisper",
+        provider_identity=extract_aligner_identity(al2),
+    )
+
+    # 3. Visuals: changing steps, cfg_scale, or weight file invalidates fingerprint
+    sd_model = tmp_path / "dreamshaper.gguf"
+    sd_model.write_bytes(b"sd-v1")
+    v_a = SimpleNamespace(_model_path=sd_model, _steps=12, _cfg_scale=5.0)
+    fp_v_a = compute_visual_fingerprint(
+        compiled_prompt="dark cellar",
+        shot_plan_sha256="a" * 64,
+        reference_image_sha256s=(),
+        provider_name="StableDiffusionCppAdapter",
+        provider_identity=extract_visual_provider_identity(v_a),
+        width=576,
+        height=1024,
+        target_duration_sec=4.0,
+        camera_motion="static",
+    )
+    v_b = SimpleNamespace(_model_path=sd_model, _steps=20, _cfg_scale=5.0)
+    assert (
+        compute_visual_fingerprint(
+            compiled_prompt="dark cellar",
+            shot_plan_sha256="a" * 64,
+            reference_image_sha256s=(),
+            provider_name="StableDiffusionCppAdapter",
+            provider_identity=extract_visual_provider_identity(v_b),
+            width=576,
+            height=1024,
+            target_duration_sec=4.0,
+            camera_motion="static",
+        )
+        != fp_v_a
+    )
+
+    # 4. Visual QA: changing resolved model_name or contract_version invalidates fingerprint
+    rev_a = SimpleNamespace(
+        profile_name="gemini_free",
+        _validated_profile=SimpleNamespace(
+            provider="gemini", model_name="gemini-2.5-flash", temperature=0.2
+        ),
+    )
+    rev_b = SimpleNamespace(
+        profile_name="gemini_free",
+        _validated_profile=SimpleNamespace(
+            provider="gemini", model_name="gemini-2.5-flash-lite", temperature=0.2
+        ),
+    )
+    assert compute_visual_qa_fingerprint(
+        visual_sha256="a" * 64,
+        shot_plan_sha256="b" * 64,
+        narration_text="Line",
+        reviewer_provider="GeminiShotPlanVisualQAReviewer",
+        reviewer_profile="gemini_free",
+        reviewer_identity=extract_visual_qa_reviewer_identity(rev_a),
+    ) != compute_visual_qa_fingerprint(
+        visual_sha256="a" * 64,
+        shot_plan_sha256="b" * 64,
+        narration_text="Line",
+        reviewer_provider="GeminiShotPlanVisualQAReviewer",
+        reviewer_profile="gemini_free",
+        reviewer_identity=extract_visual_qa_reviewer_identity(rev_b),
+    )
+
+    # 5. BGM & Renderer config identity changes invalidate fingerprints
+    bgm_a = SimpleNamespace(model_id="synth-v1", model_version="1.0")
+    bgm_b = SimpleNamespace(model_id="synth-v2", model_version="2.0")
+    assert compute_bgm_fingerprint(
+        mood="dark_tension",
+        duration_sec=10.0,
+        provider_name="BGM",
+        provider_identity=extract_bgm_provider_identity(bgm_a),
+    ) != compute_bgm_fingerprint(
+        mood="dark_tension",
+        duration_sec=10.0,
+        provider_name="BGM",
+        provider_identity=extract_bgm_provider_identity(bgm_b),
+    )
+
+    ren_obj_a = SimpleNamespace(_ffmpeg_bin="ffmpeg", _crf=18, _preset="medium")
+    ren_obj_b = SimpleNamespace(_ffmpeg_bin="ffmpeg", _crf=23, _preset="fast")
+    assert compute_final_render_fingerprint(
+        scene_asset_sha256s=("a" * 64,),
+        scene_media_types=("image",),
+        clip_durations=(4.0,),
+        transition_durations=(0.0,),
+        xfade_offsets=(),
+        mixed_audio_sha256="b" * 64,
+        subtitles_ass_sha256="c" * 64,
+        width=1080,
+        height=1920,
+        fps=30,
+        prefer_qsv=False,
+        ffmpeg_version="ffmpeg 7.1",
+        renderer_identity=extract_renderer_identity(ren_obj_a),
+    ) != compute_final_render_fingerprint(
+        scene_asset_sha256s=("a" * 64,),
+        scene_media_types=("image",),
+        clip_durations=(4.0,),
+        transition_durations=(0.0,),
+        xfade_offsets=(),
+        mixed_audio_sha256="b" * 64,
+        subtitles_ass_sha256="c" * 64,
+        width=1080,
+        height=1920,
+        fps=30,
+        prefer_qsv=False,
+        ffmpeg_version="ffmpeg 7.1",
+        renderer_identity=extract_renderer_identity(ren_obj_b),
+    )
+
+
 def test_checkpoint_store_workspace_isolation_corruption_and_qa_verified_guard(
     tmp_path: Path,
 ) -> None:
@@ -261,7 +437,6 @@ def test_checkpoint_store_workspace_isolation_corruption_and_qa_verified_guard(
     ref = store.upload_file_verified(src, key, content_type="image/png")
     fp = "1" * 64
 
-    # Save an UNVERIFIED checkpoint (qa_verified=False)
     ckpt.save_checkpoint(
         workspace_id=ws1,
         production_run_id=run1,
@@ -272,7 +447,6 @@ def test_checkpoint_store_workspace_isolation_corruption_and_qa_verified_guard(
         artifact_ref=ref,
         qa_verified=False,
     )
-    # Must NOT restore when require_qa_verified=True
     assert (
         ckpt.restore_checkpoint(
             workspace_id=ws1,
@@ -286,7 +460,6 @@ def test_checkpoint_store_workspace_isolation_corruption_and_qa_verified_guard(
         is None
     )
 
-    # Save a QA-verified checkpoint
     ckpt.save_checkpoint(
         workspace_id=ws1,
         production_run_id=run1,
@@ -297,7 +470,6 @@ def test_checkpoint_store_workspace_isolation_corruption_and_qa_verified_guard(
         artifact_ref=ref,
         qa_verified=True,
     )
-    # Cross-workspace restore rejected
     assert (
         ckpt.restore_checkpoint(
             workspace_id=ws2,
@@ -310,7 +482,6 @@ def test_checkpoint_store_workspace_isolation_corruption_and_qa_verified_guard(
         )
         is None
     )
-    # Matching workspace + fingerprint restores and verifies bytes
     restored = ckpt.restore_checkpoint(
         workspace_id=ws1,
         production_run_id=run1,
@@ -323,7 +494,6 @@ def test_checkpoint_store_workspace_isolation_corruption_and_qa_verified_guard(
     assert restored is not None
     assert restored.local_path.read_bytes() == data
 
-    # Corrupt underlying object in storage -> restore rejects & returns None
     stored_pngs = list((tmp_path / "store").rglob(f"*{sha}.png"))
     assert len(stored_pngs) == 1
     stored_pngs[0].write_bytes(b"TAMPERED_BYTES")
@@ -405,7 +575,10 @@ def test_pipeline_resumes_after_scratch_deletion_and_skips_completed_visual_and_
             if scene_index == 1 and self._fail_once:
                 self._fail_once = False
                 raise RuntimeError("simulated_crash_on_scene_1")
-            data = b"\x89PNG\r\n\x1a\n" + f"scene_{scene_index}_{self.calls[scene_index]}".encode() * 40
+            data = (
+                b"\x89PNG\r\n\x1a\n"
+                + f"scene_{scene_index}_{self.calls[scene_index]}".encode() * 40
+            )
             output_path.parent.mkdir(parents=True, exist_ok=True)
             output_path.write_bytes(data)
             return SceneVisualResult(
@@ -438,7 +611,13 @@ def test_pipeline_resumes_after_scratch_deletion_and_skips_completed_visual_and_
             continuity_summary: str = "",
             cancellation_check: Any | None = None,
         ) -> ShotVisualQAResult:
-            _ = (narration_text, workspace_id, production_run_id, continuity_summary, cancellation_check)
+            _ = (
+                narration_text,
+                workspace_id,
+                production_run_id,
+                continuity_summary,
+                cancellation_check,
+            )
             self.calls[visual.scene_index] += 1
             return ShotVisualQAResult(
                 scene_index=visual.scene_index,
@@ -481,7 +660,6 @@ def test_pipeline_resumes_after_scratch_deletion_and_skips_completed_visual_and_
     )
 
     work1 = tmp_path / "attempt_1"
-    # Attempt 1: scene 0 completes & checkpoints; scene 1 crashes
     vis0_a, *_ = pipe._generate_and_review_scene_visual(
         plan=plan,
         scene=plan.scenes[0],
@@ -508,7 +686,6 @@ def test_pipeline_resumes_after_scratch_deletion_and_skips_completed_visual_and_
     assert vis_gen.calls == {0: 1, 1: 1}
     assert reviewer.calls == {0: 1, 1: 0}
 
-    # Wipe scratch directory completely before retry!
     shutil.rmtree(work1)
 
     work2 = tmp_path / "attempt_2"
@@ -534,7 +711,6 @@ def test_pipeline_resumes_after_scratch_deletion_and_skips_completed_visual_and_
         supports_ref_img=False,
         cancellation_token=None,
     )
-    # Scene 0 was restored from checkpoint -> ZERO extra visual or Gemini QA calls!
     assert vis_gen.calls == {0: 1, 1: 2}
     assert reviewer.calls == {0: 1, 1: 1}
     assert vis0_b.sha256_hash == vis0_a.sha256_hash
