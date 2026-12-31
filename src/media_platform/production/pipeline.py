@@ -178,8 +178,19 @@ def _build_unverified_shot_qa_result(
     )
 
 
+def _extract_bucket_from_uri(storage_uri: str) -> str:
+    uri = storage_uri.strip()
+    for prefix in ("s3://", "local://"):
+        if uri.startswith(prefix):
+            bucket = uri[len(prefix) :].split("/", 1)[0].strip()
+            if bucket:
+                return bucket
+    return "media-artifacts"
+
+
 def _artifact_ref_from_checkpoint(rec: Any, *, content_type: str) -> ArtifactRef:
     return ArtifactRef(
+        bucket=_extract_bucket_from_uri(str(rec.storage_uri)),
         object_key=rec.object_key,
         storage_uri=rec.storage_uri,
         sha256_hash=rec.sha256_hash,
@@ -1732,7 +1743,9 @@ class MediaProductionPipeline:
             _check_cancel(cancellation_token, "render")
             final_mp4_path = safe_resolve_path(resolved_work, "output/final_short.mp4")
             ffmpeg_ver_for_fp = (
-                detect_ffmpeg_version(getattr(self._renderer, "_ffmpeg_bin", "ffmpeg"))
+                detect_ffmpeg_version(
+                    ffmpeg_bin=str(getattr(self._renderer, "_ffmpeg_bin", "ffmpeg"))
+                )
                 if self._checkpoint_store is not None
                 else "uncached"
             )
