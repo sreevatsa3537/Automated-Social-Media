@@ -38,7 +38,7 @@ profiles:
 
   gemini_free:
     provider: gemini
-    model_name: gemini-2.5-flash
+    model_name: gemini-flash-latest
     is_paid_tier: false
     input_cost_per_1m_usd: "0.000000"
     output_cost_per_1m_usd: "0.000000"
@@ -49,7 +49,7 @@ profiles:
 
   gemini_flash_paid:
     provider: gemini
-    model_name: gemini-2.5-flash
+    model_name: gemini-flash-latest
     is_paid_tier: true
     input_cost_per_1m_usd: "0.150000"
     output_cost_per_1m_usd: "0.600000"
